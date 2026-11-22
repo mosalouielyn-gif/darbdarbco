@@ -8,6 +8,7 @@ import { Badge } from "../ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../ui/dialog";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "../ui/accordion";
 import { Textarea } from "../ui/textarea";
 import { DateInput } from "../ui/date-input";
 import {
@@ -19,6 +20,7 @@ import autoTable from "jspdf-autotable";
 import { User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
+import { preservePayrollReadDetails } from "../../lib/finance-payroll-read-details";
 import { returnPayrollSlipForCorrection, validatePayrollSlip } from "../../lib/api";
 import { currentPayrollPeriodLabel, currentSystemDateTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, formatSystemDateTime } from "../../lib/date-time";
 import { usePersistentState } from "../../lib/use-persistent-state";
@@ -34,8 +36,6 @@ const NAV = [
   { id: "reports", label: "Reports", icon: <FileBarChart2 className="h-4 w-4" /> },
 ];
 
-const PRICES = { A: 320, B: 240, special: 480 };
-
 type FoStatus = "Submitted to Finance" | "Returned for Correction" | "Validated by Finance" | "Pending Manager Approval" | "Approved";
 
 interface MaterialCredit {
@@ -45,6 +45,7 @@ interface OtherDeduction { type: string; amount: number }
 
 interface ProductionSource {
   classA: number; classB: number; special: number;
+  categories: Record<string, number>;
 }
 
 interface ProductionSourceDetail {
@@ -55,6 +56,7 @@ interface ProductionSourceDetail {
   productionDate: string;
   classA: number;
   classB: number;
+  categories: Record<string, number>;
   special: number;
   matched: boolean;
   errors: string[];
@@ -67,6 +69,8 @@ interface FinancialReconciliation {
   outstandingCreditBalance: number;
   calculatedTotalDeductions: number;
   calculatedNetAmount: number;
+  pricingMode: "seven_rate" | "legacy_three_rate";
+  categorySubtotals: Record<string, number>;
   errors: string[];
 }
 
@@ -84,6 +88,8 @@ interface FoSlip {
   // Payroll record values
   classA: number; classB: number; special: number;
   classAPrice?: number; classBPrice?: number; specialPrice?: number;
+  categoryQuantities: Record<string, number>;
+  categoryRates: Record<string, number | null>;
   materialCredits: MaterialCredit[];
   creditDeduction: number;
   laborDescription: string; laborAmount: number; laborRemarks: string; laborEncodedBy: string; laborDateEncoded: string;
@@ -159,6 +165,14 @@ function mapPayrollSlip(row: any): FoSlip | null {
     special,
     classAPrice: Number(row.class_a_price ?? 0),
     classBPrice: Number(row.class_b_price ?? 0),
+    categoryQuantities: Object.fromEntries([
+      "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+      "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+    ].map((key) => [key, Number(sourceQuantities[key] ?? 0)])),
+    categoryRates: Object.fromEntries([
+      "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+      "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+    ].map((key) => [key, row[`${key}_price`] == null ? null : Number(row[`${key}_price`])])),
     specialPrice: Number(row.special_price ?? 0),
     materialCredits: (Array.isArray(financial.credit_transactions) ? financial.credit_transactions : []).map((credit: any) => ({
       id: Number(credit.id),
@@ -186,6 +200,10 @@ function mapPayrollSlip(row: any): FoSlip | null {
       classA: Number(sourceQuantities.class_a_boxes ?? 0),
       classB: Number(sourceQuantities.class_b_boxes ?? 0),
       special: Number(sourceQuantities.special_boxes ?? 0),
+      categories: Object.fromEntries([
+        "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+        "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+      ].map((key) => [key, Number(sourceQuantities[key] ?? 0)])),
     },
     productionSourceDetails: (Array.isArray(sourceReconciliation.source_records) ? sourceReconciliation.source_records : []).map((source: any) => ({
       sourceTable: String(source.source_table ?? ""),
@@ -195,6 +213,10 @@ function mapPayrollSlip(row: any): FoSlip | null {
       productionDate: String(source.production_date ?? "N/A"),
       classA: Number(source.class_a_boxes ?? 0),
       classB: Number(source.class_b_boxes ?? 0),
+      categories: Object.fromEntries([
+        "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+        "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+      ].map((key) => [key, Number(source[key] ?? 0)])),
       special: Number(source.special_boxes ?? 0),
       matched: Boolean(source.matched),
       errors: Array.isArray(source.errors) ? source.errors.map(String) : [],
@@ -208,6 +230,8 @@ function mapPayrollSlip(row: any): FoSlip | null {
       outstandingCreditBalance: Number(financial.outstanding_credit_balance ?? 0),
       calculatedTotalDeductions: Number(financial.calculated_total_deductions ?? 0),
       calculatedNetAmount: Number(financial.calculated_net_amount ?? 0),
+      pricingMode: financial.pricing_mode === "seven_rate" ? "seven_rate" : "legacy_three_rate",
+      categorySubtotals: Object.fromEntries(Object.entries(financial.category_subtotals ?? {}).map(([key, value]) => [key, Number(value)])),
       errors: Array.isArray(financial.errors) ? financial.errors.map(String) : [],
     },
     returnReason: row.return_reason ? {
@@ -240,18 +264,25 @@ function mapValidationActivity(row: any): ValidationActivity | null {
 }
 
 function compute(s: FoSlip) {
-  const priceA = s.classAPrice ?? PRICES.A;
-  const priceB = s.classBPrice ?? PRICES.B;
-  const priceSpecial = s.specialPrice ?? PRICES.special;
-  const subA = s.classA * priceA;
-  const subB = s.classB * priceB;
+  const priceA = s.classAPrice ?? 0;
+  const priceB = s.classBPrice ?? 0;
+  const priceSpecial = s.specialPrice ?? 0;
+  const categoryKeys = ["class_a_big_hands", "class_a_small_hands", "class_a_cps", "class_b_big_hands", "class_b_small_hands", "class_b_cps"];
+  const hasSevenRates = categoryKeys.every((key) => s.categoryRates[key] !== null && s.categoryRates[key] !== undefined);
+  const categorySubtotals = Object.fromEntries(categoryKeys.map((key) => [key, (s.categoryQuantities[key] ?? 0) * (s.categoryRates[key] ?? 0)]));
   const subSpecial = s.special * priceSpecial;
+  const subA = hasSevenRates
+    ? categorySubtotals.class_a_big_hands + categorySubtotals.class_a_small_hands + categorySubtotals.class_a_cps
+    : s.classA * priceA;
+  const subB = hasSevenRates
+    ? categorySubtotals.class_b_big_hands + categorySubtotals.class_b_small_hands + categorySubtotals.class_b_cps
+    : s.classB * priceB;
   const gross = subA + subB + subSpecial;
   const matTotal = s.creditDeduction;
   const otherTotal = s.otherDeductions.reduce((sum, d) => sum + d.amount, 0);
   const totalDed = matTotal + s.laborAmount + s.prevBalance + otherTotal;
   const net = gross - totalDed;
-  return { priceA, priceB, priceSpecial, subA, subB, subSpecial, gross, matTotal, otherTotal, totalDed, net };
+  return { priceA, priceB, priceSpecial, subA, subB, subSpecial, gross, matTotal, otherTotal, totalDed, net, hasSevenRates, categorySubtotals };
 }
 
 function statusClass(s: FoStatus): string {
@@ -338,7 +369,8 @@ export function FinanceOfficerDashboard({ user, onLogout }: Props) {
       });
       const mapped = mapPayrollSlip(saved);
       if (!mapped) throw new Error("The payroll slip was saved with an unsupported validation status.");
-      setSlips((cur) => cur.map((s) => s.slipNo === slipNo ? mapped : s));
+      const updatedSlip = preservePayrollReadDetails(mapped, slip);
+      setSlips((cur) => cur.map((s) => s.slipNo === slipNo ? updatedSlip : s));
       setValidationActivities((current) => [
         {
           id: Date.now(),
@@ -677,6 +709,8 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   const [returning, setReturning] = useState(false);
   const [validating, setValidating] = useState(false);
   const [assessments, setAssessments] = useState<Record<string, ManualAssessmentValue | "">>({});
+  const [assessmentRemarks, setAssessmentRemarks] = useState<Record<string, string>>({});
+  const [openSections, setOpenSections] = useState<string[]>(["section-a"]);
   const [errorCategories, setErrorCategories] = useState(ERROR_CATEGORIES);
   const [showAddCategory, setShowAddCategory] = useState(false);
   const [newCategory, setNewCategory] = useState("");
@@ -687,9 +721,27 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   const allManuallyMatched = MANUAL_ASSESSMENT_ITEMS.every((item) => assessments[item.id] === "Matched");
   const hasIncompleteAssessment = MANUAL_ASSESSMENT_ITEMS.some((item) => !assessments[item.id]);
   const hasMismatchAssessment = MANUAL_ASSESSMENT_ITEMS.some((item) => assessments[item.id] === "Not Matched");
+  const reviewedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => Boolean(assessments[item.id])).length;
+  const matchedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => assessments[item.id] === "Matched").length;
+  const mismatchedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => assessments[item.id] === "Not Matched").length;
+  const hasMissingMismatchRemarks = MANUAL_ASSESSMENT_ITEMS.some((item) => (
+    assessments[item.id] === "Not Matched" && !assessmentRemarks[item.id]?.trim()
+  ));
+
+  const sectionAssessmentStatus = (keys: string[]): string => {
+    if (readOnly) return "View Only";
+    const sectionItems = MANUAL_ASSESSMENT_ITEMS.filter((item) => keys.includes(item.id));
+    const reviewed = sectionItems.filter((item) => Boolean(assessments[item.id])).length;
+    if (reviewed === 0) return "Not Reviewed";
+    if (sectionItems.every((item) => assessments[item.id] === "Matched")) return "All Matched";
+    if (sectionItems.some((item) => assessments[item.id] === "Not Matched")) return "Mismatch Selected";
+    return `${reviewed}/${sectionItems.length} Reviewed`;
+  };
 
   useEffect(() => {
     setAssessments({});
+    setAssessmentRemarks({});
+    setOpenSections(["section-a"]);
     setShowReturn(false);
     setRetCategory("");
     setRetReason("");
@@ -703,6 +755,8 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
 
   const closeAndReset = () => {
     if (returning || validating) return;
+    setAssessments({});
+    setAssessmentRemarks({});
     setShowReturn(false); setRetCategory(""); setRetReason(""); setRetRemarks("");
     onClose();
   };
@@ -734,6 +788,10 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
       toast.error("Mark at least one manual assessment item as Not Matched before returning payroll.");
       return;
     }
+    if (hasMissingMismatchRemarks) {
+      toast.error("Add remarks for each assessment marked Not Matched.");
+      return;
+    }
     if (!retCategory) { toast.error("Error category is required"); return; }
     if (!retReason.trim()) { toast.error("Reason for return is required"); return; }
     setReturning(true);
@@ -742,7 +800,11 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
         key: item.id,
         result: assessments[item.id] as ManualAssessmentValue,
       }));
-      await onReturn(slip.slipNo, { category: retCategory, reason: retReason, remarks: retRemarks, manual_assessments: manualAssessments });
+      const assessmentNotes = MANUAL_ASSESSMENT_ITEMS
+        .filter((item) => assessments[item.id] === "Not Matched")
+        .map((item) => `${item.area}: ${assessmentRemarks[item.id].trim()}`);
+      const remarks = [retRemarks.trim(), ...assessmentNotes].filter(Boolean).join("\n\n");
+      await onReturn(slip.slipNo, { category: retCategory, reason: retReason, remarks, manual_assessments: manualAssessments });
       setShowReturn(false); setRetCategory(""); setRetReason(""); setRetRemarks("");
     } finally {
       setReturning(false);
@@ -774,8 +836,26 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
         </DialogHeader>
 
         <div className="space-y-5">
+          {!readOnly && (
+            <div className="rounded-lg border border-violet-200 bg-violet-50/60 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-violet-900">Manual review progress</div>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  <Badge variant="outline">Reviewed {reviewedAssessmentCount}/10</Badge>
+                  <Badge className="bg-emerald-100 text-emerald-800">Matched {matchedAssessmentCount}</Badge>
+                  <Badge className="bg-red-100 text-red-800">Not Matched {mismatchedAssessmentCount}</Badge>
+                </div>
+              </div>
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white">
+                <div className="h-full rounded-full bg-violet-500 transition-all" style={{ width: `${reviewedAssessmentCount * 10}%` }} />
+              </div>
+              <div className="mt-1 text-xs text-muted-foreground">System checks are informational and do not count as manual assessments.</div>
+            </div>
+          )}
+
+          <Accordion type="multiple" value={openSections} onValueChange={setOpenSections} className="space-y-3">
           {/* Section A */}
-          <SectionCard title="Section A — Beneficiary and Payroll Information" tone="emerald">
+          <SectionCard value="section-a" title="Section A — Beneficiary and Payroll Information" tone="emerald" assessmentStatus={sectionAssessmentStatus(["beneficiary"])}>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               <Field label="Payroll Slip No." value={slip.slipNo} />
               <Field label="Beneficiary ID" value={slip.beneficiaryId} />
@@ -787,14 +867,16 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
               <Field label="Date Submitted" value={slip.dateSubmitted} />
               <div className="space-y-1"><div className="text-xs text-muted-foreground">Current Status</div><StatusBadge s={slip.status} /></div>
             </div>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[0]} value={assessments.beneficiary ?? ""} remarks={assessmentRemarks.beneficiary ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, beneficiary: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, beneficiary: value }))} />}
           </SectionCard>
 
           {/* Section B */}
-          <SectionCard title="Section B — Production Records Verification" tone="amber">
+          <SectionCard value="section-b" title="Section B — Production Records Verification" tone="amber" assessmentStatus={sectionAssessmentStatus(["production", "classification"])}>
             <div className={`rounded-md border p-3 text-sm ${slip.productionReconciliationStatus === "matched" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-800"}`}>
-              <div className="font-semibold">Independent source reconciliation: {slip.productionReconciliationStatus === "matched" ? "Matched" : "Mismatch"}</div>
+              <div className="font-semibold">System Check: {slip.productionReconciliationStatus === "matched" ? "Matched" : "Mismatch Detected"}</div>
               <div>{slip.productionReconciliationMessage}</div>
             </div>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[1]} value={assessments.production ?? ""} remarks={assessmentRemarks.production ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, production: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, production: value }))} />}
             <Table>
               <TableHeader>
                 <TableRow>
@@ -805,21 +887,33 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {(["classA", "classB", "special"] as const).map((k) => {
-                  const label = k === "classA" ? "Class A" : k === "classB" ? "Class B" : "Special Product";
-                  const src = slip.productionSource[k];
-                  const pay = slip[k];
+                {([
+                  ["class_a_big_hands", "Class A — Big Hands"],
+                  ["class_a_small_hands", "Class A — Small Hands"],
+                  ["class_a_cps", "Class A — CPs"],
+                  ["class_b_big_hands", "Class B — Big Hands"],
+                  ["class_b_small_hands", "Class B — Small Hands"],
+                  ["class_b_cps", "Class B — CPs"],
+                  ["special", "Special Product"],
+                ] as const).map(([k, label]) => {
+                  const src = k === "special" ? slip.productionSource.special : slip.productionSource.categories[k];
+                  const pay = k === "special"
+                    ? slip.special
+                    : `Included in saved ${k.startsWith("class_a") ? "Class A" : "Class B"} total (${k.startsWith("class_a") ? slip.classA : slip.classB})`;
                   return (
                     <TableRow key={k}>
                       <TableCell>{label}</TableCell>
                       <TableCell className="text-right">{src}</TableCell>
                       <TableCell className="text-right">{pay}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">Manual review</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">Linked source quantity; reconciled to saved class total</TableCell>
                     </TableRow>
                   );
                 })}
+                <TableRow className="bg-slate-50 font-medium"><TableCell>Class A Total</TableCell><TableCell className="text-right">{slip.productionSource.classA}</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell>{slip.productionSource.classA === slip.classA ? "Matched" : "Mismatch"}</TableCell></TableRow>
+                <TableRow className="bg-slate-50 font-medium"><TableCell>Class B Total</TableCell><TableCell className="text-right">{slip.productionSource.classB}</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell>{slip.productionSource.classB === slip.classB ? "Matched" : "Mismatch"}</TableCell></TableRow>
               </TableBody>
             </Table>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[2]} value={assessments.classification ?? ""} remarks={assessmentRemarks.classification ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, classification: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, classification: value }))} />}
             {slip.productionSourceDetails.length > 0 && (
               <div className="space-y-2">
                 <div className="text-sm font-semibold">Linked Production Clerk Source Records</div>
@@ -830,7 +924,7 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                       <span>Beneficiary ID {source.beneficiaryId} · Production date {source.productionDate || "N/A"}</span>
                       <Badge className={source.matched ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}>{source.matched ? "Matched" : "Mismatch"}</Badge>
                     </div>
-                    <div className="mt-1 text-muted-foreground">Class A: {source.classA} · Class B: {source.classB} · Special Product: {source.special}</div>
+                    <div className="mt-1 text-muted-foreground">A Big: {source.categories.class_a_big_hands} · A Small: {source.categories.class_a_small_hands} · A CPs: {source.categories.class_a_cps} · B Big: {source.categories.class_b_big_hands} · B Small: {source.categories.class_b_small_hands} · B CPs: {source.categories.class_b_cps} · Special: {source.special}</div>
                     {source.errors.length > 0 && <div className="mt-1 text-red-700">{source.errors.join("; ")}</div>}
                   </div>
                 ))}
@@ -840,7 +934,7 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
           </SectionCard>
 
           {/* Section C */}
-          <SectionCard title="Section C — Earnings Verification" tone="emerald">
+          <SectionCard value="section-c" title="Section C — Earnings Verification" tone="emerald" assessmentStatus={sectionAssessmentStatus(["prices", "gross"])}>
             <Table>
               <TableHeader>
                 <TableRow>
@@ -851,8 +945,15 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 </TableRow>
               </TableHeader>
               <TableBody>
-                <TableRow><TableCell>Class A</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell className="text-right">₱{c.priceA.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subA.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Class B</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell className="text-right">₱{c.priceB.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subB.toLocaleString()}</TableCell></TableRow>
+                {c.hasSevenRates ? ([
+                  ["class_a_big_hands", "Class A — Big Hands"], ["class_a_small_hands", "Class A — Small Hands"], ["class_a_cps", "Class A — CPs"],
+                  ["class_b_big_hands", "Class B — Big Hands"], ["class_b_small_hands", "Class B — Small Hands"], ["class_b_cps", "Class B — CPs"],
+                ] as const).map(([key, label]) => (
+                  <TableRow key={key}><TableCell>{label}</TableCell><TableCell className="text-right">{slip.categoryQuantities[key]}</TableCell><TableCell className="text-right">₱{(slip.categoryRates[key] ?? 0).toLocaleString()}</TableCell><TableCell className="text-right">₱{c.categorySubtotals[key].toLocaleString()}</TableCell></TableRow>
+                )) : <TableRow><TableCell colSpan={4} className="text-amber-700">Legacy three-rate record — rates shown from saved historical fields; correct and resubmit before validation.</TableCell></TableRow>}
+                {c.hasSevenRates && <TableRow><TableCell>Class A Total</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell /><TableCell className="text-right">₱{c.subA.toLocaleString()}</TableCell></TableRow>}
+                {c.hasSevenRates && <TableRow><TableCell>Class B Total</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell /><TableCell className="text-right">₱{c.subB.toLocaleString()}</TableCell></TableRow>}
+                {!c.hasSevenRates && <><TableRow><TableCell>Class A</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell className="text-right">₱{c.priceA.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subA.toLocaleString()}</TableCell></TableRow><TableRow><TableCell>Class B</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell className="text-right">₱{c.priceB.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subB.toLocaleString()}</TableCell></TableRow></>}
                 <TableRow><TableCell>Special Product</TableCell><TableCell className="text-right">{slip.special}</TableCell><TableCell className="text-right">₱{c.priceSpecial.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subSpecial.toLocaleString()}</TableCell></TableRow>
                 <TableRow className="border-t-2">
                   <TableCell colSpan={3}><strong>Gross Income</strong></TableCell>
@@ -861,10 +962,12 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 </TableRow>
               </TableBody>
             </Table>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[3]} value={assessments.prices ?? ""} remarks={assessmentRemarks.prices ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, prices: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, prices: value }))} />}
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[4]} value={assessments.gross ?? ""} remarks={assessmentRemarks.gross ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, gross: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, gross: value }))} />}
           </SectionCard>
 
           {/* Section D */}
-          <SectionCard title="Section D — Material Credit Deductions Verification" tone="amber">
+          <SectionCard value="section-d" title="Section D — Material Credit Deductions Verification" tone="amber" assessmentStatus={sectionAssessmentStatus(["credits"])}>
             <Table>
               <TableHeader>
                 <TableRow>
@@ -895,10 +998,11 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
               </TableBody>
             </Table>
             <div className="text-xs text-muted-foreground">Cash purchases are excluded — they are paid at the time of the material transaction.</div>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[5]} value={assessments.credits ?? ""} remarks={assessmentRemarks.credits ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, credits: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, credits: value }))} />}
           </SectionCard>
 
           {/* Section E */}
-          <SectionCard title="Section E — Labor Cost Verification" tone="sky">
+          <SectionCard value="section-e" title="Section E — Labor Cost Verification" tone="sky" assessmentStatus={sectionAssessmentStatus(["labor"])}>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               <Field label="Labor Cost Description" value={slip.laborDescription} />
               <Field label="Labor Cost Amount" value={`₱${slip.laborAmount.toLocaleString()}`} />
@@ -906,10 +1010,11 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
               <Field label="Encoded By" value={slip.laborEncodedBy} />
               <Field label="Date Encoded" value={slip.laborDateEncoded} />
             </div>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[6]} value={assessments.labor ?? ""} remarks={assessmentRemarks.labor ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, labor: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, labor: value }))} />}
           </SectionCard>
 
           {/* Section F */}
-          <SectionCard title="Section F — Other Authorized Deductions" tone="slate">
+          <SectionCard value="section-f" title="Section F — Other Authorized Deductions" tone="slate" assessmentStatus={sectionAssessmentStatus(["other"])}>
             <Table>
               <TableHeader>
                 <TableRow>
@@ -929,12 +1034,13 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 ))}
               </TableBody>
             </Table>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[7]} value={assessments.other ?? ""} remarks={assessmentRemarks.other ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, other: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, other: value }))} />}
           </SectionCard>
 
           {/* Section G */}
-          <SectionCard title="Section G — Payroll Summary" tone="emerald">
+          <SectionCard value="section-g" title="Section G — Payroll Summary" tone="emerald" assessmentStatus={sectionAssessmentStatus(["deductions", "net"])}>
             <div className={`mb-3 rounded-md border p-3 text-sm ${slip.financialReconciliation.status === "matched" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-800"}`}>
-              <div className="font-semibold">Independent financial reconciliation: {slip.financialReconciliation.status === "matched" ? "Matched" : "Mismatch"}</div>
+              <div className="font-semibold">System Check: {slip.financialReconciliation.status === "matched" ? "Matched" : "Mismatch Detected"} — Financial Reconciliation</div>
               <div>{slip.financialReconciliation.message}</div>
               {slip.financialReconciliation.errors.length > 0 && (
                 <ul className="mt-1 list-disc pl-5">{slip.financialReconciliation.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
@@ -961,45 +1067,10 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 <TableRow><TableCell>Independently Recalculated Net Income</TableCell><TableCell className="text-right">₱{slip.financialReconciliation.calculatedNetAmount.toLocaleString()}</TableCell></TableRow>
               </TableBody>
             </Table>
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[8]} value={assessments.deductions ?? ""} remarks={assessmentRemarks.deductions ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, deductions: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, deductions: value }))} />}
+            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[9]} value={assessments.net ?? ""} remarks={assessmentRemarks.net ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, net: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, net: value }))} />}
           </SectionCard>
-
-          {!readOnly && (
-            <SectionCard title="Manual Assessment" tone="violet">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Assessment Area</TableHead><TableHead>Details Reviewed</TableHead><TableHead>Finance Assessment</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {MANUAL_ASSESSMENT_ITEMS.map((item) => (
-                  <TableRow key={item.id}>
-                    <TableCell>{item.area}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{item.detail}</TableCell>
-                    <TableCell>
-                      <Select
-                        value={assessments[item.id] ?? ""}
-                        onValueChange={(value: ManualAssessmentValue) => setAssessments((current) => ({ ...current, [item.id]: value }))}
-                        disabled={!financeCanAct || returning || validating}
-                      >
-                        <SelectTrigger className="w-full sm:w-[180px]">
-                          <SelectValue placeholder="Select result" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="Matched">Matched</SelectItem>
-                          <SelectItem value="Not Matched">Not Matched</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-            {hasIncompleteAssessment && <div className="text-xs text-amber-700">Complete every manual assessment item before validating payroll.</div>}
-            {!hasIncompleteAssessment && !allManuallyMatched && <div className="text-xs text-red-700">A Not Matched result blocks validation and manager approval. Return the payroll for correction before it can be resubmitted.</div>}
-            {!hasMismatchAssessment && !allManuallyMatched && <div className="text-xs text-muted-foreground">Select Not Matched on the mismatched item to enable Return for Correction.</div>}
-            </SectionCard>
-          )}
+          </Accordion>
 
           {slip.status === "Returned for Correction" && slip.returnReason && (
             <div className="p-3 border border-red-200 bg-red-50 rounded-md text-red-800 text-sm">
@@ -1016,19 +1087,24 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
               <Button variant="outline" onClick={closeAndReset}>Close</Button>
             </div>
           ) : (
-            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t">
-              <Button variant="outline" onClick={() => toast.success("Slip sent to printer")}><Printer className="h-4 w-4 mr-1" />Print</Button>
-              <Button variant="outline" className="border-red-300 text-red-700 hover:bg-red-50"
-                disabled={!financeCanAct || hasIncompleteAssessment || !hasMismatchAssessment || returning || validating}
-                onClick={() => setShowReturn(true)}>
-                {returning ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Undo2 className="h-4 w-4 mr-1" />}Return for Correction
-              </Button>
-              <Button className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
-                disabled={!allManuallyMatched || !independentChecksMatched || !financeCanAct || validating || returning}
-                onClick={submitValidation}>
-                {validating ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}Validate Payroll
-              </Button>
-              <Button variant="outline" disabled={returning || validating} onClick={closeAndReset}>Cancel</Button>
+            <div className="sticky bottom-0 z-10 flex flex-col gap-3 border-t bg-white/95 py-3 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+              <div className="text-xs text-muted-foreground">
+                Reviewed {reviewedAssessmentCount}/10 · Matched {matchedAssessmentCount} · Not Matched {mismatchedAssessmentCount}
+              </div>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button variant="outline" onClick={() => toast.success("Slip sent to printer")}><Printer className="h-4 w-4 mr-1" />Print</Button>
+                <Button variant="outline" className="border-red-300 text-red-700 hover:bg-red-50"
+                  disabled={!financeCanAct || hasIncompleteAssessment || !hasMismatchAssessment || hasMissingMismatchRemarks || returning || validating}
+                  onClick={() => setShowReturn(true)}>
+                  {returning ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Undo2 className="h-4 w-4 mr-1" />}Return for Correction
+                </Button>
+                <Button className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
+                  disabled={!allManuallyMatched || !independentChecksMatched || !financeCanAct || validating || returning}
+                  onClick={submitValidation}>
+                  {validating ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}Validate Payroll
+                </Button>
+                <Button variant="outline" disabled={returning || validating} onClick={closeAndReset}>Cancel</Button>
+              </div>
             </div>
           )}
           {!readOnly && financeCanAct && !independentChecksMatched && (
@@ -1093,19 +1169,62 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   );
 }
 
-function SectionCard({ title, tone, children }: { title: string; tone: "emerald" | "amber" | "sky" | "slate" | "violet"; children: React.ReactNode }) {
+function SectionCard({ value, title, tone, assessmentStatus, children }: { value: string; title: string; tone: "emerald" | "amber" | "sky" | "slate"; assessmentStatus: string; children: React.ReactNode }) {
   const map = {
     emerald: "border-emerald-200 bg-emerald-50/30",
     amber: "border-amber-200 bg-amber-50/30",
     sky: "border-sky-200 bg-sky-50/30",
     slate: "border-slate-200 bg-slate-50/30",
-    violet: "border-violet-200 bg-violet-50/30",
   };
   return (
-    <Card className={map[tone]}>
-      <CardHeader className="pb-2"><CardTitle className="text-base">{title}</CardTitle></CardHeader>
-      <CardContent className="space-y-3">{children}</CardContent>
-    </Card>
+    <AccordionItem value={value} className={`overflow-hidden rounded-lg border data-[state=open]:ring-1 data-[state=open]:ring-emerald-200 ${map[tone]}`}>
+      <AccordionTrigger className="px-4 py-3 hover:no-underline">
+        <span className="flex w-full flex-wrap items-center justify-between gap-2 pr-2">
+          <span className="font-semibold">{title}</span>
+          <Badge variant="outline" className="shrink-0 bg-white/80">{assessmentStatus}</Badge>
+        </span>
+      </AccordionTrigger>
+      <AccordionContent className="px-4">
+        <div className="space-y-3 pb-4">{children}</div>
+      </AccordionContent>
+    </AccordionItem>
+  );
+}
+
+function AssessmentControl({ item, value, remarks, disabled, onChange, onRemarksChange }: {
+  item: { id: string; area: string; detail: string };
+  value: ManualAssessmentValue | "";
+  remarks: string;
+  disabled: boolean;
+  onChange: (value: ManualAssessmentValue) => void;
+  onRemarksChange: (value: string) => void;
+}) {
+  return (
+    <div className="rounded-md border border-violet-200 bg-white p-3">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="space-y-0.5">
+          <div className="text-sm font-medium">{item.area}</div>
+          <div className="text-xs text-muted-foreground">{item.detail}</div>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <Button type="button" size="sm" variant="outline" aria-pressed={value === "Matched"} disabled={disabled}
+            className={value === "Matched" ? "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700 hover:text-white" : "border-emerald-200 text-emerald-800 hover:bg-emerald-50"}
+            onClick={() => onChange("Matched")}>Matched</Button>
+          <Button type="button" size="sm" variant="outline" aria-pressed={value === "Not Matched"} disabled={disabled}
+            className={value === "Not Matched" ? "border-red-600 bg-red-600 text-white hover:bg-red-700 hover:text-white" : "border-red-200 text-red-800 hover:bg-red-50"}
+            onClick={() => onChange("Not Matched")}>Not Matched</Button>
+          <Badge variant="outline" className="self-center whitespace-nowrap">{value || "Not Reviewed"}</Badge>
+        </div>
+      </div>
+      {value === "Not Matched" && (
+        <div className="mt-3 space-y-1">
+          <Label htmlFor={`assessment-remarks-${item.id}`}>Required remarks for {item.area}</Label>
+          <Textarea id={`assessment-remarks-${item.id}`} value={remarks} disabled={disabled} required
+            aria-required="true" onChange={(event) => onRemarksChange(event.target.value)}
+            placeholder="Explain what did not match." />
+        </div>
+      )}
+    </div>
   );
 }
 

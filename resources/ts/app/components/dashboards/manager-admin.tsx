@@ -65,14 +65,23 @@ const NAV = [
 interface PayrollRow {
   dbId?: number;
   id: string; name: string; date: string; period: string; gross: number; deductions: number; net: number;
+  categoryQuantities: Record<string, number>;
+  categoryRates: Record<string, number | null>;
+  classABoxes: number;
+  classBBoxes: number;
+  specialBoxes: number;
+  specialPrice: number;
+  previousBalance: number;
   validatedBy: string; status: "Draft" | "Submitted" | "Validated" | "Approved" | "Returned";
   returnReason?: string;
 }
 interface RestockRow {
   dbId?: number;
   id: string; item: string; category: string; currentStock: number; reorder: number;
+  liveCurrentStock: number | null;
   currentStockAtRequest: number | null; minimumStockAtRequest: number | null;
   qty: number; requestedBy: string; date: string; status: "Pending Review" | "Approved" | "Completed" | "Returned";
+  priority?: string;
   returnReason?: string;
   reviewedBy?: string;
   finalizedAt?: string;
@@ -254,7 +263,7 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
       {active === "dashboard" && <Dashboard goTo={setActive} payroll={payroll} restock={restock} audit={audit} inventoryItems={data?.inventoryItems || []} productionRecords={data?.productionRecords || []} userName={user.name} />}
       {active === "payroll" && <PayrollApprovals payroll={payroll} onApprove={approvePayroll} onReturn={returnPayroll} />}
       {active === "payroll-history" && <PayrollHistory payroll={payroll} />}
-      {active === "restock" && <RestockRequests restock={restock.filter((request) => request.status === "Pending Review" || request.status === "Approved")} onApprove={approveRestock} onReturn={returnRestock} />}
+      {active === "restock" && <RestockRequests restock={restock.filter((request) => request.status === "Pending Review")} onApprove={approveRestock} onReturn={returnRestock} />}
       {active === "restock-history" && <RestockHistory records={restock.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} />}
       {active === "reports" && <Reports user={user} payroll={payroll} restock={restock} users={users} audit={audit} inventoryItems={data?.inventoryItems || []} productionRecords={data?.productionRecords || []} />}
       {active === "audit" && <AuditHistory audit={audit} />}
@@ -416,6 +425,19 @@ function mapPayrollRow(row: any): PayrollRow {
     gross: Number(row.gross_amount ?? row.gross_income ?? 0),
     deductions: Number(row.total_deductions ?? 0),
     net: Number(row.net_amount ?? row.net_income ?? 0),
+    categoryQuantities: Object.fromEntries([
+      "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+      "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+    ].map((key) => [key, Number(row.production_reconciliation?.source_quantities?.[key] ?? 0)])),
+    categoryRates: Object.fromEntries([
+      "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+      "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+    ].map((key) => [key, row[`${key}_price`] == null ? null : Number(row[`${key}_price`])])),
+    classABoxes: Number(row.class_a_boxes ?? 0),
+    classBBoxes: Number(row.class_b_boxes ?? 0),
+    specialBoxes: Number(row.special_boxes ?? row.special_product_boxes ?? 0),
+    specialPrice: Number(row.special_price ?? 0),
+    previousBalance: Number(row.previous_balance ?? 0),
     validatedBy: row.validated_by_name ?? String(row.validated_by ?? "Finance Officer"),
     status,
     returnReason: row.return_reason ?? row.remarks ?? "",
@@ -423,12 +445,15 @@ function mapPayrollRow(row: any): PayrollRow {
 }
 
 function mapRestockRow(row: any): RestockRow {
+  const liveCurrentStock = row.inventory_current_quantity == null ? null : Number(row.inventory_current_quantity);
+
   return {
     dbId: Number(row.id) || undefined,
     id: String(row.request_no ?? row.id),
     item: row.material_name ?? row.inventory_item_name ?? "",
     category: row.category ?? row.inventory_category ?? "Not specified",
-    currentStock: Number(row.current_quantity ?? 0),
+    currentStock: liveCurrentStock ?? 0,
+    liveCurrentStock,
     reorder: Number(row.minimum_stock ?? 0),
     currentStockAtRequest: row.current_quantity_at_request == null ? null : Number(row.current_quantity_at_request),
     minimumStockAtRequest: row.minimum_stock_at_request == null ? null : Number(row.minimum_stock_at_request),
@@ -444,11 +469,12 @@ function mapRestockRow(row: any): RestockRow {
     deliveryNotes: row.delivery_notes ?? "",
     notes: row.notes ?? "",
     reason: row.reason ?? "",
+    priority: String(row.priority ?? "normal").toLowerCase() === "urgent" ? "Urgent" : "Normal",
   };
 }
 
 function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | null {
-  if (request.status !== "Completed" && request.status !== "Returned") {
+  if (request.status !== "Approved" && request.status !== "Completed" && request.status !== "Returned") {
     return null;
   }
 
@@ -457,6 +483,9 @@ function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | nul
     materialName: request.item || "N/A",
     category: request.category || "N/A",
     requestedQuantity: request.qty,
+    currentQuantityAtRequest: request.currentStockAtRequest,
+    minimumStockAtRequest: request.minimumStockAtRequest,
+    priority: request.priority,
     actualQuantityReceived: request.actualQuantityReceived,
     requestedBy: request.requestedBy || "N/A",
     approvedOrReturnedBy: request.reviewedBy || "N/A",
@@ -465,7 +494,7 @@ function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | nul
     finalStatus: request.status,
     reason: request.reason ?? "N/A",
     notes: request.notes || "N/A",
-    approvalOrReturnReason: request.status === "Returned" ? request.returnReason || "N/A" : "N/A",
+    approvalOrReturnReason: request.returnReason || "N/A",
     deliveryReference: request.deliveryReference || "N/A",
     deliveryNotes: request.deliveryNotes || "N/A",
   };
@@ -779,9 +808,26 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
                   <Field label="Period" value={view.period} />
                   <Field label="Validated By" value={view.validatedBy} />
                 </div>
+                <div className="rounded-md border p-3">
+                  <p className="mb-2 font-semibold text-emerald-700">Seven-category earnings review</p>
+                  {(["class_a_big_hands", "class_a_small_hands", "class_a_cps", "class_b_big_hands", "class_b_small_hands", "class_b_cps"] as const).every((key) => view.categoryRates[key] !== null) ? (
+                    <Table>
+                      <TableHeader><TableRow><TableHead>Category</TableHead><TableHead className="text-right">Boxes</TableHead><TableHead className="text-right">Rate</TableHead><TableHead className="text-right">Subtotal</TableHead></TableRow></TableHeader>
+                      <TableBody>
+                        {([
+                          ["class_a_big_hands", "Class A — Big Hands"], ["class_a_small_hands", "Class A — Small Hands"], ["class_a_cps", "Class A — CPs"],
+                          ["class_b_big_hands", "Class B — Big Hands"], ["class_b_small_hands", "Class B — Small Hands"], ["class_b_cps", "Class B — CPs"],
+                        ] as const).map(([key, label]) => <TableRow key={key}><TableCell>{label}</TableCell><TableCell className="text-right">{view.categoryQuantities[key]}</TableCell><TableCell className="text-right">₱{(view.categoryRates[key] ?? 0).toLocaleString()}</TableCell><TableCell className="text-right">₱{((view.categoryQuantities[key] ?? 0) * (view.categoryRates[key] ?? 0)).toLocaleString()}</TableCell></TableRow>)}
+                        <TableRow><TableCell>Special Product</TableCell><TableCell className="text-right">{view.specialBoxes}</TableCell><TableCell className="text-right">₱{view.specialPrice.toLocaleString()}</TableCell><TableCell className="text-right">₱{(view.specialBoxes * view.specialPrice).toLocaleString()}</TableCell></TableRow>
+                        <TableRow className="font-semibold"><TableCell colSpan={3}>Saved Gross Pay</TableCell><TableCell className="text-right">₱{view.gross.toLocaleString()}</TableCell></TableRow>
+                      </TableBody>
+                    </Table>
+                  ) : <p className="text-sm text-amber-700">Legacy three-rate payroll. Saved historical gross and rates are shown as read-only; this slip requires correction before approval.</p>}
+                </div>
                 <Table>
                   <TableBody>
                     <TableRow><TableCell>Gross Pay</TableCell><TableCell className="text-right">₱{view.gross.toLocaleString()}</TableCell></TableRow>
+                    {view.previousBalance > 0 && <TableRow><TableCell>Previous Unpaid Balance</TableCell><TableCell className="text-right text-red-600">−₱{view.previousBalance.toLocaleString()}</TableCell></TableRow>}
                     <TableRow><TableCell>Total Deductions</TableCell><TableCell className="text-right text-red-600">−₱{view.deductions.toLocaleString()}</TableCell></TableRow>
                     <TableRow className="bg-emerald-50"><TableCell><strong>Net Pay</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">₱{view.net.toLocaleString()}</strong></TableCell></TableRow>
                   </TableBody>
@@ -1078,30 +1124,61 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
         <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
           {view && (
             <>
-              <DialogHeader><DialogTitle>Restock Request — {view.id}</DialogTitle></DialogHeader>
-              <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-md">
-                <Field label="Item" value={view.item} />
-                <Field label="Category" value={view.category} />
-                <Field label="Current Qty at Request" value={String(view.currentStockAtRequest ?? "N/A")} />
-                <Field label="Minimum Stock at Request" value={String(view.minimumStockAtRequest ?? "N/A")} />
-                <Field label="Requested Qty" value={view.qty.toLocaleString()} />
-                <Field label="Requested By" value={view.requestedBy} />
-                <Field label="Date Requested" value={view.date} />
-                <div className="space-y-1"><div className="text-xs text-muted-foreground">Status</div><RestockBadge s={view.status} /></div>
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2 text-emerald-800">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-md bg-emerald-100 text-emerald-700"><Eye className="h-5 w-5" /></span>
+                  Restock Request Details
+                </DialogTitle>
+                <DialogDescription>Review the saved request details and decision history.</DialogDescription>
+              </DialogHeader>
+              <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
+                <section className="rounded-md border border-emerald-200 bg-emerald-50/70 p-4">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="space-y-1">
+                      <div className="text-xs font-medium uppercase tracking-wide text-emerald-700">Request ID</div>
+                      <div className="break-words text-lg font-semibold text-slate-950">{view.id}</div>
+                      <div className="text-sm text-slate-600">Requested by {view.requestedBy} on {view.date}</div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <RestockBadge s={view.status} />
+                      <Badge className={view.priority === "Urgent" ? "bg-red-100 text-red-800" : "bg-sky-100 text-sky-800"}>{view.priority || "Normal"} Priority</Badge>
+                    </div>
+                  </div>
+                </section>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_220px]">
+                  <section className="rounded-md border bg-white p-4">
+                    <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-800"><PackagePlus className="h-4 w-4 text-emerald-700" />Material Information</div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <Field label="Material" value={view.item || "N/A"} />
+                      <Field label="Category" value={view.category || "N/A"} />
+                      <Field label="Current Qty at Request" value={String(view.currentStockAtRequest ?? "N/A")} />
+                      <Field label="Minimum Stock at Request" value={String(view.minimumStockAtRequest ?? "N/A")} />
+                    </div>
+                  </section>
+                  <section className="rounded-md border bg-slate-50 p-4">
+                    <div className="mb-3 text-sm font-semibold text-slate-800">Request Summary</div>
+                    <div className="space-y-3">
+                      <div><div className="text-xs text-muted-foreground">Requested Quantity</div><div className="text-2xl font-semibold text-emerald-700">{view.qty.toLocaleString()}</div></div>
+                      <div><div className="text-xs text-muted-foreground">Stock Gap</div><div className="font-medium text-slate-900">{view.currentStockAtRequest == null || view.minimumStockAtRequest == null ? "N/A" : Math.max(0, view.minimumStockAtRequest - view.currentStockAtRequest).toLocaleString()}</div></div>
+                    </div>
+                  </section>
+                </div>
+
+                <section className="rounded-md border bg-white p-4">
+                  <div className="mb-2 text-sm font-semibold text-slate-800">Reason for Restock</div>
+                  <p className="whitespace-pre-wrap rounded-md bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{view.reason || "No reason provided."}</p>
+                  {view.notes && <div className="mt-3"><div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Additional Notes</div><p className="whitespace-pre-wrap rounded-md border bg-white p-3 text-sm text-slate-700">{view.notes}</p></div>}
+                </section>
+
+                {view.status !== "Pending Review" && (view.reviewedBy || view.finalizedAt || view.returnReason) && (
+                  <section className="grid grid-cols-1 gap-3 rounded-md border bg-slate-50 p-4 sm:grid-cols-2">
+                    {view.reviewedBy && <Field label="Decision By" value={view.reviewedBy} />}
+                    {view.finalizedAt && <Field label="Decision Date" value={formatDatabaseDateTime(view.finalizedAt)} />}
+                    {view.returnReason && <div className="sm:col-span-2"><Field label={view.status === "Returned" ? "Return Reason" : "Decision Notes"} value={view.returnReason} /></div>}
+                  </section>
+                )}
               </div>
-              {view.reason && <Field label="Reason for Restock" value={view.reason} />}
-              {view.notes && <Field label="Additional Notes" value={view.notes} />}
-              {view.status !== "Pending Review" && (view.reviewedBy || view.finalizedAt) && (
-                <div className="grid grid-cols-2 gap-3 rounded-md border bg-white p-3">
-                  {view.reviewedBy && <Field label="Reviewed By" value={view.reviewedBy} />}
-                  {view.finalizedAt && <Field label="Decision Date" value={formatDatabaseDateTime(view.finalizedAt)} />}
-                </div>
-              )}
-              {view.returnReason && (
-                <div className="p-3 border border-red-200 bg-red-50 rounded-md text-red-800 text-sm">
-                  <strong>Return Reason:</strong> {view.returnReason}
-                </div>
-              )}
               <div className="flex flex-col gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto"><Button variant="outline" onClick={() => setView(null)}>Close</Button></div>
             </>
           )}
@@ -1124,7 +1201,8 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field label="Request ID" value={confirmingApproval.id} />
                   <Field label="Item" value={confirmingApproval.item} />
-                  <Field label="Current Stock" value={String(confirmingApproval.currentStock)} />
+                  <Field label="Stock at Request" value={confirmingApproval.currentStockAtRequest == null ? "N/A" : String(confirmingApproval.currentStockAtRequest)} />
+                  <Field label="Current Stock (Live)" value={confirmingApproval.liveCurrentStock == null ? "N/A" : String(confirmingApproval.liveCurrentStock)} />
                   <Field label="Requested Quantity" value={confirmingApproval.qty.toLocaleString()} />
                 </div>
               </div>

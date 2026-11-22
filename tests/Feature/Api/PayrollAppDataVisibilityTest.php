@@ -98,7 +98,32 @@ class PayrollAppDataVisibilityTest extends TestCase
         ]);
     }
 
-    private function createPayrollSlip(string $slipNumber, string $validationStatus, string $approvalStatus = 'Pending Approval'): int
+    public function test_historical_previous_balance_is_preserved_for_finance_and_manager_review(): void
+    {
+        $slipId = $this->createPayrollSlip('BP-PREVIOUS-HISTORY', 'Validated', 'Pending Manager Approval', 17);
+
+        $financeUser = User::factory()->create(['role' => 'finance_officer', 'active' => true]);
+        $this->actingAs($financeUser, 'web');
+        $financeSlip = collect($this->getJson('/api/app-data?role=finance_officer')->assertOk()->json('payrollSlips'))
+            ->firstWhere('id', $slipId);
+
+        $this->assertNotNull($financeSlip);
+        $this->assertSame(17.0, (float) $financeSlip['previous_balance']);
+        $this->assertSame('17.00', $financeSlip['production_reconciliation']['financial']['calculated_total_deductions']);
+        $this->assertSame('83.00', $financeSlip['production_reconciliation']['financial']['calculated_net_amount']);
+
+        $managerUser = User::factory()->create(['role' => 'manager_admin', 'active' => true]);
+        $this->actingAs($managerUser, 'web');
+        $managerSlip = collect($this->getJson('/api/app-data?role=manager_admin')->assertOk()->json('payrollSlips'))
+            ->firstWhere('id', $slipId);
+
+        $this->assertNotNull($managerSlip);
+        $this->assertSame(17.0, (float) $managerSlip['previous_balance']);
+        $this->assertSame(17.0, (float) $managerSlip['total_deductions']);
+        $this->assertSame(83.0, (float) $managerSlip['net_amount']);
+    }
+
+    private function createPayrollSlip(string $slipNumber, string $validationStatus, string $approvalStatus = 'Pending Approval', float $previousBalance = 0): int
     {
         $beneficiaryCode = 'BEN-'.str_replace('-', '', $slipNumber);
         $codeColumn = Schema::hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
@@ -136,15 +161,21 @@ class PayrollAppDataVisibilityTest extends TestCase
             'special_boxes' => 0,
             'class_a_price' => 100,
             'class_b_price' => 0,
+            'class_a_big_hands_price' => 100,
+            'class_a_small_hands_price' => 0,
+            'class_a_cps_price' => 0,
+            'class_b_big_hands_price' => 0,
+            'class_b_small_hands_price' => 0,
+            'class_b_cps_price' => 0,
             'special_price' => 0,
             'gross_amount' => 100,
             'credit_deduction' => 0,
             'material_deduction' => 0,
-            'previous_balance' => 0,
+            'previous_balance' => $previousBalance,
             'labor_cost' => 0,
             'other_deductions' => 0,
-            'total_deductions' => 0,
-            'net_amount' => 100,
+            'total_deductions' => $previousBalance,
+            'net_amount' => 100 - $previousBalance,
             'validation_status' => $validationStatus,
             'approval_status' => $approvalStatus,
         ]);

@@ -28,6 +28,16 @@ class PayrollSlipController extends Controller
         'net',
     ];
 
+    /** @var array<string, array<int, string>> */
+    private const PRODUCTION_CATEGORY_SOURCE_FIELDS = [
+        'class_a_big_hands' => ['class_a_big_hands', 'class_a_big'],
+        'class_a_small_hands' => ['class_a_small_hands', 'class_a_small'],
+        'class_a_cps' => ['class_a_cps', 'class_a_cp'],
+        'class_b_big_hands' => ['class_b_big_hands', 'class_b_big'],
+        'class_b_small_hands' => ['class_b_small_hands', 'class_b_small'],
+        'class_b_cps' => ['class_b_cps', 'class_b_cp'],
+    ];
+
     public function statistics(): JsonResponse
     {
         if (! Schema::hasTable('payroll_slips')) {
@@ -58,6 +68,9 @@ class PayrollSlipController extends Controller
     {
         $requestPayload = $this->validatedPayload($request);
         abort_if($requestPayload['validation_status'] !== 'Draft', 422, 'New payroll slips must be saved as Draft before they can be submitted for validation.');
+        if ($this->moneyToCents($requestPayload['previous_balance'] ?? 0) !== 0) {
+            $this->rejectPayrollMismatch('previous_balance', 'Previous unpaid balance is unavailable without a verified obligation source and must be zero for new payroll slips.');
+        }
 
         $record = DB::transaction(function () use ($requestPayload): object {
             $payload = $this->calculatePayrollPayload($requestPayload, lockProductionSources: true);
@@ -87,6 +100,14 @@ class PayrollSlipController extends Controller
             $currentStatus = $current->validation_status ?? 'Draft';
             abort_if(($current->approval_status ?? '') === 'Approved', 422, 'Approved payroll slips cannot be edited.');
             abort_unless(in_array($currentStatus, ['Draft', 'Returned for Correction'], true), 422, 'Only Draft or returned payroll slips can be edited.');
+
+            $savedPreviousBalance = $current->previous_balance ?? 0;
+            if (array_key_exists('previous_balance', $requestPayload)
+                && $requestPayload['previous_balance'] !== null
+                && $this->moneyToCents($requestPayload['previous_balance']) !== $this->moneyToCents($savedPreviousBalance)) {
+                $this->rejectPayrollMismatch('previous_balance', 'An existing previous unpaid balance is preserved and cannot be changed without a verified obligation source.');
+            }
+            $requestPayload['previous_balance'] = $savedPreviousBalance;
 
             $payload = $this->calculatePayrollPayload($requestPayload, lockProductionSources: true);
             if ($currentStatus === 'Returned for Correction' && $payload['validation_status'] === 'Draft') {
@@ -406,6 +427,12 @@ class PayrollSlipController extends Controller
             abort(503, 'Payroll production source tracking is unavailable. Apply the payroll production sources migration before preparing payroll.');
         }
 
+        foreach (array_keys(self::PRODUCTION_CATEGORY_SOURCE_FIELDS) as $category) {
+            if (! Schema::hasColumn('payroll_slips', "{$category}_price")) {
+                abort(503, 'Seven-rate payroll pricing is unavailable. Apply the payroll category-rate migration before preparing payroll.');
+            }
+        }
+
         $production = $this->productionSourceSummary(
             (int) $payload['beneficiary_id'],
             $payload['payroll_period'],
@@ -425,12 +452,20 @@ class PayrollSlipController extends Controller
             $payload[$field] = $expected;
         }
 
+        foreach (self::PRODUCTION_CATEGORY_SOURCE_FIELDS as $category => $_sourceFields) {
+            if (array_key_exists($category, $payload) && (int) $payload[$category] !== $production[$category]) {
+                $this->rejectPayrollMismatch($category, 'The submitted category quantity does not match the linked Production Clerk records. Refresh the production details and try again.');
+            }
+        }
+
         $payload['production_sources'] = $production['references'];
         $payload['harvest_date'] = $production['harvest_date'];
 
-        $grossCents = ($production['class_a_boxes'] * $this->moneyToCents($payload['class_a_price']))
-            + ($production['class_b_boxes'] * $this->moneyToCents($payload['class_b_price']))
-            + ($production['special_boxes'] * $this->moneyToCents($payload['special_price']));
+        $grossCents = 0;
+        foreach (self::PRODUCTION_CATEGORY_SOURCE_FIELDS as $category => $_sourceFields) {
+            $grossCents += $production[$category] * $this->moneyToCents($payload["{$category}_price"]);
+        }
+        $grossCents += $production['special_boxes'] * $this->moneyToCents($payload['special_price']);
         $grossAmount = $this->centsToMoney($grossCents);
         $this->assertClientMoneyMatches($payload, 'gross_amount', $grossAmount);
 
@@ -470,7 +505,7 @@ class PayrollSlipController extends Controller
 
     /**
      * @param  array<int, array{source_table: string, id: int}>  $sources
-     * @return array{references: array<int, array{source_table: string, source_record_id: int}>, class_a_boxes: int, class_b_boxes: int, special_boxes: int, harvest_date: string}
+     * @return array{references: array<int, array{source_table: string, source_record_id: int}>, class_a_big_hands: int, class_a_small_hands: int, class_a_cps: int, class_b_big_hands: int, class_b_small_hands: int, class_b_cps: int, class_a_boxes: int, class_b_boxes: int, special_boxes: int, harvest_date: string}
      */
     private function productionSourceSummary(int $beneficiaryId, string $payrollPeriod, array $sources, bool $lockForUpdate = false): array
     {
@@ -481,8 +516,7 @@ class PayrollSlipController extends Controller
 
         $references = [];
         $seenSources = [];
-        $classABoxes = 0;
-        $classBBoxes = 0;
+        $categoryBoxes = array_fill_keys(array_keys(self::PRODUCTION_CATEGORY_SOURCE_FIELDS), 0);
         $specialBoxes = 0;
         $dates = [];
 
@@ -519,12 +553,9 @@ class PayrollSlipController extends Controller
             }
             $dates[] = $date;
 
-            $classABoxes += $this->productionQuantity($table, $sourceRecord, ['class_a_big_hands', 'class_a_big'])
-                + $this->productionQuantity($table, $sourceRecord, ['class_a_small_hands', 'class_a_small'])
-                + $this->productionQuantity($table, $sourceRecord, ['class_a_cps', 'class_a_cp']);
-            $classBBoxes += $this->productionQuantity($table, $sourceRecord, ['class_b_big_hands', 'class_b_big'])
-                + $this->productionQuantity($table, $sourceRecord, ['class_b_small_hands', 'class_b_small'])
-                + $this->productionQuantity($table, $sourceRecord, ['class_b_cps', 'class_b_cp']);
+            foreach (self::PRODUCTION_CATEGORY_SOURCE_FIELDS as $category => $sourceFields) {
+                $categoryBoxes[$category] += $this->productionQuantity($table, $sourceRecord, $sourceFields);
+            }
             $specialBoxes += $this->productionQuantity($table, $sourceRecord, ['special_total', 'special_product']);
 
             $references[] = [
@@ -550,8 +581,12 @@ class PayrollSlipController extends Controller
 
         sort($dates);
 
+        $classABoxes = $categoryBoxes['class_a_big_hands'] + $categoryBoxes['class_a_small_hands'] + $categoryBoxes['class_a_cps'];
+        $classBBoxes = $categoryBoxes['class_b_big_hands'] + $categoryBoxes['class_b_small_hands'] + $categoryBoxes['class_b_cps'];
+
         return [
             'references' => $references,
+            ...$categoryBoxes,
             'class_a_boxes' => $classABoxes,
             'class_b_boxes' => $classBBoxes,
             'special_boxes' => $specialBoxes,
@@ -560,7 +595,7 @@ class PayrollSlipController extends Controller
     }
 
     /** @param array{start: string, end: string} $period
-     *  @return array<int, string>
+     * @return array<int, string>
      */
     private function productionSourceKeysForPeriod(int $beneficiaryId, array $period): array
     {
@@ -805,6 +840,16 @@ class PayrollSlipController extends Controller
 
     private function assertStoredProductionAndFinancialsMatch(object $payrollSlip, Collection $credits): void
     {
+        foreach (array_keys(self::PRODUCTION_CATEGORY_SOURCE_FIELDS) as $category) {
+            if (! Schema::hasColumn('payroll_slips', "{$category}_price")) {
+                abort(503, 'Seven-rate payroll pricing is unavailable. Apply the payroll category-rate migration before continuing.');
+            }
+
+            if ($payrollSlip->{"{$category}_price"} === null) {
+                $this->rejectPayrollMismatch('category_rates', 'This legacy payroll uses the prior three-rate structure. Enter all six category rates and resubmit it for reconciliation before it can proceed.');
+            }
+        }
+
         $sources = $this->storedProductionSources($payrollSlip);
         if ($sources === []) {
             $this->rejectPayrollMismatch('production_sources', 'This payroll slip has no traceable production source records and cannot proceed.');
@@ -829,9 +874,11 @@ class PayrollSlipController extends Controller
             }
         }
 
-        $grossCents = ($production['class_a_boxes'] * $this->moneyToCents($payrollSlip->class_a_price ?? 0))
-            + ($production['class_b_boxes'] * $this->moneyToCents($payrollSlip->class_b_price ?? 0))
-            + ($production['special_boxes'] * $this->moneyToCents($payrollSlip->special_price ?? 0));
+        $grossCents = 0;
+        foreach (self::PRODUCTION_CATEGORY_SOURCE_FIELDS as $category => $_sourceFields) {
+            $grossCents += $production[$category] * $this->moneyToCents($payrollSlip->{"{$category}_price"});
+        }
+        $grossCents += $production['special_boxes'] * $this->moneyToCents($payrollSlip->special_price ?? 0);
         $storedGross = $payrollSlip->gross_amount ?? $payrollSlip->gross_income ?? 0;
         if ($this->moneyToCents($storedGross) !== $grossCents) {
             $this->rejectPayrollMismatch('gross_amount', 'Saved gross income does not match the referenced quantities and payroll rates.');
@@ -954,11 +1001,23 @@ class PayrollSlipController extends Controller
             'class_a_boxes' => ['nullable', 'integer', 'min:0'],
             'class_b_boxes' => ['nullable', 'integer', 'min:0'],
             'special_boxes' => ['nullable', 'integer', 'min:0'],
-            'class_a_price' => ['required', 'numeric', 'min:0'],
-            'class_b_price' => ['required', 'numeric', 'min:0'],
-            'special_price' => ['required', 'numeric', 'min:0'],
+            'class_a_big_hands' => ['nullable', 'integer', 'min:0'],
+            'class_a_small_hands' => ['nullable', 'integer', 'min:0'],
+            'class_a_cps' => ['nullable', 'integer', 'min:0'],
+            'class_b_big_hands' => ['nullable', 'integer', 'min:0'],
+            'class_b_small_hands' => ['nullable', 'integer', 'min:0'],
+            'class_b_cps' => ['nullable', 'integer', 'min:0'],
+            'class_a_price' => ['nullable', 'numeric', 'min:0'],
+            'class_b_price' => ['nullable', 'numeric', 'min:0'],
+            'class_a_big_hands_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'class_a_small_hands_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'class_a_cps_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'class_b_big_hands_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'class_b_small_hands_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'class_b_cps_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
+            'special_price' => ['required', 'numeric', 'min:0', 'decimal:0,2'],
             'material_deduction' => ['nullable', 'numeric', 'min:0'],
-            'previous_balance' => ['nullable', 'numeric', 'min:0'],
+            'previous_balance' => ['nullable', 'numeric', 'min:0', 'decimal:0,2'],
             'labor_cost' => ['nullable', 'numeric', 'min:0'],
             'other_deductions' => ['nullable', 'numeric', 'min:0'],
             'other_deduction_items' => ['nullable', 'array'],
@@ -987,8 +1046,14 @@ class PayrollSlipController extends Controller
             'class_a_boxes' => $payload['class_a_boxes'] ?? 0,
             'class_b_boxes' => $payload['class_b_boxes'] ?? 0,
             'special_boxes' => $payload['special_boxes'] ?? 0,
-            'class_a_price' => $payload['class_a_price'] ?? 0,
-            'class_b_price' => $payload['class_b_price'] ?? 0,
+            'class_a_price' => $current?->class_a_price ?? 0,
+            'class_b_price' => $current?->class_b_price ?? 0,
+            'class_a_big_hands_price' => $payload['class_a_big_hands_price'],
+            'class_a_small_hands_price' => $payload['class_a_small_hands_price'],
+            'class_a_cps_price' => $payload['class_a_cps_price'],
+            'class_b_big_hands_price' => $payload['class_b_big_hands_price'],
+            'class_b_small_hands_price' => $payload['class_b_small_hands_price'],
+            'class_b_cps_price' => $payload['class_b_cps_price'],
             'special_price' => $payload['special_price'] ?? 0,
             'material_deduction' => $payload['material_deduction'] ?? 0,
             'previous_balance' => $payload['previous_balance'] ?? 0,

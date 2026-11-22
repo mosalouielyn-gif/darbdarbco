@@ -622,6 +622,36 @@ export async function stockInInventoryItem(
   return data;
 }
 
+export async function stockInInventoryBatch(
+  payload: {
+    idempotency_key: string;
+    receipt_no: string;
+    stock_date: string;
+    notes?: string;
+    items: Array<{
+      inventory_item_id: number;
+      quantity: number;
+      unit_cost: number;
+      supplier: string;
+      expiry_date?: string | null;
+    }>;
+  },
+): Promise<any> {
+  const response = await apiFetch("/api/inventory-items/stock-in-batch", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data?.message || "Unable to save Stock-In batch.");
+  }
+
+  return data;
+}
+
 export async function releaseInventoryItem(
   id: string | number,
   payload: {

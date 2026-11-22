@@ -88,6 +88,12 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             'special_boxes' => 0,
             'class_a_price' => 100,
             'class_b_price' => 0,
+            'class_a_big_hands_price' => 100,
+            'class_a_small_hands_price' => 0,
+            'class_a_cps_price' => 0,
+            'class_b_big_hands_price' => 0,
+            'class_b_small_hands_price' => 0,
+            'class_b_cps_price' => 0,
             'special_price' => 0,
             'gross_amount' => 100,
             'credit_deduction' => 65,
@@ -168,6 +174,23 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             ->assertJsonValidationErrors('manual_assessments');
         $this->assertDatabaseHas('payroll_slips', ['id' => $slipId, 'approval_status' => 'Pending Manager Approval']);
         $this->assertDatabaseCount('credit_deductions', 0);
+    }
+
+    public function test_manager_approval_rejects_category_rate_mismatch_before_credit_posting(): void
+    {
+        $beneficiaryId = $this->createBeneficiary('BEN-CATEGORY-MISMATCH');
+        $creditId = $this->createCreditTransaction('BEN-CATEGORY-MISMATCH', 25.00);
+        $slipId = $this->createPayrollSlip($beneficiaryId, 'BP-CATEGORY-MISMATCH', 'Validated', 25.00);
+        DB::table('payroll_slips')->where('id', $slipId)->update(['class_a_big_hands_price' => 120]);
+        $this->actAsManager();
+
+        $this->putJson("/api/payroll-slips/{$slipId}/manager-approve", [])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('gross_amount');
+
+        $this->assertDatabaseHas('payroll_slips', ['id' => $slipId, 'approval_status' => 'Pending Manager Approval']);
+        $this->assertDatabaseHas('credit_transactions', ['id' => $creditId, 'remaining_balance' => '25.00']);
+        $this->assertDatabaseMissing('credit_deductions', ['payroll_slip_id' => $slipId]);
     }
 
     public function test_stale_draft_submission_is_rejected_without_rewriting_saved_payroll_amounts(): void
@@ -609,6 +632,12 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             'special_boxes' => 0,
             'class_a_price' => 100,
             'class_b_price' => 0,
+            'class_a_big_hands_price' => 100,
+            'class_a_small_hands_price' => 0,
+            'class_a_cps_price' => 0,
+            'class_b_big_hands_price' => 0,
+            'class_b_small_hands_price' => 0,
+            'class_b_cps_price' => 0,
             'special_price' => 0,
             'credit_deduction' => $creditDeduction,
             'material_deduction' => $creditDeduction,

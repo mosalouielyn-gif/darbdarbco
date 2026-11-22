@@ -15,13 +15,13 @@ import { Checkbox } from "../ui/checkbox";
 import {
   LayoutDashboard, Boxes, ArrowDownCircle, ArrowUpCircle, CreditCard, History,
   FileBarChart2, AlertTriangle, Package, TrendingUp, Plus, Search, Edit, Eye,
-  Trash2, Undo2, ChevronLeft, ChevronRight, ChevronDown, Check, CheckCircle2, Upload, Lock, Loader2, ShoppingCart, Receipt, Banknote, Bell,
+  Trash2, Undo2, ChevronLeft, ChevronRight, ChevronDown, Check, CheckCircle2, Upload, Loader2, ShoppingCart, Receipt, Banknote, Bell,
 } from "lucide-react";
 import { User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
 import { RestockHistory, type RestockHistoryRecord } from "../restock-history";
-import { adjustInventoryItem, cancelRestockRequest, confirmRestockDelivery, createInventoryItem, createRestockRequest, createSalesCheckout, getRestockDecisionNotifications, markRestockDecisionNotificationAsRead, releaseInventoryItem, returnBorrowedMaterial, stockInInventoryItem, updateInventoryItem, updateInventoryItemStatus, updateRestockRequest, type RestockDecisionNotification } from "../../lib/api";
+import { adjustInventoryItem, cancelRestockRequest, confirmRestockDelivery, createInventoryItem, createRestockRequest, createSalesCheckout, getRestockDecisionNotifications, markRestockDecisionNotificationAsRead, releaseInventoryItem, returnBorrowedMaterial, stockInInventoryBatch, updateInventoryItem, updateInventoryItemStatus, updateRestockRequest, type RestockDecisionNotification } from "../../lib/api";
 import { addDaysSystemDate, currentSystemTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, formatSystemDateTime, todaySystemDate } from "../../lib/date-time";
 import { usePersistentState } from "../../lib/use-persistent-state";
 import { BeneficiaryOption, buildActiveBeneficiaryOptions } from "../../lib/beneficiary-options";
@@ -53,7 +53,55 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationRequestId, setNotificationRequestId] = useState<number | null>(null);
   const [suggestedRestockItemId, setSuggestedRestockItemId] = useState<string | null>(null);
+  const [deliveringRestockRequest, setDeliveringRestockRequest] = useState<RestockRequest | null>(null);
+  const [savingRestockDelivery, setSavingRestockDelivery] = useState(false);
   const beneficiaries = buildProductionBeneficiaryOptions(data);
+
+  const handleConfirmRestockDelivery = async (quantityReceived: number, deliveryReference: string, deliveryNotes: string) => {
+    if (!deliveringRestockRequest || savingRestockDelivery) return;
+    if (deliveringRestockRequest.status !== "Approved") {
+      toast.error("Only approved restock requests can be confirmed as delivered.");
+      return;
+    }
+
+    setSavingRestockDelivery(true);
+    try {
+      const saved = await confirmRestockDelivery(deliveringRestockRequest.dbId ?? deliveringRestockRequest.id, {
+        quantity_received: quantityReceived,
+        delivery_reference: deliveryReference,
+        delivery_notes: deliveryNotes,
+        user_id: currentUserId(user),
+        user_name: user.name,
+      });
+      const mapped = {
+        ...mapRestockRequest(saved),
+        actualQuantityReceived: quantityReceived,
+        deliveryReference,
+        deliveryNotes,
+        finalizedAt: saved.delivery_at ?? todayInputDate(),
+      };
+      setRestockRows((current) => current.map((request) => request.id === deliveringRestockRequest.id ? mapped : request));
+      setItems((current) => current.map((item) => {
+        const sameItem = deliveringRestockRequest.itemDbId
+          ? Number(inventoryRecordId(item)) === deliveringRestockRequest.itemDbId
+          : item.name === deliveringRestockRequest.material;
+        return sameItem ? { ...item, onHand: item.onHand + quantityReceived, updated: todayInputDate() } : item;
+      }));
+      toast.success("Delivery confirmed and inventory stock updated");
+      setDeliveringRestockRequest(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to confirm delivery.");
+    } finally {
+      setSavingRestockDelivery(false);
+    }
+  };
+
+  const openRestockDelivery = (requestId: string) => {
+    const request = restockRows.find((item) => item.id === requestId);
+    if (request?.status === "Approved") {
+      setDeliveringRestockRequest(request);
+    }
+  };
 
   useEffect(() => {
     if (data?.inventoryItems?.length) {
@@ -192,7 +240,13 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           onNotificationRequestOpened={() => setNotificationRequestId(null)}
         />
       )}
-      {active === "restock-history" && <RestockHistory records={restockRows.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} />}
+      {active === "restock-history" && <RestockHistory records={restockRows.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} onConfirmDelivery={openRestockDelivery} />}
+      <ConfirmRestockDeliveryDialog
+        request={deliveringRestockRequest}
+        saving={savingRestockDelivery}
+        onOpenChange={(open) => !open && !savingRestockDelivery && setDeliveringRestockRequest(null)}
+        onConfirm={handleConfirmRestockDelivery}
+      />
     </DarbcoLayout>
   );
 }
@@ -753,7 +807,7 @@ function mapRestockRequest(row: any): RestockRequest {
     material: resolveRestockMaterialName(row),
     category: row.category ?? row.inventory_category ?? "Not specified",
     current: Number(row.current_quantity ?? 0),
-    minimumStock: Number(row.minimum_stock ?? 0),
+    minimumStock: row.minimum_stock_at_request == null ? undefined : Number(row.minimum_stock_at_request),
     currentAtRequest: row.current_quantity_at_request == null ? null : Number(row.current_quantity_at_request),
     minimumStockAtRequest: row.minimum_stock_at_request == null ? null : Number(row.minimum_stock_at_request),
     requested: Number(row.requested_quantity ?? row.quantity ?? 0),
@@ -982,6 +1036,7 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
   beneficiaries: BeneficiaryOption[];
 }) {
   const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
   const [cart, setCart] = useState<PosCartItem[]>([]);
   const [customerType, setCustomerType] = useState<"registered" | "walk-in">("registered");
   const [customer, setCustomer] = useState("");
@@ -990,10 +1045,14 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
   const [transactionFilter, setTransactionFilter] = useState<"all" | "Cash" | "Beneficiary Credit">("all");
   const [saving, setSaving] = useState(false);
   const activeItems = items.filter((item) => item.active !== false);
+  const availableCategories = Array.from(new Set(activeItems.map((item) => item.category.trim()).filter(Boolean)))
+    .sort((left, right) => left.localeCompare(right));
   const query = search.trim().toLowerCase();
-  const filteredItems = activeItems.filter((item) =>
-    !query || `${item.name} ${item.id} ${item.category}`.toLowerCase().includes(query)
-  );
+  const filteredItems = activeItems.filter((item) => {
+    const matchesSearch = !query || `${item.name} ${item.id} ${item.category}`.toLowerCase().includes(query);
+    const matchesCategory = categoryFilter === "all" || item.category.trim() === categoryFilter;
+    return matchesSearch && matchesCategory;
+  });
   const selectedBeneficiary = beneficiaries.find((item) => item.id === customer);
   const isWalkInCustomer = customerType === "walk-in";
   const customerName = isWalkInCustomer ? manualCustomer.trim() : selectedBeneficiary?.name || "";
@@ -1138,9 +1197,21 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
             <CardDescription>Search or select an item from active inventory.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="relative">
-              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
-              <Input className="h-9 pl-8" placeholder="Search item name, material ID, or category..." value={search} onChange={(event) => setSearch(event.target.value)} />
+            <div className="grid items-end gap-2 sm:grid-cols-[minmax(0,1fr)_220px]">
+              <div className="relative">
+                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                <Input className="h-9 pl-8" placeholder="Search item name, material ID, or category..." value={search} onChange={(event) => setSearch(event.target.value)} />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="sales-category-filter" className="text-xs">Category</Label>
+                <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                  <SelectTrigger id="sales-category-filter" className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All Categories</SelectItem>
+                    {availableCategories.map((category) => <SelectItem key={category} value={category}>{category}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
             </div>
             <div className="grid gap-2 md:grid-cols-2">
               {filteredItems.map((item) => {
@@ -1188,7 +1259,7 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
                 );
               })}
             </div>
-            {filteredItems.length === 0 && <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">No available items found.</div>}
+            {filteredItems.length === 0 && <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">No items found.</div>}
           </CardContent>
         </Card>
 
@@ -2253,6 +2324,23 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
   );
 }
 
+interface StockInBatchRow {
+  key: string;
+  itemId: string;
+  quantity: string;
+  unitPrice: string;
+  supplier: string;
+  expirationDate: string;
+}
+
+function createStockInRow(): StockInBatchRow {
+  return { key: crypto.randomUUID(), itemId: "", quantity: "", unitPrice: "", supplier: "", expirationDate: "" };
+}
+
+function createStockInIdempotencyKey(): string {
+  return crypto.randomUUID();
+}
+
 function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -2262,177 +2350,140 @@ function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
   user: User;
 }) {
   const activeItems = items.filter((item) => item.active !== false).slice().sort((a, b) => a.name.localeCompare(b.name));
-  const [itemId, setItemId] = useState("");
-  const [quantity, setQuantity] = useState("");
-  const [unitPrice, setUnitPrice] = useState("");
-  const [supplier, setSupplier] = useState("");
+  const [rows, setRows] = useState<StockInBatchRow[]>(() => [createStockInRow()]);
   const [reference, setReference] = useState(generateStockInReference());
   const [dateReceived, setDateReceived] = useState("");
-  const [expirationDate, setExpirationDate] = useState("");
   const [remarks, setRemarks] = useState("");
-  const [documentName, setDocumentName] = useState("");
   const [saving, setSaving] = useState(false);
-  const selectedItem = activeItems.find((item) => item.id === itemId);
-  const selectedItemHasExpiration = selectedItem !== undefined && !isNoExpiration(selectedItem.expiry);
-  const quantityValue = Number(quantity) || 0;
-  const unitPriceValue = Number(unitPrice) || 0;
-  const totalAmount = quantityValue * unitPriceValue;
+  const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
-  const handleItemChange = (value: string) => {
+  const updateRow = (rowKey: string, update: Partial<StockInBatchRow>) => {
+    setRows((current) => current.map((row) => row.key === rowKey ? { ...row, ...update } : row));
+  };
+
+  const handleItemChange = (rowKey: string, value: string) => {
     const item = activeItems.find((inventoryItem) => inventoryItem.id === value);
-    setItemId(value);
-    if (item) {
-      setUnitPrice(String(item.cost || ""));
-      setSupplier(item.supplier ?? "");
-      setExpirationDate(isNoExpiration(item.expiry) ? "" : item.expiry);
-    }
+    updateRow(rowKey, {
+      itemId: value,
+      unitPrice: item ? String(item.cost || "") : "",
+      supplier: item?.supplier ?? "",
+      expirationDate: item && !isNoExpiration(item.expiry) ? item.expiry : "",
+    });
   };
 
   const resetForm = () => {
-    setItemId("");
-    setQuantity("");
-    setUnitPrice("");
-    setSupplier("");
+    setRows([createStockInRow()]);
     setReference(generateStockInReference());
     setDateReceived("");
-    setExpirationDate("");
     setRemarks("");
-    setDocumentName("");
+    idempotencyRef.current = null;
   };
 
   useEffect(() => {
     if (open) {
       setDateReceived("");
       setReference(generateStockInReference());
+      setRows([createStockInRow()]);
+      setRemarks("");
+      idempotencyRef.current = null;
     }
   }, [open]);
-
-  const handleSave = () => {
-    if (!dateReceived) {
-      toast.error("Date received is required");
-      return;
-    }
-    if (!selectedItem) {
-      toast.error("Please select an inventory item");
-      return;
-    }
-    if (quantityValue <= 0) {
-      toast.error("Quantity added must be greater than zero");
-      return;
-    }
-    if (unitPriceValue <= 0) {
-      toast.error("Unit price must be greater than zero");
-      return;
-    }
-    if (!reference.trim()) {
-      toast.error("Receipt or delivery reference number is required");
-      return;
-    }
-    if (!supplier.trim()) {
-      toast.error("Supplier is required");
-      return;
-    }
-
-    setItems((current) => current.map((item) => item.id === selectedItem.id
-      ? {
-        ...item,
-        onHand: item.onHand + quantityValue,
-        cost: unitPriceValue,
-        supplier: supplier.trim(),
-        stockDate: dateReceived,
-        updatedAt: dateReceived,
-        expiry: expirationDate || item.expiry,
-        hasTransactions: true,
-      }
-      : item
-    ));
-
-    const documentText = documentName ? ` Supporting document: ${documentName}.` : "";
-    const remarksText = remarks.trim() ? ` Remarks: ${remarks.trim()}` : "";
-    setHistory((current) => [
-      {
-        date: formatDateTime(dateReceived),
-        material: selectedItem.name,
-        type: "Stock In",
-        qty: quantityValue,
-        unit: selectedItem.unit,
-        reason: `Received from ${supplier.trim()}. Total amount: ₱${totalAmount.toLocaleString()}. Audit: stock-in recorded by ${user.name}.${remarksText}${documentText}`,
-        account: user.name,
-        ref: reference.trim(),
-        previousBalance: selectedItem.onHand,
-        updatedBalance: selectedItem.onHand + quantityValue,
-      },
-      ...current,
-    ]);
-
-    toast.success("Stock-in saved, inventory balance updated, and audit trail recorded");
-    resetForm();
-    onOpenChange(false);
-  };
 
   const handleSaveToDatabase = async () => {
     if (!dateReceived) {
       toast.error("Date received is required");
       return;
     }
-    if (!selectedItem) {
-      toast.error("Please select an inventory item");
-      return;
-    }
-    if (quantityValue <= 0) {
-      toast.error("Quantity added must be greater than zero");
-      return;
-    }
-    if (unitPriceValue <= 0) {
-      toast.error("Unit price must be greater than zero");
-      return;
-    }
     if (!reference.trim()) {
       toast.error("Receipt or delivery reference number is required");
       return;
     }
-    if (!supplier.trim()) {
-      toast.error("Supplier is required");
+
+    const selectedRows = rows.map((row) => ({
+      row,
+      item: activeItems.find((item) => item.id === row.itemId),
+      quantity: Number(row.quantity),
+      unitPrice: Number(row.unitPrice),
+    }));
+    if (selectedRows.length === 0 || selectedRows.some(({ item }) => !item)) {
+      toast.error("Select an inventory item for every row");
+      return;
+    }
+    if (selectedRows.some(({ quantity }) => !Number.isFinite(quantity) || quantity <= 0)) {
+      toast.error("Every quantity must be greater than zero");
+      return;
+    }
+    if (selectedRows.some(({ unitPrice }) => !Number.isFinite(unitPrice) || unitPrice <= 0)) {
+      toast.error("Every unit price must be greater than zero");
+      return;
+    }
+    if (selectedRows.some(({ row }) => !row.supplier.trim())) {
+      toast.error("Supplier is required for every item");
+      return;
+    }
+    if (selectedRows.some(({ item, row }) => item && isNoExpiration(item.expiry) && row.expirationDate)) {
+      toast.error("Items without expiration dates cannot have an expiration date");
+      return;
+    }
+    const itemIds = selectedRows.map(({ item }) => inventoryRecordId(item!));
+    if (new Set(itemIds).size !== itemIds.length) {
+      toast.error("An inventory item can only appear once in a Stock-In batch");
       return;
     }
 
+    const payload = {
+      receipt_no: reference.trim(),
+      stock_date: dateReceived,
+      notes: remarks.trim() || undefined,
+      items: selectedRows.map(({ row, item, quantity, unitPrice }) => ({
+        inventory_item_id: inventoryRecordId(item!),
+        quantity,
+        unit_cost: unitPrice,
+        supplier: row.supplier.trim(),
+        expiry_date: row.expirationDate || null,
+      })),
+    };
+    const fingerprint = JSON.stringify({
+      ...payload,
+      items: payload.items.slice().sort((left, right) => left.inventory_item_id - right.inventory_item_id),
+    });
+    if (idempotencyRef.current?.fingerprint !== fingerprint) {
+      idempotencyRef.current = { fingerprint, key: createStockInIdempotencyKey() };
+    }
+    const idempotencyKey = idempotencyRef.current.key;
+
     setSaving(true);
     try {
-      const saved = await stockInInventoryItem(inventoryRecordId(selectedItem), {
-        quantity: quantityValue,
-        unit_cost: unitPriceValue,
-        supplier: supplier.trim(),
-        reference_no: reference.trim(),
-        stock_date: dateReceived,
-        expiry_date: selectedItemHasExpiration ? expirationDate || null : null,
-        notes: remarks.trim() || `Received from ${supplier.trim()}. Total amount: PHP ${totalAmount.toLocaleString()}.`,
-        document_name: documentName || undefined,
-        user_id: currentUserId(user),
-        user_name: user.name,
+      const saved = await stockInInventoryBatch({
+        ...payload,
+        idempotency_key: idempotencyKey,
       });
-      const savedItem = mapInventoryItem(saved.item ?? saved);
-
-      setItems((current) => current.map((item) => item.id === selectedItem.id ? savedItem : item));
-
-      const documentText = documentName ? ` Supporting document: ${documentName}.` : "";
-      const remarksText = remarks.trim() ? ` Remarks: ${remarks.trim()}` : "";
-      setHistory((current) => [
-        {
-          date: formatDateTime(dateReceived),
-          material: selectedItem.name,
+      const historyRows: StockHistoryRow[] = (saved.items ?? []).map((line: any) => {
+        const savedItem = mapInventoryItem(line.inventory_item);
+        return {
+          date: formatDateTime(line.stock_date),
+          material: savedItem.name,
           type: "Stock In",
-          qty: quantityValue,
-          unit: selectedItem.unit,
-          reason: `Received from ${supplier.trim()}. Total amount: PHP ${totalAmount.toLocaleString()}. Audit: stock-in recorded by ${user.name}.${remarksText}${documentText}`,
+          qty: Number(line.quantity),
+          unit: line.unit,
+          reason: `${line.reason}${remarks.trim() ? ` Remarks: ${remarks.trim()}` : ""}`,
           account: user.name,
-          ref: reference.trim(),
-          previousBalance: selectedItem.onHand,
-          updatedBalance: selectedItem.onHand + quantityValue,
-        },
-        ...current,
-      ]);
+          ref: line.reference_no,
+          receiptNo: line.receipt_no,
+          unitCost: Number(line.unit_cost),
+          totalAmount: Number(line.quantity) * Number(line.unit_cost),
+          previousBalance: Number(line.previous_balance),
+          updatedBalance: Number(line.updated_balance),
+          category: savedItem.category,
+        };
+      });
 
-      toast.success("Stock-in saved to Supabase and inventory balance updated");
+      setItems((current) => current.map((item) => {
+        const savedLine = saved.items.find((line: any) => Number(line.inventory_item.id) === inventoryRecordId(item));
+        return savedLine ? mapInventoryItem(savedLine.inventory_item) : item;
+      }));
+      setHistory((current) => [...historyRows, ...current]);
+      toast.success(`Stock-In batch ${saved.receipt_no} saved with ${historyRows.length} item${historyRows.length === 1 ? "" : "s"}`);
       resetForm();
       onOpenChange(false);
     } catch (error) {
@@ -2442,8 +2493,15 @@ function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
     }
   };
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && !saving) {
+      resetForm();
+    }
+    onOpenChange(nextOpen);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="!max-w-[860px] w-[calc(100vw-1rem)] max-h-[86dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-emerald-700">
@@ -2453,75 +2511,92 @@ function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
         </DialogHeader>
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="space-y-1 md:col-span-2">
-              <Label>Inventory Item <span className="text-red-500">*</span></Label>
-              <Select value={itemId} onValueChange={handleItemChange}>
-                <SelectTrigger><SelectValue placeholder="Select inventory item" /></SelectTrigger>
-                <SelectContent>
-                  {activeItems.map((item) => (
-                    <SelectItem key={item.id} value={item.id}>{item.name} • {item.id}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
             <div className="space-y-1">
               <Label>Date Received <span className="text-red-500">*</span></Label>
-              <InventoryDateInput value={dateReceived} onChange={setDateReceived} />
-            </div>
-
-            <div className="space-y-1 md:col-span-2">
-              <Label>Quantity Added <span className="text-red-500">*</span></Label>
-              <div className="flex">
-                <Input className="rounded-r-none" type="number" value={quantity} onChange={(event) => setQuantity(event.target.value)} placeholder="0" />
-                <span className="inline-flex h-9 min-w-16 items-center justify-center rounded-r-md border border-l-0 bg-muted px-3 text-sm text-muted-foreground">
-                  {selectedItem?.unit || "Unit"}
-                </span>
-              </div>
-            </div>
-            <div className="space-y-1">
-              <Label>Unit Price (₱) <span className="text-red-500">*</span></Label>
-              <Input type="number" step="0.01" value={unitPrice} onChange={(event) => setUnitPrice(event.target.value)} placeholder="0.00" />
-            </div>
-
-            <div className="space-y-1">
-              <Label>Supplier <span className="text-red-500">*</span></Label>
-              <Input value={supplier} onChange={(event) => setSupplier(event.target.value)} placeholder="Supplier name" />
+              <InventoryDateInput value={dateReceived} onChange={setDateReceived} disabled={saving} />
             </div>
             <div className="space-y-1 md:col-span-2">
               <Label>Receipt / Delivery Ref. <span className="text-red-500">*</span></Label>
-              <Input value={reference} onChange={(event) => setReference(event.target.value)} placeholder="Auto-generated, e.g. STIN-20260603-191245" />
-            </div>
-
-            <div className="space-y-1 md:col-span-3">
-              <Label>Expiration Date</Label>
-              {selectedItemHasExpiration ? (
-                <InventoryDateInput value={expirationDate} onChange={setExpirationDate} />
-              ) : (
-                <Input
-                  value={selectedItem ? "Not applicable — No expiration date" : ""}
-                  placeholder="Select an inventory item"
-                  disabled
-                />
-              )}
+              <Input value={reference} onChange={(event) => setReference(event.target.value)} placeholder="Receipt or delivery reference" disabled={saving} />
             </div>
           </div>
 
-          {selectedItem && (
-            <div className="rounded-md border bg-slate-50 p-3 text-sm">
-              <div className="font-medium">{selectedItem.name}</div>
-              <div className="text-muted-foreground">
-                Current balance: {selectedItem.onHand} {selectedItem.unit} • New balance after stock-in: {selectedItem.onHand + quantityValue} {selectedItem.unit} • Status: {deriveStatus({ ...selectedItem, onHand: selectedItem.onHand + quantityValue })}
-              </div>
+          <div className="space-y-3">
+            {rows.map((row, index) => {
+              const selectedItem = activeItems.find((item) => item.id === row.itemId);
+              const quantityValue = Number(row.quantity) || 0;
+              const unitPriceValue = Number(row.unitPrice) || 0;
+              const selectedItemHasExpiration = selectedItem !== undefined && !isNoExpiration(selectedItem.expiry);
+              const unavailableItems = activeItems.filter((item) => !rows.some((otherRow) => otherRow.key !== row.key && otherRow.itemId === item.id));
+
+              return (
+                <div key={row.key} className="rounded-md border p-3 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-semibold">Item {index + 1}</h3>
+                    <Button variant="outline" size="sm" onClick={() => setRows((current) => current.filter((candidate) => candidate.key !== row.key))} disabled={saving || rows.length === 1}>Remove Item Row</Button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="space-y-1 md:col-span-2">
+                      <Label>Inventory Item <span className="text-red-500">*</span></Label>
+                      <Select value={row.itemId} onValueChange={(value) => handleItemChange(row.key, value)} disabled={saving}>
+                        <SelectTrigger><SelectValue placeholder="Select inventory item" /></SelectTrigger>
+                        <SelectContent>
+                          {unavailableItems.map((item) => <SelectItem key={item.id} value={item.id}>{item.name} • {item.id}</SelectItem>)}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label>Quantity Added <span className="text-red-500">*</span></Label>
+                      <div className="flex">
+                        <Input className="rounded-r-none" type="number" min="0.01" step="0.01" value={row.quantity} onChange={(event) => updateRow(row.key, { quantity: event.target.value })} placeholder="0" disabled={saving} />
+                        <span className="inline-flex h-9 min-w-16 items-center justify-center rounded-r-md border border-l-0 bg-muted px-3 text-sm text-muted-foreground">{selectedItem?.unit || "Unit"}</span>
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <Label>Unit Price (₱) <span className="text-red-500">*</span></Label>
+                      <Input type="number" min="0.01" step="0.01" value={row.unitPrice} onChange={(event) => updateRow(row.key, { unitPrice: event.target.value })} placeholder="0.00" disabled={saving} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>Supplier <span className="text-red-500">*</span></Label>
+                      <Input value={row.supplier} onChange={(event) => updateRow(row.key, { supplier: event.target.value })} placeholder="Supplier name" disabled={saving} />
+                    </div>
+                    <div className="space-y-1 md:col-span-2">
+                      <Label>Expiration Date</Label>
+                      {selectedItemHasExpiration ? <InventoryDateInput value={row.expirationDate} onChange={(value) => updateRow(row.key, { expirationDate: value })} disabled={saving} /> : (
+                        <Input value={selectedItem ? "Not applicable — No expiration date" : ""} placeholder="Select an inventory item" disabled />
+                      )}
+                    </div>
+                  </div>
+                  {selectedItem && (
+                    <div className="rounded-md bg-slate-50 p-3 text-sm">
+                      <div className="font-medium">{selectedItem.name}</div>
+                      <div className="text-muted-foreground">Saved unit: {selectedItem.unit} • Current balance: {selectedItem.onHand} {selectedItem.unit} • New balance: {selectedItem.onHand + quantityValue} {selectedItem.unit} • Line amount: ₱{(quantityValue * unitPriceValue).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} • Status: {deriveStatus({ ...selectedItem, onHand: selectedItem.onHand + quantityValue })}</div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <Button variant="outline" onClick={() => setRows((current) => [...current, createStockInRow()])} disabled={saving || rows.length >= 50}>Add Item Row</Button>
+          </div>
+
+          <div className="rounded-md border bg-slate-50 p-3 text-sm">
+            <div className="font-medium">Batch Summary</div>
+            <div className="mt-1 space-y-1 text-muted-foreground">
+              {rows.map((row, index) => {
+                const item = activeItems.find((candidate) => candidate.id === row.itemId);
+                return <div key={row.key}>{item ? `${index + 1}. ${item.name} — ${Number(row.quantity) || 0} ${item.unit} at ₱${(Number(row.unitPrice) || 0).toFixed(2)}` : `${index + 1}. Select an inventory item`}</div>;
+              })}
+              <div className="pt-1 font-medium text-foreground">{rows.length} item row{rows.length === 1 ? "" : "s"} • Shared receipt: {reference || "—"}</div>
             </div>
-          )}
+          </div>
 
           <div className="space-y-1">
             <Label>Remarks</Label>
-            <Textarea value={remarks} onChange={(event) => setRemarks(event.target.value)} placeholder="Optional receiving notes, condition, or delivery remarks." />
+            <Textarea value={remarks} onChange={(event) => setRemarks(event.target.value)} placeholder="Optional receiving notes, condition, or delivery remarks." disabled={saving} />
           </div>
 
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
-            <Button variant="outline" onClick={() => { resetForm(); onOpenChange(false); }} disabled={saving}>Cancel</Button>
+            <Button variant="outline" onClick={() => handleOpenChange(false)} disabled={saving}>Cancel</Button>
             <Button variant="outline" onClick={resetForm} disabled={saving}>Clear</Button>
             <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={handleSaveToDatabase} disabled={saving}>
               <ArrowDownCircle className="h-4 w-4 mr-1" />{saving ? "Saving..." : "Save Stock-In"}
@@ -3800,7 +3875,7 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
                             <TableRow key={`${entry.date}-${index}`}>
                               <TableCell>{entry.date}</TableCell>
                               <TableCell>{entry.recordedBy}</TableCell>
-                              <TableCell className="text-right">â‚±{entry.amount.toLocaleString()}.00</TableCell>
+                              <TableCell className="text-right">₱{entry.amount.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</TableCell>
                             </TableRow>
                           ))}
                         </TableBody>
@@ -3997,10 +4072,8 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
   const [viewing, setViewing] = useState<RestockRequest | null>(null);
   const [editing, setEditing] = useState<RestockRequest | null>(null);
   const [cancelling, setCancelling] = useState<RestockRequest | null>(null);
-  const [delivering, setDelivering] = useState<RestockRequest | null>(null);
   const [duplicateRequest, setDuplicateRequest] = useState<RestockRequest | null>(null);
   const [savingCancel, setSavingCancel] = useState(false);
-  const [savingDelivery, setSavingDelivery] = useState(false);
 
   useEffect(() => {
     if (openRequestId == null) return;
@@ -4024,7 +4097,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
     setOpenCreate(true);
   }, [suggestedItemId, items, requests, onSuggestionHandled]);
 
-  const activeRequests = requests.filter((request) => request.status === "Pending" || request.status === "Approved");
+  const activeRequests = requests.filter((request) => request.status === "Pending");
   const filtered = activeRequests.filter((r) => {
     const q = search.toLowerCase();
     const matchSearch = !q || r.id.toLowerCase().includes(q) || r.material.toLowerCase().includes(q);
@@ -4138,45 +4211,6 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
     }
   };
 
-  const handleConfirmDelivery = async (quantityReceived: number, deliveryReference: string, deliveryNotes: string) => {
-    if (!delivering || savingDelivery) return;
-    if (delivering.status !== "Approved") {
-      toast.error("Only approved restock requests can be confirmed as delivered.");
-      return;
-    }
-
-    setSavingDelivery(true);
-    try {
-      const saved = await confirmRestockDelivery(delivering.dbId ?? delivering.id, {
-        quantity_received: quantityReceived,
-        delivery_reference: deliveryReference,
-        delivery_notes: deliveryNotes,
-        user_id: currentUserId(user),
-        user_name: user.name,
-      });
-      const mapped = {
-        ...mapRestockRequest(saved),
-        actualQuantityReceived: quantityReceived,
-        deliveryReference,
-        deliveryNotes,
-        finalizedAt: saved.delivery_at ?? todayInputDate(),
-      };
-      setRequests((current) => current.map((request) => request.id === delivering.id ? mapped : request));
-      setItems((current) => current.map((item) => {
-        const sameItem = delivering.itemDbId
-          ? Number(inventoryRecordId(item)) === delivering.itemDbId
-          : item.name === delivering.material;
-        return sameItem ? { ...item, onHand: item.onHand + quantityReceived, updated: todayInputDate() } : item;
-      }));
-      toast.success("Delivery confirmed and inventory stock updated");
-      setDelivering(null);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to confirm delivery.");
-    } finally {
-      setSavingDelivery(false);
-    }
-  };
-
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -4237,7 +4271,6 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
               <SelectContent>
                 <SelectItem value="all">All Active Statuses</SelectItem>
                 <SelectItem value="pending">Pending</SelectItem>
-                <SelectItem value="approved">Approved</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -4291,23 +4324,9 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
                             <Edit className="h-3.5 w-3.5" />
                           </button>
                         )}
-                        {r.status === "Approved" && (
-                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-emerald-100 text-emerald-700 hover:bg-emerald-200" title="Confirm delivery" aria-label={`Confirm delivery ${r.id}`} onClick={() => setDelivering(r)}>
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                        {r.status !== "Pending" && r.status !== "Approved" && (
-                          <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-slate-100 text-slate-500" title="Locked after manager action" aria-label={`${r.id} locked`}>
-                            <Lock className="h-3.5 w-3.5" />
-                          </span>
-                        )}
-                        {r.status === "Pending" ? (
-                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200" title="Cancel Request" aria-label={`Cancel Request ${r.id}`} onClick={() => setCancelling(r)}>
-                            <Undo2 className="h-3.5 w-3.5" />
-                          </button>
-                        ) : (
-                          <span aria-hidden="true" className="h-7 w-7" />
-                        )}
+                        <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200" title="Cancel Request" aria-label={`Cancel Request ${r.id}`} onClick={() => setCancelling(r)}>
+                          <Undo2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -4345,13 +4364,6 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
         }}
       />
       <EditRestockRequestDialog request={editing} onOpenChange={(open) => !open && setEditing(null)} onUpdate={handleUpdate} />
-      <ConfirmRestockDeliveryDialog
-        request={delivering}
-        saving={savingDelivery}
-        onOpenChange={(open) => !open && !savingDelivery && setDelivering(null)}
-        onConfirm={handleConfirmDelivery}
-      />
-
       <Dialog open={!!viewing} onOpenChange={(o) => !o && setViewing(null)}>
         <DialogContent className="w-[calc(100vw-1rem)] sm:!max-w-[760px]">
           <DialogHeader>
@@ -4484,11 +4496,12 @@ type RestockRequest = {
 type RestockRequestDraft = Omit<RestockRequest, "id" | "dateRequested" | "requestedBy" | "status">;
 
 function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord | null {
-  const finalStatus = request.status === "Completed"
-    ? "Completed"
-    : request.status === "Returned" || request.status === "Rejected" || request.status === "Cancelled"
-      ? "Returned"
-      : null;
+  let finalStatus: RestockHistoryRecord["finalStatus"] | null = null;
+  if (request.status === "Approved" || request.status === "Completed") {
+    finalStatus = request.status;
+  } else if (request.status === "Returned" || request.status === "Rejected" || request.status === "Cancelled") {
+    finalStatus = "Returned";
+  }
 
   if (!finalStatus) {
     return null;
@@ -4499,6 +4512,9 @@ function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord |
     materialName: request.material || "N/A",
     category: request.category || "N/A",
     requestedQuantity: request.requested,
+    currentQuantityAtRequest: request.currentAtRequest,
+    minimumStockAtRequest: request.minimumStockAtRequest,
+    priority: request.priority,
     actualQuantityReceived: request.actualQuantityReceived,
     requestedBy: request.requestedBy || "N/A",
     approvedOrReturnedBy: request.reviewedBy || "N/A",
@@ -4507,7 +4523,7 @@ function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord |
     finalStatus,
     reason: request.reason || "N/A",
     notes: request.notes || "N/A",
-    approvalOrReturnReason: finalStatus === "Returned" ? request.reviewNotes || "N/A" : "N/A",
+    approvalOrReturnReason: request.reviewNotes || "N/A",
     deliveryReference: request.deliveryReference || "N/A",
     deliveryNotes: request.deliveryNotes || "N/A",
   };
@@ -4896,8 +4912,8 @@ function EditRestockRequestDialog({ request, onOpenChange, onUpdate }: {
 
     setMaterial(request.material);
     setCategory(request.category === "Not specified" ? "" : request.category);
-    setCurrentQty(String(request.current));
-    setMinStock(typeof request.minimumStock === "number" ? String(request.minimumStock) : "");
+    setCurrentQty(request.currentAtRequest == null ? "" : String(request.currentAtRequest));
+    setMinStock(request.minimumStock == null ? "" : String(request.minimumStock));
     setRequestedQty(String(request.requested));
     setReason(request.reason);
     setPriority(request.priority === "Urgent" ? "urgent" : "normal");
@@ -4916,10 +4932,6 @@ function EditRestockRequestDialog({ request, onOpenChange, onUpdate }: {
 
     if (!material || !requestedQty || !reason) {
       toast.error("Please fill in all required fields");
-      return;
-    }
-    if ((Number(currentQty) || 0) > (Number(minStock) || 0)) {
-      toast.error("Restock requests are allowed only when current stock is at or below the minimum stock level.");
       return;
     }
     if ((Number(requestedQty) || 0) <= 0) {
@@ -4973,11 +4985,11 @@ function EditRestockRequestDialog({ request, onOpenChange, onUpdate }: {
               </div>
               <div className="space-y-1">
                 <Label>Current Quantity</Label>
-                <Input type="number" value={currentQty} placeholder="0" disabled />
+                <Input type="number" value={currentQty} placeholder="N/A" disabled />
               </div>
               <div className="space-y-1">
                 <Label>Minimum Stock Level</Label>
-                <Input type="number" value={minStock} placeholder="0" disabled />
+                <Input type="number" value={minStock} placeholder="N/A" disabled />
               </div>
               <div className="space-y-1">
                 <Label>Requested Quantity <span className="text-red-500">*</span></Label>

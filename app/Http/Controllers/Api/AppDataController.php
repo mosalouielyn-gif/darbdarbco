@@ -667,12 +667,22 @@ class AppDataController extends Controller
     }
 
     /**
-     * @param array<int, array{source_table: string, id: int}> $sources
-     * @return array{status: string, message: string, source_quantities: array{class_a_boxes: int, class_b_boxes: int, special_boxes: int}, source_records: array<int, array<string, mixed>>, financial: array<string, mixed>, errors: array<int, string>}
+     * @param  array<int, array{source_table: string, id: int}>  $sources
+     * @return array{status: string, message: string, source_quantities: array<string, int>, source_records: array<int, array<string, mixed>>, financial: array<string, mixed>, errors: array<int, string>}
      */
     private function payrollProductionReconciliation(object $slip, array $sources): array
     {
-        $quantities = ['class_a_boxes' => 0, 'class_b_boxes' => 0, 'special_boxes' => 0];
+        $quantities = [
+            'class_a_big_hands' => 0,
+            'class_a_small_hands' => 0,
+            'class_a_cps' => 0,
+            'class_b_big_hands' => 0,
+            'class_b_small_hands' => 0,
+            'class_b_cps' => 0,
+            'class_a_boxes' => 0,
+            'class_b_boxes' => 0,
+            'special_boxes' => 0,
+        ];
         $sourceRecords = [];
         $errors = [];
         $seen = [];
@@ -691,6 +701,7 @@ class AppDataController extends Controller
             $key = $table.':'.$sourceId;
             if (isset($seen[$key])) {
                 $errors[] = 'A production source reference is duplicated.';
+
                 continue;
             }
             $seen[$key] = true;
@@ -699,12 +710,14 @@ class AppDataController extends Controller
                 || ! Schema::hasTable($table)
                 || ! Schema::hasColumn($table, 'beneficiary_id')) {
                 $errors[] = 'A referenced production source table is unavailable.';
+
                 continue;
             }
 
             $record = DB::table($table)->where('id', $sourceId)->first();
             if (! $record) {
                 $errors[] = "Production source {$table} #{$sourceId} is missing.";
+
                 continue;
             }
 
@@ -712,12 +725,16 @@ class AppDataController extends Controller
                 ? ($record->harvest_date ?? $record->packing_date ?? null)
                 : ($record->production_date ?? null);
             $productionDate = $productionDate === null ? '' : substr((string) $productionDate, 0, 10);
-            $classA = $this->payrollProductionQuantity($table, $record, ['class_a_big_hands', 'class_a_big'])
-                + $this->payrollProductionQuantity($table, $record, ['class_a_small_hands', 'class_a_small'])
-                + $this->payrollProductionQuantity($table, $record, ['class_a_cps', 'class_a_cp']);
-            $classB = $this->payrollProductionQuantity($table, $record, ['class_b_big_hands', 'class_b_big'])
-                + $this->payrollProductionQuantity($table, $record, ['class_b_small_hands', 'class_b_small'])
-                + $this->payrollProductionQuantity($table, $record, ['class_b_cps', 'class_b_cp']);
+            $categories = [
+                'class_a_big_hands' => $this->payrollProductionQuantity($table, $record, ['class_a_big_hands', 'class_a_big']),
+                'class_a_small_hands' => $this->payrollProductionQuantity($table, $record, ['class_a_small_hands', 'class_a_small']),
+                'class_a_cps' => $this->payrollProductionQuantity($table, $record, ['class_a_cps', 'class_a_cp']),
+                'class_b_big_hands' => $this->payrollProductionQuantity($table, $record, ['class_b_big_hands', 'class_b_big']),
+                'class_b_small_hands' => $this->payrollProductionQuantity($table, $record, ['class_b_small_hands', 'class_b_small']),
+                'class_b_cps' => $this->payrollProductionQuantity($table, $record, ['class_b_cps', 'class_b_cp']),
+            ];
+            $classA = $categories['class_a_big_hands'] + $categories['class_a_small_hands'] + $categories['class_a_cps'];
+            $classB = $categories['class_b_big_hands'] + $categories['class_b_small_hands'] + $categories['class_b_cps'];
             $special = $this->payrollProductionQuantity($table, $record, ['special_total', 'special_product']);
             $recordErrors = [];
 
@@ -731,6 +748,9 @@ class AppDataController extends Controller
             $quantities['class_a_boxes'] += $classA;
             $quantities['class_b_boxes'] += $classB;
             $quantities['special_boxes'] += $special;
+            foreach ($categories as $category => $quantity) {
+                $quantities[$category] += $quantity;
+            }
             $sourceRecords[] = [
                 'source_table' => $table,
                 'id' => $sourceId,
@@ -739,6 +759,7 @@ class AppDataController extends Controller
                 'production_date' => $productionDate ?: null,
                 'class_a_boxes' => $classA,
                 'class_b_boxes' => $classB,
+                ...$categories,
                 'special_boxes' => $special,
                 'matched' => $recordErrors === [],
                 'errors' => $recordErrors,
@@ -758,9 +779,33 @@ class AppDataController extends Controller
         }
 
         $financialErrors = [];
-        $grossCents = ($quantities['class_a_boxes'] * $this->payrollMoneyToCents($slip->class_a_price ?? 0))
-            + ($quantities['class_b_boxes'] * $this->payrollMoneyToCents($slip->class_b_price ?? 0))
-            + ($quantities['special_boxes'] * $this->payrollMoneyToCents($slip->special_price ?? 0));
+        $categoryRateColumns = [
+            'class_a_big_hands', 'class_a_small_hands', 'class_a_cps',
+            'class_b_big_hands', 'class_b_small_hands', 'class_b_cps',
+        ];
+        $hasSevenRates = collect($categoryRateColumns)->every(fn (string $category): bool => Schema::hasColumn('payroll_slips', "{$category}_price")
+                && $slip->{"{$category}_price"} !== null
+        );
+        $categorySubtotals = [];
+        if ($hasSevenRates) {
+            $grossCents = 0;
+            foreach ($categoryRateColumns as $category) {
+                $subtotalCents = $quantities[$category] * $this->payrollMoneyToCents($slip->{"{$category}_price"});
+                $categorySubtotals[$category] = $this->payrollCentsToMoney($subtotalCents);
+                $grossCents += $subtotalCents;
+            }
+            $grossCents += $quantities['special_boxes'] * $this->payrollMoneyToCents($slip->special_price ?? 0);
+            $categorySubtotals['special_product'] = $this->payrollCentsToMoney(
+                $quantities['special_boxes'] * $this->payrollMoneyToCents($slip->special_price ?? 0),
+            );
+        } else {
+            $legacyRateError = 'This legacy payroll has no saved category-specific rates and requires explicit correction before Finance validation.';
+            $errors[] = $legacyRateError;
+            $financialErrors[] = $legacyRateError;
+            $grossCents = ($quantities['class_a_boxes'] * $this->payrollMoneyToCents($slip->class_a_price ?? 0))
+                + ($quantities['class_b_boxes'] * $this->payrollMoneyToCents($slip->class_b_price ?? 0))
+                + ($quantities['special_boxes'] * $this->payrollMoneyToCents($slip->special_price ?? 0));
+        }
         if ($grossCents !== $this->payrollMoneyToCents($slip->gross_amount ?? $slip->gross_income ?? 0)) {
             $financialErrors[] = 'Source quantities and saved classification rates do not match saved gross income.';
         }
@@ -832,6 +877,8 @@ class AppDataController extends Controller
                 'status' => $financialErrors === [] ? 'matched' : 'mismatch',
                 'message' => $financialErrors === [] ? 'Financial amounts reconcile with current source and credit records.' : implode(' ', array_unique($financialErrors)),
                 'calculated_gross_amount' => $this->payrollCentsToMoney($grossCents),
+                'pricing_mode' => $hasSevenRates ? 'seven_rate' : 'legacy_three_rate',
+                'category_subtotals' => $categorySubtotals,
                 'outstanding_credit_balance' => $this->payrollCentsToMoney($creditCents),
                 'calculated_total_deductions' => $this->payrollCentsToMoney($totalDeductionsCents),
                 'calculated_net_amount' => $this->payrollCentsToMoney($netCents),
@@ -891,7 +938,7 @@ class AppDataController extends Controller
     }
 
     /** @param array{start: string, end: string} $period
-     *  @return array<int, string>
+     * @return array<int, string>
      */
     private function payrollProductionSourceKeys(int|string|null $beneficiaryId, array $period): array
     {
@@ -935,7 +982,7 @@ class AppDataController extends Controller
     }
 
     /** @param array<int, array{source_table: string, id: int}> $sources
-     *  @return array<int, string>
+     * @return array<int, string>
      */
     private function payrollSourceKeys(array $sources): array
     {

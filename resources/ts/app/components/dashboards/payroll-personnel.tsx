@@ -229,9 +229,21 @@ type PayrollRecord = {
   classABoxes?: number;
   classBBoxes?: number;
   specialBoxes?: number;
-  classAPrice?: number;
-  classBPrice?: number;
-  specialPrice?: number;
+  classAPrice?: number | null;
+  classBPrice?: number | null;
+  classABigHandsPrice?: number | null;
+  classASmallHandsPrice?: number | null;
+  classACpsPrice?: number | null;
+  classBBigHandsPrice?: number | null;
+  classBSmallHandsPrice?: number | null;
+  classBCpsPrice?: number | null;
+  specialPrice?: number | null;
+  classABigHands?: number;
+  classASmallHands?: number;
+  classACps?: number;
+  classBBigHands?: number;
+  classBSmallHands?: number;
+  classBCps?: number;
   creditDeduction?: number;
   previousBalance?: number;
   laborCost?: number;
@@ -366,9 +378,21 @@ function mapPayrollSlip(row: any): PayrollRecord {
     classABoxes,
     classBBoxes,
     specialBoxes,
-    classAPrice: Number(row.class_a_price ?? 0),
-    classBPrice: Number(row.class_b_price ?? 0),
-    specialPrice: Number(row.special_price ?? 0),
+    classAPrice: row.class_a_price == null ? null : Number(row.class_a_price),
+    classBPrice: row.class_b_price == null ? null : Number(row.class_b_price),
+    classABigHandsPrice: row.class_a_big_hands_price == null ? null : Number(row.class_a_big_hands_price),
+    classASmallHandsPrice: row.class_a_small_hands_price == null ? null : Number(row.class_a_small_hands_price),
+    classACpsPrice: row.class_a_cps_price == null ? null : Number(row.class_a_cps_price),
+    classBBigHandsPrice: row.class_b_big_hands_price == null ? null : Number(row.class_b_big_hands_price),
+    classBSmallHandsPrice: row.class_b_small_hands_price == null ? null : Number(row.class_b_small_hands_price),
+    classBCpsPrice: row.class_b_cps_price == null ? null : Number(row.class_b_cps_price),
+    classABigHands: Number(row.production_reconciliation?.source_quantities?.class_a_big_hands ?? 0),
+    classASmallHands: Number(row.production_reconciliation?.source_quantities?.class_a_small_hands ?? 0),
+    classACps: Number(row.production_reconciliation?.source_quantities?.class_a_cps ?? 0),
+    classBBigHands: Number(row.production_reconciliation?.source_quantities?.class_b_big_hands ?? 0),
+    classBSmallHands: Number(row.production_reconciliation?.source_quantities?.class_b_small_hands ?? 0),
+    classBCps: Number(row.production_reconciliation?.source_quantities?.class_b_cps ?? 0),
+    specialPrice: row.special_price == null ? null : Number(row.special_price),
     creditDeduction: Number(row.credit_deduction ?? row.material_deduction ?? 0),
     previousBalance: Number(row.previous_balance ?? 0),
     laborCost: Number(row.labor_cost ?? 0),
@@ -467,6 +491,18 @@ function payrollPayload(record: PayrollRecord, user: User) {
     special_boxes: record.specialBoxes ?? 0,
     class_a_price: record.classAPrice ?? 0,
     class_b_price: record.classBPrice ?? 0,
+    class_a_big_hands: record.classABigHands ?? 0,
+    class_a_small_hands: record.classASmallHands ?? 0,
+    class_a_cps: record.classACps ?? 0,
+    class_b_big_hands: record.classBBigHands ?? 0,
+    class_b_small_hands: record.classBSmallHands ?? 0,
+    class_b_cps: record.classBCps ?? 0,
+    class_a_big_hands_price: record.classABigHandsPrice,
+    class_a_small_hands_price: record.classASmallHandsPrice,
+    class_a_cps_price: record.classACpsPrice,
+    class_b_big_hands_price: record.classBBigHandsPrice,
+    class_b_small_hands_price: record.classBSmallHandsPrice,
+    class_b_cps_price: record.classBCpsPrice,
     special_price: record.specialPrice ?? 0,
     material_deduction: record.creditDeduction ?? 0,
     previous_balance: record.previousBalance ?? 0,
@@ -850,9 +886,13 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
   const [selectedBeneficiary, setSelectedBeneficiary] = useState("");
   const currentPeriod = currentPayrollPeriodLabel();
   const [payrollPeriod, setPayrollPeriod] = useState(currentPeriod);
-  const [priceClassA, setPriceClassA] = useState("400");
-  const [priceClassB, setPriceClassB] = useState("350");
-  const [priceSpecial, setPriceSpecial] = useState("300");
+  const [priceClassABigHands, setPriceClassABigHands] = useState("");
+  const [priceClassASmallHands, setPriceClassASmallHands] = useState("");
+  const [priceClassACps, setPriceClassACps] = useState("");
+  const [priceClassBBigHands, setPriceClassBBigHands] = useState("");
+  const [priceClassBSmallHands, setPriceClassBSmallHands] = useState("");
+  const [priceClassBCps, setPriceClassBCps] = useState("");
+  const [priceSpecial, setPriceSpecial] = useState("");
   const [savingAction, setSavingAction] = useState<"draft" | "submit" | null>(null);
 
   // Populate form with edit data when editRecord is provided
@@ -868,9 +908,13 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
         amount: String(deduction.amount),
       })));
       setShowProductionDetails(false);
-      setPriceClassA(String(editRecord.classAPrice ?? 400));
-      setPriceClassB(String(editRecord.classBPrice ?? 350));
-      setPriceSpecial(String(editRecord.specialPrice ?? 300));
+      setPriceClassABigHands(editRecord.classABigHandsPrice == null ? "" : String(editRecord.classABigHandsPrice));
+      setPriceClassASmallHands(editRecord.classASmallHandsPrice == null ? "" : String(editRecord.classASmallHandsPrice));
+      setPriceClassACps(editRecord.classACpsPrice == null ? "" : String(editRecord.classACpsPrice));
+      setPriceClassBBigHands(editRecord.classBBigHandsPrice == null ? "" : String(editRecord.classBBigHandsPrice));
+      setPriceClassBSmallHands(editRecord.classBSmallHandsPrice == null ? "" : String(editRecord.classBSmallHandsPrice));
+      setPriceClassBCps(editRecord.classBCpsPrice == null ? "" : String(editRecord.classBCpsPrice));
+      setPriceSpecial(String(editRecord.specialPrice ?? ""));
     } else if (!open) {
       // Reset form when closing
       setSelectedBeneficiary("");
@@ -914,23 +958,37 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
   const classBCpBoxes = matchedProductionRecords.reduce((sum, r) => sum + r.classB_cp, 0);
   const totalBoxes = matchedProductionRecords.reduce((sum, r) => sum + r.total, 0);
 
-  const rateClassA = parseFloat(priceClassA) || 0;
-  const rateClassB = parseFloat(priceClassB) || 0;
+  const rateClassABigHands = parseFloat(priceClassABigHands) || 0;
+  const rateClassASmallHands = parseFloat(priceClassASmallHands) || 0;
+  const rateClassACps = parseFloat(priceClassACps) || 0;
+  const rateClassBBigHands = parseFloat(priceClassBBigHands) || 0;
+  const rateClassBSmallHands = parseFloat(priceClassBSmallHands) || 0;
+  const rateClassBCps = parseFloat(priceClassBCps) || 0;
   const rateSpecial = parseFloat(priceSpecial) || 0;
 
-  const subtotalA = classABoxes * rateClassA;
-  const subtotalB = classBBoxes * rateClassB;
+  const subtotalClassABigHands = classABigBoxes * rateClassABigHands;
+  const subtotalClassASmallHands = classASmallBoxes * rateClassASmallHands;
+  const subtotalClassACps = classACpBoxes * rateClassACps;
+  const subtotalClassBBigHands = classBBigBoxes * rateClassBBigHands;
+  const subtotalClassBSmallHands = classBSmallBoxes * rateClassBSmallHands;
+  const subtotalClassBCps = classBCpBoxes * rateClassBCps;
+  const subtotalA = subtotalClassABigHands + subtotalClassASmallHands + subtotalClassACps;
+  const subtotalB = subtotalClassBBigHands + subtotalClassBSmallHands + subtotalClassBCps;
   const subtotalSpecial = specialBoxes * rateSpecial;
   const grossIncome = subtotalA + subtotalB + subtotalSpecial;
 
   const resetPayrollPrices = () => {
-    setPriceClassA("400");
-    setPriceClassB("350");
-    setPriceSpecial("300");
+    setPriceClassABigHands("");
+    setPriceClassASmallHands("");
+    setPriceClassACps("");
+    setPriceClassBBigHands("");
+    setPriceClassBSmallHands("");
+    setPriceClassBCps("");
+    setPriceSpecial("");
   };
 
   const totalCreditDeductions = creditMaterials.reduce((sum, c) => sum + c.remaining, 0);
-  const previousBalance = 0;
+  const previousBalance = editRecord?.previousBalance ?? 0;
   const laborCostAmount = Math.max(0, parseFloat(laborCost) || 0);
   const otherDeductionsTotal = otherDeductions.reduce((sum, d) => sum + (parseFloat(d.amount) || 0), 0);
   const invalidAuthorizedDeduction = otherDeductions.find((deduction) => (parseFloat(deduction.amount) || 0) < MIN_AUTHORIZED_DEDUCTION_AMOUNT);
@@ -978,6 +1036,12 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
       return;
     }
 
+    const rateValues = [priceClassABigHands, priceClassASmallHands, priceClassACps, priceClassBBigHands, priceClassBSmallHands, priceClassBCps, priceSpecial];
+    if (rateValues.some((rate) => rate.trim() === "" || !Number.isFinite(Number(rate)) || Number(rate) < 0)) {
+      toast.error("Enter all seven non-negative payroll rates before saving.");
+      return;
+    }
+
     if (invalidAuthorizedDeduction) {
       toast.error(`Each authorized deduction must be at least PHP ${MIN_AUTHORIZED_DEDUCTION_AMOUNT.toLocaleString("en-US", { minimumFractionDigits: 2 })}.`);
       return;
@@ -1005,8 +1069,18 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
         classABoxes,
         classBBoxes,
         specialBoxes,
-        classAPrice: rateClassA,
-        classBPrice: rateClassB,
+        classABigHands: classABigBoxes,
+        classASmallHands: classASmallBoxes,
+        classACps: classACpBoxes,
+        classBBigHands: classBBigBoxes,
+        classBSmallHands: classBSmallBoxes,
+        classBCps: classBCpBoxes,
+        classABigHandsPrice: rateClassABigHands,
+        classASmallHandsPrice: rateClassASmallHands,
+        classACpsPrice: rateClassACps,
+        classBBigHandsPrice: rateClassBBigHands,
+        classBSmallHandsPrice: rateClassBSmallHands,
+        classBCpsPrice: rateClassBCps,
         specialPrice: rateSpecial,
         creditDeduction: totalCreditDeductions,
         previousBalance,
@@ -1234,47 +1308,63 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                   <TableHeader>
                     <TableRow>
                       <TableHead>Product Classification</TableHead>
-                      <TableHead className="text-right">Total Boxes</TableHead>
-                      <TableHead className="text-right">Price per Box</TableHead>
+                      <TableHead className="text-right">Boxes</TableHead>
+                      <TableHead className="text-right">Rate per Box</TableHead>
                       <TableHead className="text-right">Subtotal</TableHead>
                     </TableRow>
                 </TableHeader>
                 <TableBody>
                   <TableRow>
-                    <TableCell>Class A</TableCell>
-                    <TableCell className="text-right">{classABoxes || "-"}</TableCell>
-                    <TableCell className="text-right">
-                      <CurrencyInput value={priceClassA} onChange={setPriceClassA} label="Class A rate per box" />
-                    </TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell>Class A — Big Hands</TableCell>
+                    <TableCell className="text-right">{classABigBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassABigHands} onChange={setPriceClassABigHands} label="Class A Big Hands rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassABigHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell>Class B</TableCell>
-                    <TableCell className="text-right">{classBBoxes || "-"}</TableCell>
-                    <TableCell className="text-right">
-                      <CurrencyInput value={priceClassB} onChange={setPriceClassB} label="Class B rate per box" />
-                    </TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell>Class A — Small Hands</TableCell>
+                    <TableCell className="text-right">{classASmallBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassASmallHands} onChange={setPriceClassASmallHands} label="Class A Small Hands rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassASmallHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
                   </TableRow>
                   <TableRow>
-                    <TableCell>Special Product</TableCell>
-                    <TableCell className="text-right">{specialBoxes || "-"}</TableCell>
-                    <TableCell className="text-right">
-                      <CurrencyInput value={priceSpecial} onChange={setPriceSpecial} label="Special Product price" />
-                    </TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalSpecial.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell>Class A — CPs</TableCell>
+                    <TableCell className="text-right">{classACpBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassACps} onChange={setPriceClassACps} label="Class A CPs rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassACps.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
                   </TableRow>
                   <TableRow className="bg-emerald-50/50">
                     <TableCell className="font-semibold">Class A Total</TableCell>
-                    <TableCell className="text-right font-semibold">{classABoxes || "-"}</TableCell>
-                    <TableCell />
+                    <TableCell className="text-right font-semibold">{classABoxes}</TableCell><TableCell />
                     <TableCell className="text-right font-semibold">&#8369;{subtotalA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                  </TableRow>
+                  <TableRow>
+                    <TableCell>Class B — Big Hands</TableCell>
+                    <TableCell className="text-right">{classBBigBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassBBigHands} onChange={setPriceClassBBigHands} label="Class B Big Hands rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassBBigHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                  </TableRow>
+                  <TableRow>
+                    <TableCell>Class B — Small Hands</TableCell>
+                    <TableCell className="text-right">{classBSmallBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassBSmallHands} onChange={setPriceClassBSmallHands} label="Class B Small Hands rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassBSmallHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                  </TableRow>
+                  <TableRow>
+                    <TableCell>Class B — CPs</TableCell>
+                    <TableCell className="text-right">{classBCpBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceClassBCps} onChange={setPriceClassBCps} label="Class B CPs rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalClassBCps.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
                   </TableRow>
                   <TableRow className="bg-amber-50/50">
                     <TableCell className="font-semibold">Class B Total</TableCell>
-                    <TableCell className="text-right font-semibold">{classBBoxes || "-"}</TableCell>
-                    <TableCell />
+                    <TableCell className="text-right font-semibold">{classBBoxes}</TableCell><TableCell />
                     <TableCell className="text-right font-semibold">&#8369;{subtotalB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                  </TableRow>
+                  <TableRow>
+                    <TableCell>Special Product</TableCell>
+                    <TableCell className="text-right">{specialBoxes}</TableCell>
+                    <TableCell className="text-right"><CurrencyInput value={priceSpecial} onChange={setPriceSpecial} label="Special Product rate per box" /></TableCell>
+                    <TableCell className="text-right">&#8369;{subtotalSpecial.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
                   </TableRow>
                 </TableBody>
                 </Table>
@@ -1478,10 +1568,12 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                 <span>Material Credit Deductions</span>
                 <span className="font-semibold">-&#8369;{totalCreditDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
               </div>
-              <div className="flex justify-between text-sm text-red-600">
-                <span>Previous Unpaid Balance</span>
-                <span className="font-semibold">-&#8369;{previousBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
+              {previousBalance > 0 && (
+                <div className="flex justify-between text-sm text-red-600">
+                  <span>Previous Unpaid Balance</span>
+                  <span className="font-semibold">-&#8369;{previousBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                </div>
+              )}
               <div className="flex justify-between text-sm text-red-600">
                 <span>Labor Cost</span>
                 <span className="font-semibold">-&#8369;{laborCostAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
@@ -1664,15 +1756,15 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
     harvestDate: sourceProductionRecords[0]?.harvestDate ?? slip.harvestDate,
     classA: {
       total: sourceTotal((record) => record.classA, classABoxes),
-      bigHands: sourceTotal((record) => record.classA_big, classABoxes),
-      smallHands: sourceTotal((record) => record.classA_small, 0),
-      cps: sourceTotal((record) => record.classA_cp, 0),
+      bigHands: sourceTotal((record) => record.classA_big, slip.classABigHands ?? 0),
+      smallHands: sourceTotal((record) => record.classA_small, slip.classASmallHands ?? 0),
+      cps: sourceTotal((record) => record.classA_cp, slip.classACps ?? 0),
     },
     classB: {
       total: sourceTotal((record) => record.classB, classBBoxes),
-      bigHands: sourceTotal((record) => record.classB_big, classBBoxes),
-      smallHands: sourceTotal((record) => record.classB_small, 0),
-      cps: sourceTotal((record) => record.classB_cp, 0),
+      bigHands: sourceTotal((record) => record.classB_big, slip.classBBigHands ?? 0),
+      smallHands: sourceTotal((record) => record.classB_small, slip.classBSmallHands ?? 0),
+      cps: sourceTotal((record) => record.classB_cp, slip.classBCps ?? 0),
     },
     special: sourceTotal((record) => record.special, specialBoxes),
   };
@@ -1681,10 +1773,21 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
   const priceClassA = slip.classAPrice ?? 0;
   const priceClassB = slip.classBPrice ?? 0;
   const priceSpecial = slip.specialPrice ?? 0;
-
-  // Computed earnings
-  const subtotalClassA = productionData.classA.total * priceClassA;
-  const subtotalClassB = productionData.classB.total * priceClassB;
+  const hasSevenRates = [slip.classABigHandsPrice, slip.classASmallHandsPrice, slip.classACpsPrice, slip.classBBigHandsPrice, slip.classBSmallHandsPrice, slip.classBCpsPrice].every((rate) => rate !== null && rate !== undefined);
+  const categoryEarnings = [
+    { label: "Class A — Big Hands", quantity: productionData.classA.bigHands, rate: slip.classABigHandsPrice, subtotal: productionData.classA.bigHands * (slip.classABigHandsPrice ?? 0) },
+    { label: "Class A — Small Hands", quantity: productionData.classA.smallHands, rate: slip.classASmallHandsPrice, subtotal: productionData.classA.smallHands * (slip.classASmallHandsPrice ?? 0) },
+    { label: "Class A — CPs", quantity: productionData.classA.cps, rate: slip.classACpsPrice, subtotal: productionData.classA.cps * (slip.classACpsPrice ?? 0) },
+    { label: "Class B — Big Hands", quantity: productionData.classB.bigHands, rate: slip.classBBigHandsPrice, subtotal: productionData.classB.bigHands * (slip.classBBigHandsPrice ?? 0) },
+    { label: "Class B — Small Hands", quantity: productionData.classB.smallHands, rate: slip.classBSmallHandsPrice, subtotal: productionData.classB.smallHands * (slip.classBSmallHandsPrice ?? 0) },
+    { label: "Class B — CPs", quantity: productionData.classB.cps, rate: slip.classBCpsPrice, subtotal: productionData.classB.cps * (slip.classBCpsPrice ?? 0) },
+  ];
+  const subtotalClassA = hasSevenRates
+    ? categoryEarnings.slice(0, 3).reduce((sum, item) => sum + item.subtotal, 0)
+    : productionData.classA.total * priceClassA;
+  const subtotalClassB = hasSevenRates
+    ? categoryEarnings.slice(3).reduce((sum, item) => sum + item.subtotal, 0)
+    : productionData.classB.total * priceClassB;
   const subtotalSpecial = productionData.special * priceSpecial;
   const grossIncome = slip.grossIncome;
 
@@ -1769,11 +1872,14 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
     doc.text("Earnings", 14, y);
     y += 7;
     doc.setFontSize(10);
-    [
-      ["Class A", productionData.classA.total, priceClassA, subtotalClassA],
-      ["Class B", productionData.classB.total, priceClassB, subtotalClassB],
-      ["Special Product", productionData.special, priceSpecial, subtotalSpecial],
-    ].forEach(([label, boxes, price, subtotal]) => {
+    (hasSevenRates ? [
+      ...categoryEarnings.map((item) => [item.label, item.quantity, item.rate ?? 0, item.subtotal] as const),
+      ["Special Product", productionData.special, priceSpecial, subtotalSpecial] as const,
+    ] : [
+      ["Legacy Class A", productionData.classA.total, priceClassA, subtotalClassA] as const,
+      ["Legacy Class B", productionData.classB.total, priceClassB, subtotalClassB] as const,
+      ["Special Product", productionData.special, priceSpecial, subtotalSpecial] as const,
+    ]).forEach(([label, boxes, price, subtotal]) => {
       doc.text(`${label}: ${boxes} boxes x ${moneyText(Number(price))}`, 18, y);
       doc.text(moneyText(Number(subtotal)), 150, y, { align: "right" });
       y += 6;
@@ -1980,18 +2086,18 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        <TableRow className="hover:bg-emerald-50/50">
-                          <TableCell className="font-semibold py-3">Class A</TableCell>
-                          <TableCell className="text-right py-3">{productionData.classA.total}</TableCell>
-                          <TableCell className="text-right py-3">&#8369;{priceClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                          <TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                        </TableRow>
-                        <TableRow className="hover:bg-emerald-50/50">
-                          <TableCell className="font-semibold py-3">Class B</TableCell>
-                          <TableCell className="text-right py-3">{productionData.classB.total}</TableCell>
-                          <TableCell className="text-right py-3">&#8369;{priceClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                          <TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                        </TableRow>
+                        {hasSevenRates ? categoryEarnings.map((item) => (
+                          <TableRow key={item.label} className="hover:bg-emerald-50/50">
+                            <TableCell className="font-semibold py-3">{item.label}</TableCell>
+                            <TableCell className="text-right py-3">{item.quantity}</TableCell>
+                            <TableCell className="text-right py-3">&#8369;{(item.rate ?? 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                            <TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{item.subtotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                          </TableRow>
+                        )) : <>
+                          <TableRow><TableCell className="font-semibold py-3">Legacy Class A</TableCell><TableCell className="text-right py-3">{productionData.classA.total}</TableCell><TableCell className="text-right py-3">&#8369;{priceClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell></TableRow>
+                          <TableRow><TableCell className="font-semibold py-3">Legacy Class B</TableCell><TableCell className="text-right py-3">{productionData.classB.total}</TableCell><TableCell className="text-right py-3">&#8369;{priceClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell></TableRow>
+                          <TableRow><TableCell colSpan={4} className="text-amber-700">Legacy three-rate record — historical rates are displayed read-only.</TableCell></TableRow>
+                        </>}
                         <TableRow className="hover:bg-emerald-50/50">
                           <TableCell className="font-semibold py-3">Special Product</TableCell>
                           <TableCell className="text-right py-3">{productionData.special}</TableCell>

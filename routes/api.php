@@ -14,6 +14,7 @@ use App\Http\Controllers\Api\RestockRequestController;
 use App\Http\Controllers\Api\RestockRequestNotificationController;
 use App\Http\Controllers\Api\RolePermissionController;
 use App\Http\Controllers\Api\SalesCheckoutController;
+use App\Http\Controllers\Api\StockInBatchController;
 use App\Http\Controllers\Api\UserAccountController;
 use App\Http\Middleware\EnsureUserHasRole;
 use Illuminate\Support\Facades\Route;
@@ -46,6 +47,7 @@ Route::middleware(['web', 'auth'])->group(function (): void {
         Route::get('/restock-request-notifications', [RestockRequestNotificationController::class, 'index']);
         Route::patch('/restock-request-notifications/{notificationId}/read', [RestockRequestNotificationController::class, 'markAsRead']);
         Route::post('/inventory-items', [InventoryItemController::class, 'store']);
+        Route::post('/inventory-items/stock-in-batch', [StockInBatchController::class, 'store']);
         Route::put('/inventory-items/{id}', [InventoryItemController::class, 'update']);
         Route::put('/inventory-items/{id}/status', [InventoryItemController::class, 'status']);
         Route::post('/inventory-items/{id}/stock-in', [InventoryItemController::class, 'stockIn']);

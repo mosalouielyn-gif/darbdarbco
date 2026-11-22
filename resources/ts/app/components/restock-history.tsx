@@ -6,15 +6,18 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "./ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
-import { Eye, History, Search } from "lucide-react";
+import { CheckCircle2, Eye, History, Search } from "lucide-react";
 
-export type RestockHistoryStatus = "Completed" | "Returned";
+export type RestockHistoryStatus = "Approved" | "Completed" | "Returned";
 
 export interface RestockHistoryRecord {
   id: string;
   materialName: string;
   category: string;
   requestedQuantity: number;
+  currentQuantityAtRequest?: number | null;
+  minimumStockAtRequest?: number | null;
+  priority?: string;
   actualQuantityReceived?: number | null;
   requestedBy: string;
   approvedOrReturnedBy: string;
@@ -28,7 +31,7 @@ export interface RestockHistoryRecord {
   deliveryNotes: string;
 }
 
-export function RestockHistory({ records }: { records: RestockHistoryRecord[] }) {
+export function RestockHistory({ records, onConfirmDelivery }: { records: RestockHistoryRecord[]; onConfirmDelivery?: (requestId: string) => void }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [viewing, setViewing] = useState<RestockHistoryRecord | null>(null);
@@ -50,7 +53,7 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
     <div className="space-y-4">
       <div>
         <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Restock History</h1>
-        <p className="text-muted-foreground">Read-only records of completed and returned restock requests.</p>
+        <p className="text-muted-foreground">Approved requests awaiting delivery, completed deliveries, and returned requests.</p>
       </div>
 
       <Card>
@@ -64,6 +67,7 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
               <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Final Statuses</SelectItem>
+                <SelectItem value="approved">Approved</SelectItem>
                 <SelectItem value="completed">Completed</SelectItem>
                 <SelectItem value="returned">Returned</SelectItem>
               </SelectContent>
@@ -82,9 +86,9 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
                   <TableHead>Requested By</TableHead>
                   <TableHead>Approved/Returned By</TableHead>
                   <TableHead>Date Requested</TableHead>
-                  <TableHead>Date Completed/Returned</TableHead>
+                  <TableHead>Date Finalized</TableHead>
                   <TableHead>Final Status</TableHead>
-                  <TableHead className="w-20 text-center">Action</TableHead>
+                  <TableHead className="w-24 text-center">Action</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -105,9 +109,16 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
                     <TableCell>{record.dateFinalized}</TableCell>
                     <TableCell><RestockHistoryBadge status={record.finalStatus} /></TableCell>
                     <TableCell className="text-center">
+                      <div className="inline-flex items-center justify-center gap-1">
+                        {record.finalStatus === "Approved" && onConfirmDelivery && (
+                          <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="Confirm delivery" aria-label={`Confirm delivery ${record.id}`} onClick={() => onConfirmDelivery(record.id)}>
+                            <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                          </Button>
+                        )}
                       <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="View request details" aria-label={`View ${record.id}`} onClick={() => setViewing(record)}>
                         <Eye className="h-4 w-4 text-emerald-700" />
                       </Button>
+                      </div>
                     </TableCell>
                   </TableRow>
                 ))}
@@ -138,12 +149,15 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <HistoryField label="Material Name" value={viewing.materialName} />
                   <HistoryField label="Category" value={viewing.category} />
+                  <HistoryField label="Current Qty at Request" value={displayQuantity(viewing.currentQuantityAtRequest)} />
+                  <HistoryField label="Minimum Stock at Request" value={displayQuantity(viewing.minimumStockAtRequest)} />
                   <HistoryField label="Requested Quantity" value={String(viewing.requestedQuantity)} />
                   <HistoryField label="Actual Quantity Received" value={viewing.finalStatus === "Completed" ? displayQuantity(viewing.actualQuantityReceived) : "N/A"} />
                   <HistoryField label="Requested By" value={viewing.requestedBy} />
                   <HistoryField label="Approved/Returned By" value={viewing.approvedOrReturnedBy} />
                   <HistoryField label="Date Requested" value={viewing.dateRequested} />
-                  <HistoryField label="Date Completed/Returned" value={viewing.dateFinalized} />
+                  <HistoryField label="Date Finalized" value={viewing.dateFinalized} />
+                  <div className="min-w-0 rounded-md border bg-slate-50 px-3 py-2"><div className="text-xs text-muted-foreground">Priority</div><Badge className={viewing.priority === "Urgent" ? "bg-red-100 text-red-800" : "bg-sky-100 text-sky-800"}>{viewing.priority || "Normal"} Priority</Badge></div>
                 </div>
               </section>
 
@@ -164,7 +178,8 @@ export function RestockHistory({ records }: { records: RestockHistoryRecord[] })
 }
 
 function RestockHistoryBadge({ status }: { status: RestockHistoryStatus }) {
-  return <Badge className={status === "Completed" ? "bg-sky-100 text-sky-800" : "bg-red-100 text-red-800"}>{status}</Badge>;
+  const className = status === "Approved" ? "bg-emerald-100 text-emerald-800" : status === "Completed" ? "bg-sky-100 text-sky-800" : "bg-red-100 text-red-800";
+  return <Badge className={className}>{status}</Badge>;
 }
 
 function HistoryField({ label, value, multiline = false }: { label: string; value: string; multiline?: boolean }) {
