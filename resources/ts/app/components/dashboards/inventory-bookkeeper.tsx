@@ -240,7 +240,7 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           onNotificationRequestOpened={() => setNotificationRequestId(null)}
         />
       )}
-      {active === "restock-history" && <RestockHistory records={restockRows.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} onConfirmDelivery={openRestockDelivery} />}
+      {active === "restock-history" && <RestockHistory records={restockRows.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} onConfirmDelivery={openRestockDelivery} compact />}
       <ConfirmRestockDeliveryDialog
         request={deliveringRestockRequest}
         saving={savingRestockDelivery}
@@ -819,6 +819,12 @@ function mapRestockRequest(row: any): RestockRequest {
     reviewedBy: row.reviewed_by_name ?? "",
     finalizedAt: row.delivery_at ?? row.reviewed_at ?? row.updated_at ?? "",
     reviewNotes: row.review_notes ?? "",
+    managerDecision: storedStatus === "Rejected" || storedStatus === "Returned" ? {
+      decision: "Returned",
+      returnedBy: row.reviewed_by_name ?? "",
+      dateReturned: row.reviewed_at ? formatDatabaseDateTime(row.reviewed_at, { second: "2-digit" }) : "",
+      reason: row.review_notes ?? "",
+    } : undefined,
     actualQuantityReceived: row.quantity_received === null || row.quantity_received === undefined ? null : Number(row.quantity_received),
     deliveryReference: row.delivery_reference ?? "",
     deliveryNotes: row.delivery_notes ?? "",
@@ -1243,9 +1249,11 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
                         </span>
                       )}
                       <Badge className={
-                        remainingStock <= getMinimumStock(item)
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-emerald-100 text-emerald-800"
+                        remainingStock <= 0
+                          ? "bg-red-100 text-red-800"
+                          : remainingStock <= getMinimumStock(item)
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-emerald-100 text-emerald-800"
                       }>
                         Quantity: {remainingStock}
                       </Badge>
@@ -1692,7 +1700,7 @@ function InventoryItems({ items, setItems, setHistory, user }: {
                     <TableCell>{i.category}</TableCell>
                     <TableCell>{i.unit}</TableCell>
                     <TableCell>{i.onHand}</TableCell>
-                    <TableCell>{getMinimumStock(i)} {i.unit}</TableCell>
+                    <TableCell>{getMinimumStock(i)}</TableCell>
                     <TableCell>{getSupplier(i)}</TableCell>
                     <TableCell>₱{i.cost.toFixed(2)}</TableCell>
                     <TableCell>{getUpdatedAt(i)}</TableCell>
@@ -4432,6 +4440,21 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
                 )}
               </section>
 
+              {viewing.managerDecision && (
+                <section className="rounded-md border border-red-200 bg-red-50/50 p-4">
+                  <div className="mb-3 text-sm font-semibold text-red-800">Manager Decision</div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <RestockInfo label="Decision" value={viewing.managerDecision.decision} />
+                    <RestockInfo label="Returned By" value={viewing.managerDecision.returnedBy || "N/A"} />
+                    <RestockInfo label="Date Returned" value={viewing.managerDecision.dateReturned || "N/A"} />
+                  </div>
+                  <div className="mt-3">
+                    <div className="mb-2 text-sm font-semibold text-slate-800">Reason for Return</div>
+                    <p className="whitespace-pre-wrap break-words rounded-md bg-white p-3 text-sm leading-relaxed text-slate-700">{viewing.managerDecision.reason || "N/A"}</p>
+                  </div>
+                </section>
+              )}
+
               {viewing.status !== "Pending" && (
                 <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
                   This request is locked because a manager has already taken action.
@@ -4488,6 +4511,12 @@ type RestockRequest = {
   reviewedBy?: string;
   finalizedAt?: string;
   reviewNotes?: string;
+  managerDecision?: {
+    decision: "Returned";
+    returnedBy: string;
+    dateReturned: string;
+    reason: string;
+  };
   actualQuantityReceived?: number | null;
   deliveryReference?: string;
   deliveryNotes?: string;
@@ -4524,6 +4553,7 @@ function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord |
     reason: request.reason || "N/A",
     notes: request.notes || "N/A",
     approvalOrReturnReason: request.reviewNotes || "N/A",
+    managerDecision: request.managerDecision,
     deliveryReference: request.deliveryReference || "N/A",
     deliveryNotes: request.deliveryNotes || "N/A",
   };

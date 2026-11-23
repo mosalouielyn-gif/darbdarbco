@@ -27,11 +27,17 @@ export interface RestockHistoryRecord {
   reason: string;
   notes: string;
   approvalOrReturnReason: string;
+  managerDecision?: {
+    decision: "Returned";
+    returnedBy: string;
+    dateReturned: string;
+    reason: string;
+  };
   deliveryReference: string;
   deliveryNotes: string;
 }
 
-export function RestockHistory({ records, onConfirmDelivery }: { records: RestockHistoryRecord[]; onConfirmDelivery?: (requestId: string) => void }) {
+export function RestockHistory({ records, onConfirmDelivery, compact = false }: { records: RestockHistoryRecord[]; onConfirmDelivery?: (requestId: string) => void; compact?: boolean }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [viewing, setViewing] = useState<RestockHistoryRecord | null>(null);
@@ -75,51 +81,87 @@ export function RestockHistory({ records, onConfirmDelivery }: { records: Restoc
           </div>
 
           <div className="overflow-x-auto">
-            <Table className="min-w-[1120px]">
+            <Table className={compact ? "w-full min-w-[680px] table-fixed lg:min-w-0" : "min-w-[1120px]"}>
               <TableHeader>
-                <TableRow>
-                  <TableHead>Request ID</TableHead>
-                  <TableHead>Material Name</TableHead>
-                  <TableHead>Category</TableHead>
-                  <TableHead className="text-right">Requested Qty</TableHead>
-                  <TableHead className="text-right">Actual Qty Received</TableHead>
-                  <TableHead>Requested By</TableHead>
-                  <TableHead>Approved/Returned By</TableHead>
-                  <TableHead>Date Requested</TableHead>
-                  <TableHead>Date Finalized</TableHead>
-                  <TableHead>Final Status</TableHead>
-                  <TableHead className="w-24 text-center">Action</TableHead>
-                </TableRow>
+                {compact ? (
+                  <TableRow>
+                    <TableHead className="w-[40%]">Material / RQST</TableHead>
+                    <TableHead className="w-[20%]">Date</TableHead>
+                    <TableHead className="w-[12%] text-right">Req. Qty</TableHead>
+                    <TableHead className="w-[14%] text-center">Status</TableHead>
+                    <TableHead className="w-[14%] text-center">Actions</TableHead>
+                  </TableRow>
+                ) : (
+                  <TableRow>
+                    <TableHead>Request ID</TableHead>
+                    <TableHead>Material Name</TableHead>
+                    <TableHead>Category</TableHead>
+                    <TableHead className="text-right">Requested Qty</TableHead>
+                    <TableHead className="text-right">Actual Qty Received</TableHead>
+                    <TableHead>Requested By</TableHead>
+                    <TableHead>Approved/Returned By</TableHead>
+                    <TableHead>Date Requested</TableHead>
+                    <TableHead>Date Finalized</TableHead>
+                    <TableHead>Final Status</TableHead>
+                    <TableHead className="w-24 text-center">Action</TableHead>
+                  </TableRow>
+                )}
               </TableHeader>
               <TableBody>
                 {filteredRecords.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={11} className="h-24 text-center text-muted-foreground">No restock history records match the selected filters.</TableCell>
+                    <TableCell colSpan={compact ? 5 : 11} className="h-24 text-center text-muted-foreground">No restock history records match the selected filters.</TableCell>
                   </TableRow>
                 ) : filteredRecords.map((record) => (
                   <TableRow key={record.id}>
-                    <TableCell className="font-medium">{record.id}</TableCell>
-                    <TableCell>{record.materialName}</TableCell>
-                    <TableCell>{record.category}</TableCell>
-                    <TableCell className="text-right">{record.requestedQuantity.toLocaleString()}</TableCell>
-                    <TableCell className="text-right">{record.finalStatus === "Completed" ? displayQuantity(record.actualQuantityReceived) : "N/A"}</TableCell>
-                    <TableCell>{record.requestedBy}</TableCell>
-                    <TableCell>{record.approvedOrReturnedBy}</TableCell>
-                    <TableCell>{record.dateRequested}</TableCell>
-                    <TableCell>{record.dateFinalized}</TableCell>
-                    <TableCell><RestockHistoryBadge status={record.finalStatus} /></TableCell>
-                    <TableCell className="text-center">
-                      <div className="inline-flex items-center justify-center gap-1">
-                        {record.finalStatus === "Approved" && onConfirmDelivery && (
-                          <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="Confirm delivery" aria-label={`Confirm delivery ${record.id}`} onClick={() => onConfirmDelivery(record.id)}>
-                            <CheckCircle2 className="h-4 w-4 text-emerald-700" />
-                          </Button>
-                        )}
-                      <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="View request details" aria-label={`View ${record.id}`} onClick={() => setViewing(record)}>
-                        <Eye className="h-4 w-4 text-emerald-700" />
-                      </Button>
-                      </div>
-                    </TableCell>
+                    {compact ? (
+                      <>
+                        <TableCell className="whitespace-normal px-3 py-2">
+                          <div className="break-words font-semibold text-slate-900">{record.materialName}</div>
+                          <div className="break-all text-xs text-muted-foreground">{record.id}</div>
+                        </TableCell>
+                        <TableCell className="whitespace-normal px-3 py-2">{record.dateRequested}</TableCell>
+                        <TableCell className="text-right">{record.requestedQuantity.toLocaleString()}</TableCell>
+                        <TableCell className="text-center"><RestockHistoryBadge status={record.finalStatus} /></TableCell>
+                        <TableCell className="text-center">
+                          <div className="inline-flex items-center justify-center gap-1">
+                            {record.finalStatus === "Approved" && onConfirmDelivery && (
+                              <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="Confirm delivery" aria-label={`Confirm delivery ${record.id}`} onClick={() => onConfirmDelivery(record.id)}>
+                                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                              </Button>
+                            )}
+                            <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="View request details" aria-label={`View ${record.id}`} onClick={() => setViewing(record)}>
+                              <Eye className="h-4 w-4 text-emerald-700" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </>
+                    ) : (
+                      <>
+                        <TableCell className="font-medium">{record.id}</TableCell>
+                        <TableCell>{record.materialName}</TableCell>
+                        <TableCell>{record.category}</TableCell>
+                        <TableCell className="text-right">{record.requestedQuantity.toLocaleString()}</TableCell>
+                        <TableCell className="text-right">{record.finalStatus === "Completed" ? displayQuantity(record.actualQuantityReceived) : "N/A"}</TableCell>
+                        <TableCell>{record.requestedBy}</TableCell>
+                        <TableCell>{record.approvedOrReturnedBy}</TableCell>
+                        <TableCell>{record.dateRequested}</TableCell>
+                        <TableCell>{record.dateFinalized}</TableCell>
+                        <TableCell><RestockHistoryBadge status={record.finalStatus} /></TableCell>
+                        <TableCell className="text-center">
+                          <div className="inline-flex items-center justify-center gap-1">
+                            {record.finalStatus === "Approved" && onConfirmDelivery && (
+                              <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="Confirm delivery" aria-label={`Confirm delivery ${record.id}`} onClick={() => onConfirmDelivery(record.id)}>
+                                <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                              </Button>
+                            )}
+                            <Button type="button" variant="outline" size="icon" className="h-8 w-8" title="View request details" aria-label={`View ${record.id}`} onClick={() => setViewing(record)}>
+                              <Eye className="h-4 w-4 text-emerald-700" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </>
+                    )}
                   </TableRow>
                 ))}
               </TableBody>
@@ -161,10 +203,22 @@ export function RestockHistory({ records, onConfirmDelivery }: { records: Restoc
                 </div>
               </section>
 
+              {viewing.managerDecision && (
+                <section className="rounded-md border border-red-200 bg-red-50/50 p-4">
+                  <h3 className="mb-3 text-sm font-semibold text-red-800">Manager Decision</h3>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <HistoryField label="Decision" value={viewing.managerDecision.decision} />
+                    <HistoryField label="Returned By" value={viewing.managerDecision.returnedBy} />
+                    <HistoryField label="Date Returned" value={viewing.managerDecision.dateReturned} />
+                    <HistoryField label="Reason for Return" value={viewing.managerDecision.reason} multiline />
+                  </div>
+                </section>
+              )}
+
               <section className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <HistoryField label="Reason for Restock" value={viewing.reason} multiline />
                 <HistoryField label="Additional Notes" value={viewing.notes} multiline />
-                <HistoryField label="Approval or Return Reason" value={viewing.approvalOrReturnReason} multiline />
+                {!viewing.managerDecision && <HistoryField label="Approval or Return Reason" value={viewing.approvalOrReturnReason} multiline />}
                 <HistoryField label="Delivery Reference" value={viewing.deliveryReference} />
                 <HistoryField label="Delivery Notes" value={viewing.deliveryNotes} multiline />
               </section>
