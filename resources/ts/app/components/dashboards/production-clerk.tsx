@@ -865,7 +865,7 @@ function ProductionBoxesPanel({ records, loading, onView, onEdit, onDelete }: {
             {!loading && filteredRecords.map((r) => {
               const classATotal = r.classA_big + r.classA_small + r.classA_cp;
               const classBTotal = r.classB_big + r.classB_small + r.classB_cp;
-              const priorityTotal = classATotal + classBTotal;
+              const totalBoxes = totalProductionBoxes(r);
 
               return (
                 <TableRow key={r.id} className="h-12">
@@ -877,7 +877,7 @@ function ProductionBoxesPanel({ records, loading, onView, onEdit, onDelete }: {
                   <TableCell className="text-right font-semibold tabular-nums text-emerald-700">{classATotal}</TableCell>
                   <TableCell className="text-right font-semibold tabular-nums text-amber-700">{classBTotal}</TableCell>
                   <TableCell className="text-right font-semibold tabular-nums text-violet-700">{r.special}</TableCell>
-                  <TableCell className="text-right font-semibold tabular-nums text-slate-900">{priorityTotal}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums text-slate-900">{totalBoxes}</TableCell>
                   <TableCell className="text-center">
                     <ProductionActionCell onView={() => onView(r)} onEdit={() => onEdit(r)} onDelete={() => onDelete(r)} />
                   </TableCell>
