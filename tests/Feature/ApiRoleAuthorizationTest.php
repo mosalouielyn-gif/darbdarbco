@@ -3,7 +3,9 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Tests\TestCase;
 
 class ApiRoleAuthorizationTest extends TestCase
@@ -46,6 +48,56 @@ class ApiRoleAuthorizationTest extends TestCase
 
         $this->getJson('/api/app-data?role=manager_admin')->assertForbidden();
         $this->getJson('/api/app-data?role=inventory_bookkeeper')->assertOk();
+    }
+
+    public function test_all_operational_roles_read_only_their_matching_app_data(): void
+    {
+        $roles = [
+            'production_clerk',
+            'inventory_bookkeeper',
+            'payroll_personnel',
+            'finance_officer',
+            'manager_admin',
+        ];
+
+        foreach ($roles as $role) {
+            $user = $this->createRoleUser($role);
+            $this->actingAs($user, 'web');
+
+            $this->getJson("/api/app-data?role={$role}")->assertOk();
+            $mismatchedRole = $role === 'production_clerk' ? 'manager_admin' : 'production_clerk';
+            $this->getJson("/api/app-data?role={$mismatchedRole}")->assertForbidden();
+        }
+    }
+
+    public function test_app_data_reuses_the_role_gate_user_schema_lookup(): void
+    {
+        $productionClerk = $this->createRoleUser('production_clerk');
+        $this->actingAs($productionClerk, 'web');
+
+        $queries = [];
+        DB::listen(function (QueryExecuted $query) use (&$queries): void {
+            $queries[] = [
+                'sql' => strtolower($query->sql),
+                'bindings' => array_map('strval', $query->bindings),
+            ];
+        });
+
+        $this->getJson('/api/app-data?role=production_clerk')->assertOk();
+
+        $userColumnLookups = array_filter(
+            $queries,
+            static fn (array $query): bool => str_contains($query['sql'], 'pragma_table_xinfo')
+                && (str_contains($query['sql'], 'users') || in_array('users', $query['bindings'], true)),
+        );
+        $userTableLookups = array_filter(
+            $queries,
+            static fn (array $query): bool => str_contains($query['sql'], 'sqlite_master')
+                && (str_contains($query['sql'], 'users') || in_array('users', $query['bindings'], true)),
+        );
+
+        $this->assertCount(1, $userColumnLookups);
+        $this->assertCount(2, $userTableLookups);
     }
 
     public function test_manager_role_passes_authorization_and_unauthorized_roles_cannot_run_maintenance(): void

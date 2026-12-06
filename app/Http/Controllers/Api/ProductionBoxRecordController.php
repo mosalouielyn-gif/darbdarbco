@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
@@ -12,6 +13,8 @@ use Illuminate\Validation\ValidationException;
 
 class ProductionBoxRecordController extends Controller
 {
+    private const DUPLICATE_PRODUCTION_MESSAGE = 'A Production Boxes record already exists for this beneficiary on this date. Please edit the existing record instead of creating another.';
+
     public function index(): JsonResponse
     {
         return response()->json($this->records());
@@ -19,54 +22,223 @@ class ProductionBoxRecordController extends Controller
 
     public function store(Request $request): JsonResponse
     {
-        $payload = $this->validatedPayload($request);
-        $recordValues = $this->recordValues($payload);
-        $id = DB::table('production_box_records')->insertGetId($recordValues);
+        $payload = $this->validatedPayload($request, requireProductionDate: false);
+        $savedAt = now('Asia/Manila');
+        $payload['production_date'] = $savedAt->toDateString();
 
-        $this->recordAudit(
-            $payload['user_id'] ?? null,
-            $payload['user_name'] ?? null,
-            'Created',
-            "Created production box record #{$id} for {$payload['beneficiary_name']}",
-        );
+        $result = DB::transaction(function () use ($payload, $savedAt): array {
+            $beneficiary = DB::table('beneficiaries')
+                ->where('id', $payload['beneficiary_id'])
+                ->lockForUpdate()
+                ->first(['id']);
 
-        return response()->json((object) array_merge(['id' => $id], $recordValues), 201);
+            if (! $beneficiary) {
+                throw ValidationException::withMessages([
+                    'beneficiary_id' => 'The selected beneficiary is not registered.',
+                ]);
+            }
+
+            $possibleDuplicates = $this->possibleDuplicatesFor(
+                (int) $payload['beneficiary_id'],
+                $payload['production_date'],
+                $payload['beneficiary_name'],
+            );
+
+            if ($possibleDuplicates !== []) {
+                return ['possible_duplicates' => $possibleDuplicates];
+            }
+
+            $recordValues = $this->recordValues($payload, savedAt: $savedAt);
+            $id = DB::table('production_box_records')->insertGetId($recordValues);
+
+            $this->recordAudit(
+                $payload['user_id'] ?? null,
+                $payload['user_name'] ?? null,
+                'Created',
+                "Created production box record #{$id} for {$payload['beneficiary_name']}",
+            );
+
+            return ['record' => (object) array_merge(['id' => $id], $recordValues)];
+        });
+
+        if (array_key_exists('possible_duplicates', $result)) {
+            return $this->duplicateProductionResponse($result['possible_duplicates']);
+        }
+
+        return response()->json($result['record'], 201);
     }
 
     public function update(Request $request, int $id): JsonResponse
     {
-        $payload = $this->validatedPayload($request);
-        $current = $this->findRecord($id);
-        abort_if(! $current, 404, 'Production box record not found.');
-        $values = $this->recordValues($payload, false);
+        $payload = $this->validatedPayload($request, requireProductionDate: true);
+        $result = DB::transaction(function () use ($id, $payload): array {
+            $current = DB::table('production_box_records')
+                ->select($this->selectColumns())
+                ->where('id', $id)
+                ->lockForUpdate()
+                ->first();
 
-        DB::table('production_box_records')->where('id', $id)->update($values);
+            if (! $current) {
+                return ['not_found' => true];
+            }
 
-        $this->recordFieldChangeAudit($current, $values, $payload, $id);
+            if (! Schema::hasTable('payroll_slip_production_sources')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'payroll_slip_id')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'source_table')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'source_record_id')) {
+                return ['tracking_unavailable' => true];
+            }
 
-        return response()->json((object) array_merge((array) $current, $values));
+            $isAllocated = DB::table('payroll_slip_production_sources')
+                ->where('source_table', 'production_box_records')
+                ->where('source_record_id', $id)
+                ->exists();
+
+            $hasLegacyPayrollReference = Schema::hasTable('payroll_slips')
+                && Schema::hasColumn('payroll_slips', 'production_box_record_id')
+                && DB::table('payroll_slips')->where('production_box_record_id', $id)->exists();
+
+            if ($isAllocated || $hasLegacyPayrollReference) {
+                return ['payroll_linked' => true];
+            }
+
+            $beneficiaryIds = array_values(array_unique(array_filter([
+                $current->beneficiary_id === null ? null : (int) $current->beneficiary_id,
+                (int) $payload['beneficiary_id'],
+            ])));
+            sort($beneficiaryIds);
+
+            $lockedBeneficiaryIds = DB::table('beneficiaries')
+                ->whereIn('id', $beneficiaryIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->pluck('id')
+                ->map(fn ($beneficiaryId): int => (int) $beneficiaryId)
+                ->all();
+
+            if (! in_array((int) $payload['beneficiary_id'], $lockedBeneficiaryIds, true)) {
+                throw ValidationException::withMessages([
+                    'beneficiary_id' => 'The selected beneficiary is not registered.',
+                ]);
+            }
+
+            $businessKeyChanged = (int) ($current->beneficiary_id ?? 0) !== (int) $payload['beneficiary_id']
+                || substr((string) $current->production_date, 0, 10) !== substr($payload['production_date'], 0, 10);
+
+            if ($businessKeyChanged) {
+                $possibleDuplicates = $this->possibleDuplicatesFor(
+                    (int) $payload['beneficiary_id'],
+                    $payload['production_date'],
+                    $payload['beneficiary_name'],
+                    exceptId: $id,
+                );
+
+                if ($possibleDuplicates !== []) {
+                    return ['possible_duplicates' => $possibleDuplicates];
+                }
+            }
+
+            $values = $this->recordValues($payload, false);
+            DB::table('production_box_records')->where('id', $id)->update($values);
+            $this->recordFieldChangeAudit($current, $values, $payload, $id);
+
+            return ['record' => (object) array_merge((array) $current, $values)];
+        });
+
+        if (array_key_exists('possible_duplicates', $result)) {
+            return $this->duplicateProductionResponse($result['possible_duplicates']);
+        }
+
+        if ($result['tracking_unavailable'] ?? false) {
+            abort(503, 'Payroll source tracking is unavailable. The production record cannot be safely edited.');
+        }
+
+        if ($result['payroll_linked'] ?? false) {
+            return response()->json([
+                'message' => 'This production record is already used in payroll and cannot be directly edited.',
+            ], 409);
+        }
+
+        abort_if($result['not_found'] ?? false, 404, 'Production box record not found.');
+
+        return response()->json($result['record']);
     }
 
     public function destroy(Request $request, int $id): JsonResponse
     {
-        $record = $this->findRecord($id);
-
-        DB::table('production_box_records')->where('id', $id)->delete();
-
         $payload = $request->validate([
             'user_id' => ['nullable', 'integer'],
             'user_name' => ['nullable', 'string', 'max:255'],
         ]);
 
-        $beneficiary = $record?->beneficiary_name ?? 'unknown beneficiary';
-        $this->recordAudit(
-            $payload['user_id'] ?? null,
-            $payload['user_name'] ?? null,
-            'Deleted',
-            "Deleted production box record #{$id} for {$beneficiary}",
-        );
+        $result = DB::transaction(function () use ($id, $payload): array {
+            $record = DB::table('production_box_records')
+                ->where('id', $id)
+                ->lockForUpdate()
+                ->first($this->selectColumns());
 
-        return response()->json(['message' => 'Production box record deleted.']);
+            if (! $record) {
+                return ['not_found' => true];
+            }
+
+            if (! Schema::hasTable('payroll_slip_production_sources')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'payroll_slip_id')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'source_table')
+                || ! Schema::hasColumn('payroll_slip_production_sources', 'source_record_id')) {
+                return ['tracking_unavailable' => true];
+            }
+
+            $isAllocated = DB::table('payroll_slip_production_sources')
+                ->where('source_table', 'production_box_records')
+                ->where('source_record_id', $id)
+                ->exists();
+
+            $hasLegacyPayrollReference = Schema::hasTable('payroll_slips')
+                && Schema::hasColumn('payroll_slips', 'production_box_record_id')
+                && DB::table('payroll_slips')->where('production_box_record_id', $id)->exists();
+
+            if ($isAllocated || $hasLegacyPayrollReference) {
+                return ['payroll_linked' => true];
+            }
+
+            if (DB::table('production_box_records')->where('id', $id)->delete() !== 1) {
+                return ['not_found' => true];
+            }
+
+            $recordReference = trim((string) ($record->record_no ?? ''));
+            if ($recordReference === '') {
+                $recordReference = "Production record #{$id}";
+            }
+
+            $beneficiaryReference = $record->beneficiary_id === null
+                ? 'unknown beneficiary'
+                : "beneficiary ID {$record->beneficiary_id}";
+
+            $this->recordAudit(
+                $payload['user_id'] ?? null,
+                $payload['user_name'] ?? null,
+                'Deleted',
+                "Deleted production box record {$recordReference} (record ID {$id}) for {$beneficiaryReference}",
+            );
+
+            return ['deleted' => true];
+        });
+
+        if ($result['not_found'] ?? false) {
+            abort(404, 'Production box record not found.');
+        }
+
+        if ($result['tracking_unavailable'] ?? false) {
+            abort(503, 'Payroll source tracking is unavailable. The production record cannot be safely deleted.');
+        }
+
+        if ($result['payroll_linked'] ?? false) {
+            return response()->json([
+                'message' => 'This production record cannot be deleted because it is already linked to a payroll slip.',
+            ], 409);
+        }
+
+        return response()->json(['message' => 'Production record deleted successfully.']);
     }
 
     private function records(): array
@@ -118,10 +290,9 @@ class ProductionBoxRecordController extends Controller
         return $columns;
     }
 
-    private function validatedPayload(Request $request): array
+    private function validatedPayload(Request $request, bool $requireProductionDate): array
     {
-        $payload = $request->validate([
-            'production_date' => ['required', 'date'],
+        $rules = [
             'beneficiary_id' => ['required', 'integer', Rule::exists('beneficiaries', 'id')],
             'class_a_big_hands' => ['required', 'integer', 'min:0'],
             'class_a_small_hands' => ['required', 'integer', 'min:0'],
@@ -133,7 +304,13 @@ class ProductionBoxRecordController extends Controller
             'user_id' => ['nullable', 'integer'],
             'user_name' => ['nullable', 'string', 'max:255'],
             'edit_reason' => ['nullable', 'string'],
-        ], [
+        ];
+
+        if ($requireProductionDate) {
+            $rules['production_date'] = ['required', 'date'];
+        }
+
+        $payload = $request->validate($rules, [
             'beneficiary_id.required' => 'Select a registered beneficiary.',
             'beneficiary_id.integer' => 'Select a valid registered beneficiary.',
             'beneficiary_id.exists' => 'The selected beneficiary is not registered.',
@@ -155,8 +332,54 @@ class ProductionBoxRecordController extends Controller
         return $payload;
     }
 
-    private function recordValues(array $payload, bool $creating = true): array
+    private function possibleDuplicatesFor(
+        int $beneficiaryId,
+        string $productionDate,
+        string $beneficiaryName,
+        ?int $exceptId = null,
+    ): array {
+        $columns = [
+            'id',
+            'production_date',
+            'class_a_big_hands',
+            'class_a_small_hands',
+            'class_a_cps',
+            'class_b_big_hands',
+            'class_b_small_hands',
+            'class_b_cps',
+            'special_product',
+        ];
+
+        if (Schema::hasColumn('production_box_records', 'record_no')) {
+            $columns[] = 'record_no';
+        }
+
+        return DB::table('production_box_records')
+            ->where('beneficiary_id', $beneficiaryId)
+            ->where('production_date', $productionDate)
+            ->when($exceptId !== null, fn ($query) => $query->where('id', '<>', $exceptId))
+            ->orderBy('id')
+            ->get($columns)
+            ->map(fn (object $record): array => array_merge((array) $record, [
+                'beneficiary_id' => $beneficiaryId,
+                'beneficiary_name' => $beneficiaryName,
+            ]))
+            ->all();
+    }
+
+    private function duplicateProductionResponse(array $duplicates): JsonResponse
     {
+        return response()->json([
+            'code' => 'production_record_already_exists',
+            'message' => self::DUPLICATE_PRODUCTION_MESSAGE,
+            'possible_duplicates' => $duplicates,
+        ], 409);
+    }
+
+    private function recordValues(array $payload, bool $creating = true, ?Carbon $savedAt = null): array
+    {
+        $savedAt ??= now('Asia/Manila');
+        $timestamp = $savedAt->toDateTimeString();
         $createdBy = $this->resolveUserId($payload['user_id'] ?? null, $payload['user_name'] ?? null);
         $values = [
             'production_date' => $payload['production_date'],
@@ -168,7 +391,7 @@ class ProductionBoxRecordController extends Controller
             'class_b_small_hands' => $payload['class_b_small_hands'],
             'class_b_cps' => $payload['class_b_cps'],
             'special_product' => $payload['special_product'],
-            'updated_at' => now(),
+            'updated_at' => $timestamp,
         ];
 
         if (Schema::hasColumn('production_box_records', 'beneficiary_name')) {
@@ -178,7 +401,7 @@ class ProductionBoxRecordController extends Controller
         if ($creating) {
             $values['record_no'] = $this->nextRecordNo();
             $values['created_by'] = $createdBy;
-            $values['created_at'] = now();
+            $values['created_at'] = $timestamp;
         }
 
         return $values;

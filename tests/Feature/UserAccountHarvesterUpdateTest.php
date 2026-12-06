@@ -61,13 +61,13 @@ class UserAccountHarvesterUpdateTest extends TestCase
         $usersBefore = DB::table('users')->count();
 
         $this->actingAs($manager, 'web')->putJson("/api/harvesters/{$harvester->id}", [
+            'username' => 'HAR-007',
             'name' => 'Updated Name',
             'contact' => '0900-111-2222',
             'address' => 'Updated address',
             'active' => false,
             'admin_id' => 999999,
             'admin_name' => 'Forged Actor',
-            'username' => 'CHANGED-CODE',
             'role' => 'manager_admin',
         ])
             ->assertOk()
@@ -107,6 +107,126 @@ class UserAccountHarvesterUpdateTest extends TestCase
         $this->assertSame('HAR-007', $refreshedHarvester['username']);
     }
 
+    public function test_manager_can_correct_harvester_code_without_changing_identity_or_historical_harvest_records(): void
+    {
+        $manager = User::factory()->create([
+            'name' => 'Manager Admin',
+            'role' => 'manager_admin',
+            'active' => true,
+        ]);
+        $harvester = User::factory()->create([
+            'name' => 'Christine Basul',
+            'username' => 'HAR-OLD-001',
+            'role' => 'harvester',
+            'active' => true,
+        ]);
+        $previousUpdatedAt = now()->subDay();
+        $correctedAt = now()->addMinutes(5);
+        DB::table('users')->where('id', $harvester->id)->update(['updated_at' => $previousUpdatedAt]);
+        $harvestRecordId = DB::table('harvest_records')->insertGetId([
+            'harvest_date' => '2026-11-19',
+            'beneficiary_name' => 'Historical Beneficiary',
+            'harvester_name' => 'Christine Basul',
+            'created_by' => $manager->id,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $this->travelTo($correctedAt);
+        $response = $this->actingAs($manager, 'web')->putJson("/api/harvesters/{$harvester->id}", [
+            'username' => 'HAR-CORRECTED-001',
+            'name' => 'Christine Basul',
+            'contact' => '09120000013',
+            'address' => 'Panabo City',
+            'active' => true,
+        ])
+            ->assertOk()
+            ->assertJsonPath('id', $harvester->id)
+            ->assertJsonPath('username', 'HAR-CORRECTED-001');
+        $this->assertNotNull($response->json('updated_at'));
+
+        $this->assertDatabaseHas('users', [
+            'id' => $harvester->id,
+            'username' => 'HAR-CORRECTED-001',
+            'role' => 'harvester',
+            'updated_at' => $correctedAt->toDateTimeString(),
+        ]);
+        $this->assertDatabaseHas('harvest_records', [
+            'id' => $harvestRecordId,
+            'harvester_name' => 'Christine Basul',
+        ]);
+
+        $appData = $this->getJson('/api/app-data?role=manager_admin')->assertOk()->json();
+        $updatedHarvester = collect($appData['users'])->firstWhere('id', $harvester->id);
+        $this->assertSame('HAR-CORRECTED-001', $updatedHarvester['username']);
+        $this->assertSame($correctedAt->toDateTimeString(), $updatedHarvester['updated_at']);
+    }
+
+    public function test_manager_cannot_set_an_empty_harvester_code(): void
+    {
+        $manager = User::factory()->create([
+            'role' => 'manager_admin',
+            'active' => true,
+        ]);
+        $harvester = User::factory()->create([
+            'username' => 'HAR-EMPTY-CHECK',
+            'role' => 'harvester',
+            'active' => true,
+        ]);
+
+        $this->actingAs($manager, 'web')->putJson("/api/harvesters/{$harvester->id}", [
+            'username' => '',
+            'name' => $harvester->name,
+            'contact' => '',
+            'address' => '',
+            'active' => true,
+        ])
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('username');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $harvester->id,
+            'username' => 'HAR-EMPTY-CHECK',
+        ]);
+    }
+
+    public function test_manager_cannot_assign_a_harvester_code_already_used_by_another_user(): void
+    {
+        $manager = User::factory()->create([
+            'role' => 'manager_admin',
+            'active' => true,
+        ]);
+        $harvester = User::factory()->create([
+            'username' => 'HAR-DUPLICATE-TARGET',
+            'role' => 'harvester',
+            'active' => true,
+        ]);
+        $previousUpdatedAt = now()->subDay();
+        DB::table('users')->where('id', $harvester->id)->update(['updated_at' => $previousUpdatedAt]);
+        User::factory()->create([
+            'username' => 'HAR-DUPLICATE-EXISTING',
+            'role' => 'harvester',
+            'active' => true,
+        ]);
+
+        $this->travelTo(now()->addMinutes(5));
+        $this->actingAs($manager, 'web')->putJson("/api/harvesters/{$harvester->id}", [
+            'username' => 'HAR-DUPLICATE-EXISTING',
+            'name' => $harvester->name,
+            'contact' => '',
+            'address' => '',
+            'active' => true,
+        ])
+            ->assertUnprocessable()
+            ->assertJsonPath('errors.username.0', 'The username has already been taken.');
+
+        $this->assertDatabaseHas('users', [
+            'id' => $harvester->id,
+            'username' => 'HAR-DUPLICATE-TARGET',
+            'updated_at' => $previousUpdatedAt->toDateTimeString(),
+        ]);
+    }
+
     public function test_non_manager_cannot_update_harvester(): void
     {
         $payrollPersonnel = User::factory()->create([
@@ -114,11 +234,13 @@ class UserAccountHarvesterUpdateTest extends TestCase
             'active' => true,
         ]);
         $harvester = User::factory()->create([
+            'username' => 'HAR-FORBIDDEN-UPDATE',
             'role' => 'harvester',
             'active' => true,
         ]);
 
         $this->actingAs($payrollPersonnel, 'web')->putJson("/api/harvesters/{$harvester->id}", [
+            'username' => 'HAR-FORGED-CODE',
             'name' => 'Changed Name',
             'contact' => '0900-000-0000',
             'address' => 'Changed address',
@@ -127,6 +249,7 @@ class UserAccountHarvesterUpdateTest extends TestCase
 
         $this->assertDatabaseHas('users', [
             'id' => $harvester->id,
+            'username' => 'HAR-FORBIDDEN-UPDATE',
             'name' => $harvester->name,
             'active' => true,
         ]);
@@ -193,14 +316,20 @@ class UserAccountHarvesterUpdateTest extends TestCase
             'role' => 'harvester',
             'active' => true,
         ]);
+        $previousUpdatedAt = now()->subDay();
+        $statusChangedAt = now()->addMinutes(5);
+        DB::table('users')->where('id', $harvester->id)->update(['updated_at' => $previousUpdatedAt]);
 
-        $this->actingAs($manager, 'web')->putJson("/api/users/{$harvester->id}/status", [
+        $this->travelTo($statusChangedAt);
+        $response = $this->actingAs($manager, 'web')->putJson("/api/users/{$harvester->id}/status", [
             'active' => false,
         ])->assertOk();
+        $this->assertNotNull($response->json('updated_at'));
 
         $this->assertDatabaseHas('users', [
             'id' => $harvester->id,
             'active' => false,
+            'updated_at' => $statusChangedAt->toDateTimeString(),
         ]);
     }
 }

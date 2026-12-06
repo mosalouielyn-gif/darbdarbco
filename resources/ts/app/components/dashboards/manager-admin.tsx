@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { DarbcoLayout } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 import { Button } from "../ui/button";
@@ -8,12 +8,14 @@ import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
+import { Tooltip as UiTooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { Textarea } from "../ui/textarea";
 import { DateInput } from "../ui/date-input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import {
-  LayoutDashboard, ClipboardCheck, PackagePlus, Activity, FileBarChart2, History, Users, Settings,
-  TrendingUp, AlertTriangle, Wallet, CheckCircle2, Eye, Undo2, Plus, Edit, Power, Loader2, UserPlus,
-  Database, Trash2, LockKeyhole,
+  LayoutDashboard, ClipboardCheck, PackagePlus, Activity, FileBarChart2, History, Users, Settings, CircleDollarSign,
+  TrendingUp, AlertTriangle, Wallet, CheckCircle2, CircleX, Eye, Undo2, Plus, Edit, Power, Loader2, UserPlus,
+  Database, Trash2, LockKeyhole, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import {
   LineChart, Line, XAxis, YAxis, ResponsiveContainer, Tooltip, BarChart, Bar, CartesianGrid,
@@ -25,12 +27,17 @@ import { Role, ROLE_LABELS, User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
 import { RestockHistory, type RestockHistoryRecord } from "../restock-history";
+import { isManagerPayrollApprovalBlocked, ManagerPayrollSlipDetails, ManagerPayrollSlipDetailsHeader, type ManagerPayrollSlipDetailsData } from "../manager-payroll-slip-details";
+import { mapPayrollPricingSources, type PayrollPricingSourceSnapshot } from "../../lib/payroll-pricing-snapshots";
 import {
   approvePayrollSlipByManager,
   approveRestockRequest,
-  createBeneficiary,
+  createBeneficiaryBatch,
+  createHarvesterMasterRecordBatch,
   createUserAccount,
   deleteAllMaintenanceTables,
+  fetchAppData,
+  fetchHarvesterMasterRecords,
   fetchMaintenanceTables,
   MaintenanceTable,
   returnPayrollSlipByManager,
@@ -38,40 +45,101 @@ import {
   updateBeneficiary,
   updateBeneficiaryStatus,
   updateRolePermissions,
-  updateHarvester,
+  updateHarvesterMasterRecord,
   updateUserAccount,
   updateUserAccountStatus,
   verifyAdminPassword,
+  BatchRegistrationApiError,
+  type AppNotification,
+  type BeneficiaryBatchRecordData,
+  type HarvesterMasterRecordData,
 } from "../../lib/api";
 import { currentSystemDateTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, parseDatabaseTimestamp, SYSTEM_TIME_ZONE, todaySystemDate } from "../../lib/date-time";
+import { formatPayrollCurrencyAmount } from "../../lib/payroll-pricing-display";
+import { getRestockApprovalStockComparisonLabel } from "../../lib/restock-approval-display";
+import { getRestockHistoryStatus, getRestockStatusDisplayLabel } from "../../lib/restock-workflow-display";
 import { usePersistentState } from "../../lib/use-persistent-state";
+import { BoxRateErrorBoundary, BoxRateManagement } from "./box-rate-management";
+import { getInventoryItemAuditId } from "../../lib/inventory-item-notification";
+import { navigateToPayrollApprovalSlip } from "../../lib/payroll-approval-notification";
+import { composeCanonicalFullName, formatStructuredPersonName, isSingleMiddleInitial, isValidMiddleInitial, normalizeMiddleInitial } from "../../lib/structured-person-name";
+import {
+  createMasterRecordRegistrationEntry as createRegistrationEntry,
+  hasMasterRecordRegistrationChanges,
+  mapMasterRecordBatchValidationErrors,
+  removeMasterRecordRegistrationEntry,
+  toMasterRecordBatchEntryInputs,
+  validateMasterRecordRegistrationEntries,
+  type MasterRecordRegistrationEntry,
+  type MasterRecordRegistrationErrors,
+} from "../../lib/master-record-batch-registration";
+import {
+  getManagerSidebarActiveId,
+  getPayrollManagementTab,
+  getRestockManagementTab,
+} from "../../lib/manager-admin-navigation";
+import { sortPayrollRows, type PayrollSortKey } from "../../lib/payroll-sorting";
 
 interface Props { user: User; onLogout: () => void }
+type MasterRecordRegistrationKind = "beneficiaries" | "harvesters";
+
+const PAYROLL_FILTER_TOOLBAR_CLASS = "grid grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_11rem_13rem]";
+const PAYROLL_FILTER_INPUT_CLASS = "h-9 w-full min-w-0";
+const PAYROLL_FILTER_SELECT_TRIGGER_CLASS = "h-9 w-full justify-between gap-2 rounded-md px-3 py-2 text-sm font-medium";
 
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { id: "payroll", label: "Payroll Approvals", icon: <ClipboardCheck className="h-4 w-4" /> },
-  { id: "payroll-history", label: "Payroll History", icon: <History className="h-4 w-4" /> },
-  { id: "restock", label: "Restock Requests", icon: <PackagePlus className="h-4 w-4" /> },
-  { id: "restock-history", label: "Restock History", icon: <History className="h-4 w-4" /> },
-  { id: "reports", label: "Reports", icon: <FileBarChart2 className="h-4 w-4" /> },
-  { id: "audit", label: "Audit History", icon: <History className="h-4 w-4" /> },
-  { id: "users", label: "User Management", icon: <Users className="h-4 w-4" /> },
-  { id: "beneficiary-harvester", label: "Beneficiary / Harvester", icon: <UserPlus className="h-4 w-4" /> },
-  { id: "database-cleanup", label: "Database Cleanup", icon: <Database className="h-4 w-4" /> },
-  { id: "settings", label: "Settings / Role Access", icon: <Settings className="h-4 w-4" /> },
+  { id: "payroll", label: "Payroll Management", icon: <ClipboardCheck className="h-4 w-4" />, section: "Operations" },
+  { id: "restock", label: "Restock Management", icon: <PackagePlus className="h-4 w-4" />, section: "Operations" },
+  { id: "beneficiary-harvester", label: "Beneficiary / Harvester", icon: <UserPlus className="h-4 w-4" />, section: "Operations" },
+  { id: "reports", label: "Reports", icon: <FileBarChart2 className="h-4 w-4" />, section: "Monitoring & Reports" },
+  { id: "audit", label: "Audit History", icon: <History className="h-4 w-4" />, section: "Monitoring & Reports" },
+  { id: "users", label: "User Management", icon: <Users className="h-4 w-4" />, section: "Administration" },
+  { id: "settings", label: "Settings / Role Access", icon: <Settings className="h-4 w-4" />, section: "Administration" },
+  { id: "database-cleanup", label: "Database Cleanup", icon: <Database className="h-4 w-4" />, section: "Administration", separatorBefore: true },
 ];
 
 interface PayrollRow {
   dbId?: number;
-  id: string; name: string; date: string; period: string; gross: number; deductions: number; net: number;
+  id: string; name: string; date: string; sortDateValue: string | null; period: string; gross: number; deductions: number; net: number;
+  beneficiaryId: string;
+  payrollDate: string;
+  preparedBy: string;
+  validatedAt: string;
+  validationResult: string;
+  approvalStatus: string;
+  validationStatus: string;
+  returnCategory: string;
+  returnRemarks: string;
+  returnedBy: string;
+  returnedAt: string;
+  resubmissionCount: number;
   categoryQuantities: Record<string, number>;
   categoryRates: Record<string, number | null>;
+  categoryRatesExact: Record<string, string | null>;
   classABoxes: number;
   classBBoxes: number;
   specialBoxes: number;
   specialPrice: number;
+  classARateExact: string | null;
+  classBRateExact: string | null;
+  specialRateExact: string | null;
+  pricingCalculationRuleId: string | null;
+  exactGrossPhp: string | null;
+  grossRoundingAdjustmentPhp: string | null;
+  grossAmountExact: string | null;
+  totalDeductionsExact: string | null;
+  netAmountExact: string | null;
+  pricingSources: PayrollPricingSourceSnapshot[];
   previousBalance: number;
+  previousBalanceExact: string | null;
+  laborCostExact: string | null;
+  laborDescription: string | null;
+  laborRemarks: string | null;
+  materialCreditDeductionExact: string | null;
+  materialCredits: ManagerPayrollSlipDetailsData["materialCredits"];
+  otherDeductionsExact: string | null;
+  otherDeductionItems: ManagerPayrollSlipDetailsData["otherDeductionItems"];
   validatedBy: string; status: "Draft" | "Submitted" | "Validated" | "Approved" | "Returned";
   returnReason?: string;
 }
@@ -80,7 +148,8 @@ interface RestockRow {
   id: string; item: string; category: string; currentStock: number; reorder: number;
   liveCurrentStock: number | null;
   currentStockAtRequest: number | null; minimumStockAtRequest: number | null;
-  qty: number; requestedBy: string; date: string; status: "Pending Review" | "Approved" | "Completed" | "Returned";
+  qty: number; requestedBy: string; date: string; status: "Pending Review" | "Approved" | "Completed" | "Returned" | "Cancelled";
+  workflowStatus: string;
   priority?: string;
   returnReason?: string;
   reviewedBy?: string;
@@ -92,15 +161,33 @@ interface RestockRow {
   reason?: string;
 }
 interface AuditRow {
-  id?: string; ts: string; user: string; role?: string; action: "Validated" | "Submitted" | "Approved" | "Returned" | "Created" | "Updated" | "Activated" | "Deactivated" | "Deleted"; module: string; affectedRecord?: string; description: string; remarks?: string; status: "Completed" | "Returned";
+  id?: string; ts: string; user: string; role?: string; action: "Validated" | "Submitted" | "Approved" | "Returned" | "Created" | "Updated" | "Activated" | "Deactivated" | "Deleted" | "Payroll Source Corrected"; module: string; affectedRecord?: string; description: string; remarks?: string; status: "Completed" | "Returned";
 }
 interface Account {
   id: string; name: string; email: string; username: string; role: Role; active: boolean; lastLogin: string;
   createdAt?: string; contact?: string; remarks?: string;
+  firstName?: string; middleName?: string | null; lastName?: string;
 }
 interface MasterBeneficiary {
   id: string;
   name: string;
+  firstName?: string;
+  middleName?: string | null;
+  lastName?: string;
+  manualNameReviewConfirmed?: boolean;
+  code: string;
+  contact: string;
+  address: string;
+  active: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+interface HarvesterMasterRecord {
+  id: string;
+  name: string;
+  firstName?: string;
+  middleName?: string | null;
+  lastName?: string;
   code: string;
   contact: string;
   address: string;
@@ -142,12 +229,21 @@ const MANILA_TIME_ZONE = SYSTEM_TIME_ZONE;
 export function ManagerAdminDashboard({ user, onLogout }: Props) {
   const { data } = useAppData();
   const [active, setActive] = usePersistentState("darbco.managerAdmin.active", "dashboard");
+  const [payrollManagementTab, setPayrollManagementTab] = usePersistentState<"approvals" | "history" | "box-rates">(
+    "darbco.managerAdmin.payrollManagementTab",
+    getPayrollManagementTab(active) === "history" ? "history" : "approvals",
+  );
   const [payroll, setPayroll] = useState(PAYROLL_SEED);
+  const [payrollApprovalsSort, setPayrollApprovalsSort] = useState<PayrollSortKey>("date-desc");
+  const [payrollHistorySort, setPayrollHistorySort] = useState<PayrollSortKey>("date-desc");
   const [restock, setRestock] = useState(RESTOCK_SEED);
   const [audit, setAudit] = useState(AUDIT_SEED);
   const [users, setUsers] = useState(USERS_SEED);
   const [beneficiaries, setBeneficiaries] = useState<MasterBeneficiary[]>([]);
   const [rolePermissions, setRolePermissions] = useState<RolePermission[]>([]);
+  const [notificationRequestId, setNotificationRequestId] = useState<number | null>(null);
+  const [notificationAuditId, setNotificationAuditId] = useState<string | null>(null);
+  const [notificationPayrollSlipId, setNotificationPayrollSlipId] = useState<number | null>(null);
 
   useEffect(() => {
     setPayroll((data?.payrollSlips ?? []).map(mapPayrollRow).filter(Boolean) as PayrollRow[]);
@@ -175,17 +271,7 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
 
   useEffect(() => {
     if (data?.auditLogs?.length) {
-      setAudit(data.auditLogs.map((log: any) => ({
-        ts: log.created_at || "",
-        user: log.user_name || "System",
-        role: log.role ? normalizeRole(log.role) : "",
-        action: normalizeAuditAction(log.action),
-        module: log.module || "System",
-        affectedRecord: log.affected_record || "",
-        description: log.details || `${log.action || "Updated"} ${log.module || "record"}`,
-        remarks: log.remarks || "",
-        status: log.action === "Returned" ? "Returned" : "Completed",
-      })));
+      setAudit(data.auditLogs.map(mapAuditLog));
     }
   }, [data?.auditLogs]);
 
@@ -211,16 +297,18 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
     try {
       await returnPayrollSlipByManager(row?.dbId ?? id, {
         reason,
-        user_id: Number(user.id) || undefined,
-        user_name: user.name,
       });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to return payroll.");
+      const errorMessage = error instanceof Error ? error.message : "Unable to return payroll.";
+      const hasTechnicalDetails = /SQLSTATE|operator does not exist|database|pgsql|postgres|connection:|host:|line \d+/i.test(errorMessage);
+      toast.error(hasTechnicalDetails
+        ? "Unable to return this payroll right now. Please try again. If the problem continues, contact support."
+        : errorMessage);
       throw error;
     }
     setPayroll((cur) => cur.map((r) => r.id === id ? { ...r, status: "Returned", returnReason: reason } : r));
     setAudit((cur) => [{ ts: now(), user: user.name, role: user.role, action: "Returned", module: "Payroll", description: `Returned payroll ${id} - ${reason}`, status: "Returned" }, ...cur]);
-    toast.success(`${id} returned for correction`);
+    toast.success(`${id} returned to Finance for re-review`);
   };
   const approveRestock = async (id: string) => {
     const row = restock.find((request) => request.id === id);
@@ -252,23 +340,134 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
       updatedRow.reviewedBy = user.name;
       setRestock((cur) => cur.map((r) => r.id === id ? updatedRow : r));
       setAudit((cur) => [{ ts: now(), user: user.name, role: user.role, action: "Returned", module: "Inventory", description: `Returned restock ${id} - ${reason}`, status: "Returned" }, ...cur]);
-      toast.success(`${id} returned`);
+      toast.success(`${id} declined`);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to return restock request.");
+      toast.error(error instanceof Error ? error.message : "Unable to decline restock request.");
     }
   };
 
+  const openNotificationDestination = async (notification: AppNotification): Promise<boolean> => {
+    const payrollApprovalNavigation = await navigateToPayrollApprovalSlip(notification, user.role, async (payrollSlipId) => {
+      const latestData = await fetchAppData("manager_admin");
+      const latestPayroll = (latestData.payrollSlips ?? []).map(mapPayrollRow);
+      if (!latestPayroll.some((row) => row.dbId === payrollSlipId && row.status === "Validated")) {
+        return false;
+      }
+
+      setPayroll(latestPayroll);
+      setNotificationPayrollSlipId(payrollSlipId);
+      setPayrollManagementTab("approvals");
+      setActive("payroll");
+      return true;
+    });
+    if (payrollApprovalNavigation) return true;
+
+    if (notification.type.endsWith("InventoryItemUpdated")) {
+      const auditId = getInventoryItemAuditId(notification.type, notification.data);
+      if (auditId === null) return false;
+
+      const latestData = await fetchAppData("manager_admin");
+      const auditLogs = latestData.auditLogs ?? [];
+      const matchingLog = auditLogs.find((log: any) => Number(log.id) === auditId && log.module === "Inventory" && log.action === "Updated");
+      if (!matchingLog) {
+        throw new Error("The inventory audit entry is no longer available.");
+      }
+
+      setAudit(auditLogs.map(mapAuditLog));
+      setNotificationAuditId(String(auditId));
+      setActive("audit");
+      return true;
+    }
+
+    if (!notification.type.endsWith("RestockRequestSubmitted")) return false;
+
+    const requestId = Number(notification.data.restock_request_id);
+    if (!Number.isSafeInteger(requestId) || requestId <= 0) return false;
+
+    const latestData = await fetchAppData("manager_admin");
+    const latestRestock = latestData.restockRequests.map(mapRestockRow);
+    if (!latestRestock.some((request) => request.dbId === requestId && request.status === "Pending Review")) return false;
+
+    setRestock(latestRestock);
+    setNotificationRequestId(requestId);
+    setActive("restock");
+    return true;
+  };
+  const clearNotificationAuditId = useCallback(() => setNotificationAuditId(null), []);
+  const clearNotificationPayrollSlipId = useCallback(() => setNotificationPayrollSlipId(null), []);
+  const selectedPayrollManagementTab = active === "payroll-history" ? "history" : payrollManagementTab;
+  const changePayrollManagementTab = (value: string) => {
+    if (value !== "approvals" && value !== "history" && value !== "box-rates") {
+      return;
+    }
+
+    setPayrollManagementTab(value);
+    setActive(value === "history" ? "payroll-history" : "payroll");
+  };
+
   return (
-    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive}>
+    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={getManagerSidebarActiveId(active)} onChange={setActive} onNotificationNavigate={openNotificationDestination}>
       {active === "dashboard" && <Dashboard goTo={setActive} payroll={payroll} restock={restock} audit={audit} inventoryItems={data?.inventoryItems || []} productionRecords={data?.productionRecords || []} userName={user.name} />}
-      {active === "payroll" && <PayrollApprovals payroll={payroll} onApprove={approvePayroll} onReturn={returnPayroll} />}
-      {active === "payroll-history" && <PayrollHistory payroll={payroll} />}
-      {active === "restock" && <RestockRequests restock={restock.filter((request) => request.status === "Pending Review")} onApprove={approveRestock} onReturn={returnRestock} />}
-      {active === "restock-history" && <RestockHistory records={restock.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} />}
+      {(active === "payroll" || active === "payroll-history") && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+            <p className="text-muted-foreground">Review payroll approvals and history.</p>
+          </div>
+          <Tabs value={selectedPayrollManagementTab} onValueChange={changePayrollManagementTab}>
+            <TabsList className="grid w-full grid-cols-3 items-stretch gap-2 rounded-none bg-transparent p-0">
+              <TabsTrigger value="approvals" className="h-10 min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
+                <ClipboardCheck className="h-4 w-4" />Payroll Approvals
+              </TabsTrigger>
+              <TabsTrigger value="history" className="h-10 min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
+                <History className="h-4 w-4" />Payroll History
+              </TabsTrigger>
+              <TabsTrigger value="box-rates" className="h-10 min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
+                <CircleDollarSign className="h-4 w-4" />Box Rates
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="approvals">
+              <PayrollApprovals payroll={payroll} audit={audit} onApprove={approvePayroll} onReturn={returnPayroll} sortBy={payrollApprovalsSort} onSortChange={setPayrollApprovalsSort} showPageHeader={false} openSlipId={notificationPayrollSlipId} onOpenSlipHandled={clearNotificationPayrollSlipId} allowProvisionalDemoApproval={data?.darbcoCapstoneDemoApprovalEnabled === true} />
+            </TabsContent>
+            <TabsContent value="history">
+              <PayrollHistory payroll={payroll} audit={audit} sortBy={payrollHistorySort} onSortChange={setPayrollHistorySort} showPageHeader={false} />
+            </TabsContent>
+            <TabsContent value="box-rates">
+              <BoxRateErrorBoundary>
+                <BoxRateManagement />
+              </BoxRateErrorBoundary>
+            </TabsContent>
+          </Tabs>
+        </div>
+      )}
+      {(active === "restock" || active === "restock-history") && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="flex items-center gap-2"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Management</h1>
+            <p className="text-muted-foreground">Review replenishment requests and restock history.</p>
+          </div>
+          <Tabs value={getRestockManagementTab(active)} onValueChange={(value) => setActive(value === "history" ? "restock-history" : "restock")}>
+            <TabsList className="grid w-full grid-cols-2 items-stretch gap-2 rounded-none bg-transparent p-0">
+              <TabsTrigger value="requests" className="h-10 min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
+                <PackagePlus className="h-4 w-4" />Restock Requests
+              </TabsTrigger>
+              <TabsTrigger value="history" className="h-10 min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">
+                <History className="h-4 w-4" />Restock History
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="requests">
+              <RestockRequests restock={restock.filter((request) => request.status === "Pending Review")} onApprove={approveRestock} onReturn={returnRestock} openRequestId={notificationRequestId} onNotificationRequestOpened={() => setNotificationRequestId(null)} showPageHeader={false} />
+            </TabsContent>
+            <TabsContent value="history">
+              <RestockHistory records={restock.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} showPageHeader={false} />
+            </TabsContent>
+          </Tabs>
+        </div>
+      )}
       {active === "reports" && <Reports user={user} payroll={payroll} restock={restock} users={users} audit={audit} inventoryItems={data?.inventoryItems || []} productionRecords={data?.productionRecords || []} />}
-      {active === "audit" && <AuditHistory audit={audit} />}
+      {active === "audit" && <AuditHistory audit={audit} pendingAuditId={notificationAuditId} onAuditOpened={clearNotificationAuditId} />}
       {active === "users" && <UserManagement users={users} setUsers={setUsers} setAudit={setAudit} adminId={user.id} adminName={user.name} />}
-      {active === "beneficiary-harvester" && <BeneficiaryHarvesterManagement beneficiaries={beneficiaries} setBeneficiaries={setBeneficiaries} users={users} setUsers={setUsers} setAudit={setAudit} adminId={user.id} adminName={user.name} />}
+      {active === "beneficiary-harvester" && <BeneficiaryHarvesterManagement beneficiaries={beneficiaries} setBeneficiaries={setBeneficiaries} setAudit={setAudit} adminId={user.id} adminName={user.name} />}
       {active === "database-cleanup" && <DatabaseCleanup adminId={user.id} adminName={user.name} adminEmail={user.email} setAudit={setAudit} />}
       {active === "settings" && <SettingsRoleAccess permissions={rolePermissions} setPermissions={setRolePermissions} adminId={user.id} adminName={user.name} />}
     </DarbcoLayout>
@@ -323,8 +522,23 @@ function roleLabel(role?: string) {
 }
 
 function normalizeAuditAction(action: string): AuditRow["action"] {
-  if (action === "Validated" || action === "Submitted" || action === "Approved" || action === "Returned" || action === "Created" || action === "Updated" || action === "Activated" || action === "Deactivated" || action === "Deleted") return action;
+  if (action === "Validated" || action === "Submitted" || action === "Approved" || action === "Returned" || action === "Created" || action === "Updated" || action === "Activated" || action === "Deactivated" || action === "Deleted" || action === "Payroll Source Corrected") return action;
   return "Submitted";
+}
+
+function mapAuditLog(log: any): AuditRow {
+  return {
+    id: log.id === null || log.id === undefined ? "" : String(log.id),
+    ts: log.created_at || "",
+    user: log.user_name || "System",
+    role: log.role ? normalizeRole(log.role) : "",
+    action: normalizeAuditAction(log.action || ""),
+    module: log.module || "System",
+    affectedRecord: log.affected_record || "",
+    description: log.details || log.description || `${log.action || "Updated"} ${log.module || "record"}`,
+    remarks: log.remarks || "",
+    status: log.action === "Returned" ? "Returned" : "Completed",
+  };
 }
 
 function mapAccount(row: any): Account {
@@ -337,8 +551,12 @@ function mapAccount(row: any): Account {
     active: row.active === true || row.active === 1 || row.active === "1",
     lastLogin: row.last_login_at ? formatDatabaseDateTime(row.last_login_at) : "-",
     createdAt: row.created_at ? formatDatabaseDateTime(row.created_at) : "-",
+    updatedAt: row.updated_at ? formatDatabaseDateTime(row.updated_at, { month: "short" }) : "",
     contact: row.contact_information || row.contact || "",
     remarks: row.remarks || "",
+    firstName: row.first_name ? String(row.first_name) : "",
+    middleName: row.middle_name ? String(row.middle_name) : "",
+    lastName: row.last_name ? String(row.last_name) : "",
   };
 }
 
@@ -346,13 +564,69 @@ function mapBeneficiary(row: any): MasterBeneficiary {
   return {
     id: String(row.id),
     name: String(row.name ?? row.full_name ?? row.beneficiary_name ?? ""),
+    firstName: row.first_name ? String(row.first_name) : "",
+    middleName: row.middle_name ? String(row.middle_name) : "",
+    lastName: row.last_name ? String(row.last_name) : "",
     code: String(row.code ?? row.beneficiary_code ?? ""),
     contact: String(row.contact_number ?? row.contact ?? ""),
     address: String(row.address ?? ""),
     active: row.active === undefined || row.active === true || row.active === 1 || row.active === "1",
     createdAt: row.created_at ? formatDatabaseDateTime(row.created_at) : "-",
-    updatedAt: row.updated_at ? formatDatabaseDateTime(row.updated_at) : "-",
+    updatedAt: row.updated_at ? formatDatabaseDateTime(row.updated_at, { month: "short" }) : "",
   };
+}
+
+function mapHarvesterMasterRecord(row: HarvesterMasterRecordData): HarvesterMasterRecord {
+  return {
+    id: String(row.id),
+    name: String(row.full_name ?? ""),
+    firstName: row.first_name ? String(row.first_name) : "",
+    middleName: row.middle_name ? String(row.middle_name) : "",
+    lastName: row.last_name ? String(row.last_name) : "",
+    code: String(row.code ?? ""),
+    contact: String(row.contact_number ?? ""),
+    address: String(row.address ?? ""),
+    active: row.is_active === true || row.is_active === 1 || row.is_active === "1",
+    createdAt: row.created_at ? formatDatabaseDateTime(row.created_at) : "-",
+    updatedAt: row.updated_at ? formatDatabaseDateTime(row.updated_at, { month: "short" }) : "",
+  };
+}
+
+function displayRegisteredName(person: { name: string; firstName?: string; middleName?: string | null; lastName?: string }): string {
+  return formatStructuredPersonName({
+    name: person.name,
+    first_name: person.firstName,
+    middle_name: person.middleName,
+    last_name: person.lastName,
+  });
+}
+
+function isSavedFullMiddleName(value: unknown): boolean {
+  const middleName = String(value ?? "").trim();
+  return Boolean(middleName) && !isSingleMiddleInitial(middleName);
+}
+
+type EditableNameParts = {
+  firstName?: string | null;
+  middleName?: string | null;
+  lastName?: string | null;
+};
+
+type NameEditErrors = Partial<Record<"firstName" | "middleName" | "lastName" | "confirmation", string>>;
+
+function isLegacyNameRecord(person: EditableNameParts): boolean {
+  return !String(person.firstName ?? "").trim() && !String(person.lastName ?? "").trim();
+}
+
+function areNamePartsUnchanged(current: EditableNameParts, saved: EditableNameParts): boolean {
+  const comparableMiddleName = (value: unknown): string => {
+    const middleName = String(value ?? "").trim();
+    return isValidMiddleInitial(middleName) ? normalizeMiddleInitial(middleName) : middleName;
+  };
+
+  return String(current.firstName ?? "").trim() === String(saved.firstName ?? "").trim()
+    && comparableMiddleName(current.middleName) === comparableMiddleName(saved.middleName)
+    && String(current.lastName ?? "").trim() === String(saved.lastName ?? "").trim();
 }
 
 function mapRolePermission(row: any): RolePermission {
@@ -413,18 +687,90 @@ function productionSummaries(records: any[]): ProductionSummaryRow[] {
   return Array.from(grouped.values()).sort((a, b) => b.date.localeCompare(a.date));
 }
 
+function readManagerText(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value).trim();
+  return text || null;
+}
+
+function readManagerExactAmount(value: unknown): string | null {
+  if (typeof value === "string" && value.trim() !== "") return value;
+  return typeof value === "number" && Number.isFinite(value) ? String(value) : null;
+}
+
+function mapManagerDeductionItems(value: unknown): ManagerPayrollSlipDetailsData["otherDeductionItems"] {
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
+    const row = item as Record<string, unknown>;
+    const amount = readManagerExactAmount(row.amount);
+    if (amount === null) return [];
+
+    return [{
+      type: readManagerText(row.deduction_type) ?? "Other Authorized Deduction",
+      reference: readManagerText(row.reference_no),
+      description: readManagerText(row.description),
+      amount,
+    }];
+  });
+}
+
+function mapManagerCreditTransactions(value: unknown): ManagerPayrollSlipDetailsData["materialCredits"] {
+  if (!Array.isArray(value)) return [];
+
+  return value.flatMap((item) => {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) return [];
+    const credit = item as Record<string, unknown>;
+    const id = Number(credit.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return [];
+
+    return [{
+      id,
+      material: readManagerText(credit.material_name) ?? "Material credit",
+      quantity: Number(credit.quantity) || 0,
+      unit: readManagerText(credit.unit) ?? "",
+      date: String(credit.credit_date ?? "").slice(0, 10),
+      amount: readManagerExactAmount(credit.payroll_deduction_amount ?? credit.remaining_balance),
+    }];
+  });
+}
+
 function mapPayrollRow(row: any): PayrollRow {
   const status = managerPayrollStatus(row);
+  const sortDateValue = row.approved_at ?? row.validated_at ?? row.submitted_at ?? row.created_at ?? null;
+  const reconciliation = row.production_reconciliation ?? {};
+  const financialReconciliation = reconciliation.financial ?? {};
+  const validationResult = reconciliation.status === "matched" && financialReconciliation.status === "matched"
+    ? "Matched"
+    : reconciliation.status === "mismatch" || financialReconciliation.status === "mismatch"
+      ? "Review required"
+      : row.validation_status === "Validated"
+        ? "Validated by Finance"
+        : "Not validated";
 
   return {
     dbId: Number(row.id) || undefined,
     id: String(row.slip_no ?? row.id),
     name: row.beneficiary_name ?? "",
-    date: formatDateLabel(databaseDateKey(row.approved_at ?? row.validated_at ?? row.submitted_at ?? row.created_at)),
+    date: formatDateLabel(databaseDateKey(sortDateValue)),
+    sortDateValue: typeof sortDateValue === "string" ? sortDateValue : null,
     period: row.payroll_period ?? "",
     gross: Number(row.gross_amount ?? row.gross_income ?? 0),
     deductions: Number(row.total_deductions ?? 0),
     net: Number(row.net_amount ?? row.net_income ?? 0),
+    beneficiaryId: String(row.beneficiary_code ?? ""),
+    payrollDate: row.payroll_date ? formatDateLabel(databaseDateKey(String(row.payroll_date))) : row.created_at ? formatDateLabel(databaseDateKey(String(row.created_at))) : "",
+    preparedBy: String(row.prepared_by_name ?? ""),
+    validatedAt: row.validated_at ? formatDatabaseDateTime(String(row.validated_at)) : "",
+    validationResult,
+    approvalStatus: String(row.approval_status ?? ""),
+    validationStatus: String(row.validation_status ?? ""),
+    returnCategory: String(row.return_category ?? ""),
+    returnRemarks: String(row.return_remarks ?? ""),
+    returnedBy: String(row.returned_by_name ?? ""),
+    returnedAt: row.returned_at ? formatDatabaseDateTime(String(row.returned_at)) : "",
+    resubmissionCount: Number(row.resubmission_count ?? 0),
     categoryQuantities: Object.fromEntries([
       "class_a_big_hands", "class_a_small_hands", "class_a_cps",
       "class_b_big_hands", "class_b_small_hands", "class_b_cps",
@@ -433,14 +779,122 @@ function mapPayrollRow(row: any): PayrollRow {
       "class_a_big_hands", "class_a_small_hands", "class_a_cps",
       "class_b_big_hands", "class_b_small_hands", "class_b_cps",
     ].map((key) => [key, row[`${key}_price`] == null ? null : Number(row[`${key}_price`])])),
+    categoryRatesExact: Object.fromEntries([
+      "class_a_big_hands", "class_a_small_hands", "class_a_cps",
+      "class_b_big_hands", "class_b_small_hands", "class_b_cps",
+    ].map((key) => [key, readManagerExactAmount(row[`${key}_price`])])),
     classABoxes: Number(row.class_a_boxes ?? 0),
     classBBoxes: Number(row.class_b_boxes ?? 0),
     specialBoxes: Number(row.special_boxes ?? row.special_product_boxes ?? 0),
     specialPrice: Number(row.special_price ?? 0),
+    classARateExact: readManagerExactAmount(row.class_a_price),
+    classBRateExact: readManagerExactAmount(row.class_b_price),
+    specialRateExact: readManagerExactAmount(row.special_price),
+    pricingCalculationRuleId: row.pricing_calculation_rule_id == null ? null : String(row.pricing_calculation_rule_id),
+    exactGrossPhp: row.exact_gross_php == null ? null : String(row.exact_gross_php),
+    grossRoundingAdjustmentPhp: row.gross_rounding_adjustment_php == null ? null : String(row.gross_rounding_adjustment_php),
+    grossAmountExact: row.gross_amount == null && row.gross_income == null ? null : String(row.gross_amount ?? row.gross_income),
+    totalDeductionsExact: row.total_deductions == null ? null : String(row.total_deductions),
+    netAmountExact: row.net_amount == null && row.net_income == null ? null : String(row.net_amount ?? row.net_income),
+    pricingSources: mapPayrollPricingSources(row.pricing_sources, row.production_reconciliation?.source_records),
     previousBalance: Number(row.previous_balance ?? 0),
-    validatedBy: row.validated_by_name ?? String(row.validated_by ?? "Finance Officer"),
+    previousBalanceExact: readManagerExactAmount(row.previous_balance),
+    laborCostExact: readManagerExactAmount(row.labor_cost),
+    laborDescription: readManagerText(row.labor_cost_description ?? row.labor_description),
+    laborRemarks: readManagerText(row.labor_cost_remarks ?? row.labor_remarks),
+    materialCreditDeductionExact: readManagerExactAmount(row.credit_deduction ?? row.material_deduction),
+    materialCredits: mapManagerCreditTransactions(financialReconciliation.credit_transactions),
+    otherDeductionsExact: readManagerExactAmount(row.other_deductions),
+    otherDeductionItems: mapManagerDeductionItems(row.deductions),
+    validatedBy: String(row.validated_by_name ?? ""),
     status,
     returnReason: row.return_reason ?? row.remarks ?? "",
+  };
+}
+
+function toManagerPayrollSlipDetailsData(slip: PayrollRow, audit: AuditRow[]): ManagerPayrollSlipDetailsData {
+  const sourceReferences = slip.pricingSources.map((source) => source.sourceReference).filter((reference): reference is string => Boolean(reference));
+  const relevantAudit = audit.filter((entry) => {
+    if (entry.module.toLowerCase() === "payroll" && entry.description.toLowerCase().includes(slip.id.toLowerCase())) return true;
+    return entry.module.toLowerCase() === "production"
+      && entry.action === "Payroll Source Corrected"
+      && sourceReferences.some((reference) => entry.description.includes(reference));
+  });
+  const correctionsResolved = slip.approvalStatus === "Approved"
+    || (slip.validationStatus === "Validated" && slip.approvalStatus === "Pending Manager Approval");
+  const correctionHistory = relevantAudit.map((entry) => {
+    const sourceNote = entry.action === "Payroll Source Corrected"
+      ? /;\s*reason:\s*([\s\S]*)$/i.exec(entry.description)?.[1]?.trim()
+      : null;
+    const details = sourceNote
+      ? `Production Clerk note: ${sourceNote}`
+      : entry.description;
+    return {
+      action: entry.action === "Payroll Source Corrected" ? "Production source corrected" : entry.action,
+      actor: [entry.user, entry.role ? roleLabel(entry.role) : ""].filter(Boolean).join(" · "),
+      date: entry.ts ? formatAuditTimestamp(entry.ts) : "Date unavailable",
+      details,
+    };
+  });
+
+  if (slip.returnReason && !relevantAudit.some((entry) => entry.module.toLowerCase() === "payroll" && entry.action === "Returned")) {
+    correctionHistory.push({
+      action: slip.returnCategory || "Return reason",
+      actor: slip.returnedBy || "",
+      date: slip.returnedAt || "Date unavailable",
+      details: [slip.returnReason, slip.returnRemarks].filter(Boolean).join(" · "),
+    });
+  }
+
+  let displayStatus: string = slip.status;
+  if (slip.approvalStatus === "Approved") {
+    displayStatus = "Approved";
+  } else if (slip.validationStatus === "Validated" && slip.approvalStatus === "Pending Manager Approval") {
+    displayStatus = "Awaiting Manager Approval";
+  } else if (slip.validationStatus === "Returned for Correction") {
+    displayStatus = "Returned for Correction";
+  } else if (slip.validationStatus === "Submitted for Validation" && slip.returnCategory === "Manager Review") {
+    displayStatus = "Returned to Finance";
+  } else if (slip.validationStatus === "Submitted for Validation") {
+    displayStatus = "For Finance Validation";
+  }
+
+  return {
+    slipNumber: slip.id,
+    beneficiaryName: slip.name,
+    beneficiaryId: slip.beneficiaryId,
+    payrollDate: slip.payrollDate,
+    payrollPeriod: slip.period,
+    preparedBy: slip.preparedBy,
+    validatedBy: slip.validatedBy,
+    validatedAt: slip.validatedAt,
+    validationResult: slip.validationResult,
+    status: displayStatus,
+    correctionsResolved,
+    correctionHistory,
+    pricingRuleId: slip.pricingCalculationRuleId,
+    pricingSources: slip.pricingSources,
+    exactGross: slip.exactGrossPhp,
+    roundingAdjustment: slip.grossRoundingAdjustmentPhp,
+    savedGross: slip.grossAmountExact,
+    savedDeductions: slip.totalDeductionsExact,
+    savedNet: slip.netAmountExact,
+    categoryQuantities: slip.categoryQuantities,
+    categoryRates: slip.categoryRatesExact,
+    classABoxes: slip.classABoxes,
+    classBBoxes: slip.classBBoxes,
+    specialBoxes: slip.specialBoxes,
+    classARate: slip.classARateExact,
+    classBRate: slip.classBRateExact,
+    specialRate: slip.specialRateExact,
+    laborCost: slip.laborCostExact,
+    laborDescription: slip.laborDescription,
+    laborRemarks: slip.laborRemarks,
+    materialCreditDeduction: slip.materialCreditDeductionExact,
+    materialCredits: slip.materialCredits,
+    previousBalance: slip.previousBalanceExact,
+    otherDeductions: slip.otherDeductionsExact,
+    otherDeductionItems: slip.otherDeductionItems,
   };
 }
 
@@ -460,7 +914,8 @@ function mapRestockRow(row: any): RestockRow {
     qty: Number(row.requested_quantity ?? row.quantity ?? 0),
     requestedBy: row.requested_by_name ?? "Inventory Bookkeeper",
     date: formatDateLabel(databaseDateKey(row.requested_at ?? row.created_at ?? todaySystemDate())),
-    status: row.status === "Pending" ? "Pending Review" : row.status === "Completed" ? "Completed" : row.status === "Rejected" ? "Returned" : row.status === "Returned" ? "Returned" : row.status === "Cancelled" ? "Returned" : "Approved",
+    status: row.status === "Pending" ? "Pending Review" : row.status === "Completed" ? "Completed" : row.status === "Rejected" ? "Returned" : row.status === "Returned" ? "Returned" : row.status === "Cancelled" ? "Cancelled" : "Approved",
+    workflowStatus: String(row.status ?? "Pending"),
     returnReason: row.review_notes ?? "",
     reviewedBy: row.reviewed_by_name ?? "",
     finalizedAt: row.delivery_at ?? row.reviewed_at ?? row.updated_at ?? "",
@@ -474,7 +929,8 @@ function mapRestockRow(row: any): RestockRow {
 }
 
 function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | null {
-  if (request.status !== "Approved" && request.status !== "Completed" && request.status !== "Returned") {
+  const finalStatus = getRestockHistoryStatus(request.workflowStatus);
+  if (!finalStatus) {
     return null;
   }
 
@@ -488,13 +944,13 @@ function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | nul
     priority: request.priority,
     actualQuantityReceived: request.actualQuantityReceived,
     requestedBy: request.requestedBy || "N/A",
-    approvedOrReturnedBy: request.reviewedBy || "N/A",
+    reviewedBy: request.reviewedBy || "N/A",
     dateRequested: request.date || "N/A",
     dateFinalized: request.finalizedAt ? formatDateLabel(databaseDateKey(request.finalizedAt)) : "N/A",
-    finalStatus: request.status,
+    finalStatus,
     reason: request.reason ?? "N/A",
     notes: request.notes || "N/A",
-    approvalOrReturnReason: request.returnReason || "N/A",
+    decisionNotes: request.returnReason || "N/A",
     deliveryReference: request.deliveryReference || "N/A",
     deliveryNotes: request.deliveryNotes || "N/A",
   };
@@ -658,39 +1114,47 @@ function RestockBadge({ s }: { s: RestockRow["status"] }) {
     "Approved": "bg-emerald-100 text-emerald-800",
     "Completed": "bg-sky-100 text-sky-800",
     "Returned": "bg-red-100 text-red-800",
+    "Cancelled": "bg-slate-100 text-slate-700",
   };
-  return <Badge className={map[s]}>{s}</Badge>;
+  return <Badge className={map[s]}>{getRestockStatusDisplayLabel(s)}</Badge>;
 }
 
-function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void> }) {
+function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortChange, showPageHeader = true, openSlipId = null, onOpenSlipHandled = () => {}, allowProvisionalDemoApproval = false }: { payroll: PayrollRow[]; audit: AuditRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void>; sortBy: PayrollSortKey; onSortChange: (sortBy: PayrollSortKey) => void; showPageHeader?: boolean; openSlipId?: number | null; onOpenSlipHandled?: () => void; allowProvisionalDemoApproval?: boolean }) {
   const [view, setView] = useState<PayrollRow | null>(null);
   const [returning, setReturning] = useState<PayrollRow | null>(null);
   const [reason, setReason] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [sortBy, setSortBy] = useState("date-desc");
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [returningId, setReturningId] = useState<string | null>(null);
+  const viewDetails = view ? toManagerPayrollSlipDetailsData(view, audit) : null;
 
-  const filteredPayroll = payroll
+  useEffect(() => {
+    if (openSlipId === null) return;
+
+    const payrollSlip = payroll.find((row) => row.dbId === openSlipId && row.status === "Validated");
+    if (!payrollSlip) return;
+
+    setView(payrollSlip);
+    onOpenSlipHandled();
+  }, [onOpenSlipHandled, openSlipId, payroll]);
+
+  const filteredPayroll = sortPayrollRows(payroll
     .filter((row) => row.status === "Validated")
     .filter((row) => {
       const query = search.toLowerCase();
       if (query && !`${row.id} ${row.name} ${row.period} ${row.validatedBy}`.toLowerCase().includes(query)) return false;
       if (statusFilter !== "all" && row.status !== statusFilter) return false;
       return true;
-    })
-    .slice()
-    .sort((a, b) => {
-      if (sortBy === "name") return a.name.localeCompare(b.name);
-      if (sortBy === "net-desc") return b.net - a.net;
-      if (sortBy === "status") return a.status.localeCompare(b.status);
-      return b.date.localeCompare(a.date);
-    });
+    }), sortBy);
 
   const handleApprove = async (row: PayrollRow) => {
     if (row.status !== "Validated") {
       toast.message(row.status === "Returned" ? `${row.id} must be corrected and validated by Finance again before Manager approval.` : `${row.id} is already ${row.status.toLowerCase()}.`);
+      return;
+    }
+    if (isManagerPayrollApprovalBlocked(toManagerPayrollSlipDetailsData(row, audit), allowProvisionalDemoApproval)) {
+      toast.message("Approval is unavailable until the settlement policy is approved.");
       return;
     }
     setApprovingId(row.id);
@@ -711,19 +1175,19 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Approvals</h1>
-        <p className="text-muted-foreground">Validated by Finance Officer. Awaiting Manager approval.</p>
-      </div>
+      {showPageHeader && (
+        <div>
+          <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Approvals</h1>
+          <p className="text-muted-foreground">Validated by Finance Officer. Awaiting Manager approval.</p>
+        </div>
+      )}
 
       <Card>
         <CardContent className="p-4 space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-            <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
-              <Input placeholder="Search payroll slip, beneficiary, period..." className="h-9" value={search} onChange={(e) => setSearch(e.target.value)} />
-            </div>
+          <div className={PAYROLL_FILTER_TOOLBAR_CLASS}>
+            <Input placeholder="Search payroll slip, beneficiary, period..." className={PAYROLL_FILTER_INPUT_CLASS} value={search} onChange={(e) => setSearch(e.target.value)} />
             <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="h-9 w-full sm:w-40"><SelectValue /></SelectTrigger>
+              <SelectTrigger className={PAYROLL_FILTER_SELECT_TRIGGER_CLASS}><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Statuses</SelectItem>
                 <SelectItem value="Validated">Validated</SelectItem>
@@ -731,23 +1195,25 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
                 <SelectItem value="Returned">Returned</SelectItem>
               </SelectContent>
             </Select>
-            <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
+            <Select value={sortBy} onValueChange={(value) => onSortChange(value as PayrollSortKey)}>
+              <SelectTrigger className={PAYROLL_FILTER_SELECT_TRIGGER_CLASS}><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="date-desc">Newest Date</SelectItem>
+                <SelectItem value="date-asc">Oldest Date</SelectItem>
                 <SelectItem value="name">Beneficiary A-Z</SelectItem>
                 <SelectItem value="net-desc">Highest Net Pay</SelectItem>
-                <SelectItem value="status">Status A-Z</SelectItem>
+                <SelectItem value="net-asc">Lowest Net Pay</SelectItem>
+                <SelectItem value="period-desc">Latest Payroll Period</SelectItem>
               </SelectContent>
             </Select>
           </div>
-          <Table>
+          <Table className="min-w-[1180px] table-fixed">
             <TableHeader>
               <TableRow>
-                <TableHead>Beneficiary</TableHead><TableHead>Date</TableHead>
-                <TableHead>Week / Period</TableHead><TableHead className="text-right">Gross Pay</TableHead>
-                <TableHead className="text-right">Deductions</TableHead><TableHead className="text-right">Net Pay</TableHead>
-                <TableHead>Validation</TableHead><TableHead>Manager Action</TableHead>
+                <TableHead className="w-[14%] align-middle">Beneficiary</TableHead><TableHead className="w-[10%] align-middle">Date</TableHead>
+                <TableHead className="w-[14%] align-middle">Payroll Period</TableHead><TableHead className="w-[9%] align-middle text-right">Gross Pay</TableHead>
+                <TableHead className="w-[9%] align-middle text-right">Deductions</TableHead><TableHead className="w-[9%] align-middle text-right">Net Pay</TableHead>
+                <TableHead className="w-[11%] align-middle">Validation</TableHead><TableHead className="w-[24%] align-middle text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -756,15 +1222,23 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
                   <TableCell colSpan={8} className="text-center text-muted-foreground">No payroll approvals match the selected filters.</TableCell>
                 </TableRow>
               ) : (
-                filteredPayroll.map((r) => (
+                filteredPayroll.map((r) => {
+                  const approvalBlocked = isManagerPayrollApprovalBlocked(toManagerPayrollSlipDetailsData(r, audit), allowProvisionalDemoApproval);
+                  const approveAction = (
+                    <Button size="sm" className="h-8 whitespace-nowrap bg-emerald-600 hover:bg-emerald-700" disabled={r.status !== "Validated" || approvalBlocked || approvingId === r.id || returningId === r.id} onClick={() => handleApprove(r)}>
+                      {approvingId === r.id ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="mr-1 h-3.5 w-3.5" />}Approve
+                    </Button>
+                  );
+
+                  return (
                   <TableRow key={r.id}>
-                    <TableCell>{r.name}</TableCell>
-                    <TableCell>{r.date}</TableCell>
-                    <TableCell className="text-xs">{r.period}</TableCell>
-                    <TableCell className="text-right">₱{r.gross.toLocaleString()}</TableCell>
-                    <TableCell className="text-right text-red-600">−₱{r.deductions.toLocaleString()}</TableCell>
-                    <TableCell className="text-right"><strong>₱{r.net.toLocaleString()}</strong></TableCell>
-                    <TableCell>
+                    <TableCell className="align-middle">{r.name}</TableCell>
+                    <TableCell className="align-middle whitespace-nowrap">{r.date}</TableCell>
+                    <TableCell className="align-middle text-xs">{r.period}</TableCell>
+                    <TableCell className="align-middle text-right tabular-nums">{formatPayrollCurrencyAmount(r.gross, "PHP")}</TableCell>
+                    <TableCell className="align-middle text-right text-red-600 tabular-nums">−{formatPayrollCurrencyAmount(r.deductions, "PHP")}</TableCell>
+                    <TableCell className="align-middle text-right tabular-nums"><strong>{formatPayrollCurrencyAmount(r.net, "PHP")}</strong></TableCell>
+                    <TableCell className="align-middle">
                       <div className="space-y-1">
                         <Badge className={r.status === "Approved" ? "bg-emerald-100 text-emerald-800" : r.status === "Returned" ? "bg-red-100 text-red-800" : "bg-emerald-100 text-emerald-800"}>
                           {r.status === "Returned" ? "Awaiting Finance Revalidation" : r.status}
@@ -772,67 +1246,45 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
                         {r.status === "Returned" && <div className="text-xs text-muted-foreground">Correction must pass Finance again.</div>}
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <div className="flex gap-1.5">
-                        <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 h-8" disabled={r.status !== "Validated" || approvingId === r.id || returningId === r.id} onClick={() => handleApprove(r)}>
-                          {approvingId === r.id ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5 mr-1" />}Approve
+                    <TableCell className="align-middle text-right">
+                      <div className="flex min-w-[280px] items-center justify-end gap-1.5 whitespace-nowrap">
+                        <Button size="sm" variant="outline" className="h-8 whitespace-nowrap" onClick={() => setView(r)}>
+                          <Eye className="mr-1 h-3.5 w-3.5" />View Slip
                         </Button>
-                        <Button size="sm" variant="outline" className="border-amber-400 text-amber-700 hover:bg-amber-50 h-8" disabled={r.status !== "Validated" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
-                          {returningId === r.id ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Undo2 className="h-3.5 w-3.5 mr-1" />}Return
+                        <Button size="sm" variant="outline" className="h-8 whitespace-nowrap border-amber-400 text-amber-700 hover:bg-amber-50" disabled={r.status !== "Validated" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
+                          {returningId === r.id ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Undo2 className="mr-1 h-3.5 w-3.5" />}Return
                         </Button>
-                        <Button size="sm" variant="outline" className="h-8" onClick={() => setView(r)}>
-                          <Eye className="h-3.5 w-3.5 mr-1" />View Slip
-                        </Button>
+                        {approvalBlocked ? (
+                          <UiTooltip>
+                            <TooltipTrigger asChild>
+                              <span tabIndex={0} className="inline-flex" aria-label="Manager approval is unavailable until the settlement policy is approved.">
+                                {approveAction}
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent side="top">Settlement policy approval is required.</TooltipContent>
+                          </UiTooltip>
+                        ) : approveAction}
                       </div>
                     </TableCell>
                   </TableRow>
-                ))
+                  );
+                })
               )}
             </TableBody>
           </Table>
-          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
-            <Button variant="link" className="text-emerald-700">View All Payrolls →</Button>
-          </div>
         </CardContent>
       </Card>
 
       <Dialog open={!!view} onOpenChange={(o) => !o && setView(null)}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[700px]">
-          {view && (
+        <DialogContent className="flex h-[calc(100dvh-2rem)] max-h-[900px] min-h-0 w-[calc(100vw-2rem)] flex-col overflow-hidden p-0 !max-w-[calc(100vw-2rem)] xl:!max-w-[1200px]">
+          {view && viewDetails && (
             <>
-              <DialogHeader><DialogTitle>Payroll Slip — {view.id}</DialogTitle></DialogHeader>
-              <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-3 p-3 bg-slate-50 rounded-md">
-                  <Field label="Beneficiary" value={view.name} />
-                  <Field label="Date" value={view.date} />
-                  <Field label="Period" value={view.period} />
-                  <Field label="Validated By" value={view.validatedBy} />
-                </div>
-                <div className="rounded-md border p-3">
-                  <p className="mb-2 font-semibold text-emerald-700">Seven-category earnings review</p>
-                  {(["class_a_big_hands", "class_a_small_hands", "class_a_cps", "class_b_big_hands", "class_b_small_hands", "class_b_cps"] as const).every((key) => view.categoryRates[key] !== null) ? (
-                    <Table>
-                      <TableHeader><TableRow><TableHead>Category</TableHead><TableHead className="text-right">Boxes</TableHead><TableHead className="text-right">Rate</TableHead><TableHead className="text-right">Subtotal</TableHead></TableRow></TableHeader>
-                      <TableBody>
-                        {([
-                          ["class_a_big_hands", "Class A — Big Hands"], ["class_a_small_hands", "Class A — Small Hands"], ["class_a_cps", "Class A — CPs"],
-                          ["class_b_big_hands", "Class B — Big Hands"], ["class_b_small_hands", "Class B — Small Hands"], ["class_b_cps", "Class B — CPs"],
-                        ] as const).map(([key, label]) => <TableRow key={key}><TableCell>{label}</TableCell><TableCell className="text-right">{view.categoryQuantities[key]}</TableCell><TableCell className="text-right">₱{(view.categoryRates[key] ?? 0).toLocaleString()}</TableCell><TableCell className="text-right">₱{((view.categoryQuantities[key] ?? 0) * (view.categoryRates[key] ?? 0)).toLocaleString()}</TableCell></TableRow>)}
-                        <TableRow><TableCell>Special Product</TableCell><TableCell className="text-right">{view.specialBoxes}</TableCell><TableCell className="text-right">₱{view.specialPrice.toLocaleString()}</TableCell><TableCell className="text-right">₱{(view.specialBoxes * view.specialPrice).toLocaleString()}</TableCell></TableRow>
-                        <TableRow className="font-semibold"><TableCell colSpan={3}>Saved Gross Pay</TableCell><TableCell className="text-right">₱{view.gross.toLocaleString()}</TableCell></TableRow>
-                      </TableBody>
-                    </Table>
-                  ) : <p className="text-sm text-amber-700">Legacy three-rate payroll. Saved historical gross and rates are shown as read-only; this slip requires correction before approval.</p>}
-                </div>
-                <Table>
-                  <TableBody>
-                    <TableRow><TableCell>Gross Pay</TableCell><TableCell className="text-right">₱{view.gross.toLocaleString()}</TableCell></TableRow>
-                    {view.previousBalance > 0 && <TableRow><TableCell>Previous Unpaid Balance</TableCell><TableCell className="text-right text-red-600">−₱{view.previousBalance.toLocaleString()}</TableCell></TableRow>}
-                    <TableRow><TableCell>Total Deductions</TableCell><TableCell className="text-right text-red-600">−₱{view.deductions.toLocaleString()}</TableCell></TableRow>
-                    <TableRow className="bg-emerald-50"><TableCell><strong>Net Pay</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">₱{view.net.toLocaleString()}</strong></TableCell></TableRow>
-                  </TableBody>
-                </Table>
-                <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+              <DialogHeader className="shrink-0 border-b border-slate-100 px-5 py-3 pr-12 sm:px-6">
+                <ManagerPayrollSlipDetailsHeader slip={viewDetails} />
+              </DialogHeader>
+              <ManagerPayrollSlipDetails slip={viewDetails} />
+              <div className="shrink-0 border-t border-slate-100 px-4 py-3 sm:px-6">
+                <div className="flex justify-end">
                   <Button variant="outline" onClick={() => setView(null)}>Close</Button>
                 </div>
               </div>
@@ -874,40 +1326,35 @@ function PayrollApprovals({ payroll, onApprove, onReturn }: { payroll: PayrollRo
   );
 }
 
-function PayrollHistory({ payroll }: { payroll: PayrollRow[] }) {
+function PayrollHistory({ payroll, audit, sortBy, onSortChange, showPageHeader = true }: { payroll: PayrollRow[]; audit: AuditRow[]; sortBy: PayrollSortKey; onSortChange: (sortBy: PayrollSortKey) => void; showPageHeader?: boolean }) {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [sortBy, setSortBy] = useState("date-desc");
   const [view, setView] = useState<PayrollRow | null>(null);
+  const viewDetails = view ? toManagerPayrollSlipDetailsData(view, audit) : null;
 
-  const filteredPayroll = payroll
+  const filteredPayroll = sortPayrollRows(payroll
     .filter((row) => {
       const query = search.toLowerCase();
       if (query && !`${row.id} ${row.name} ${row.period} ${row.validatedBy} ${row.status}`.toLowerCase().includes(query)) return false;
       if (statusFilter !== "all" && row.status !== statusFilter) return false;
       return true;
-    })
-    .slice()
-    .sort((a, b) => {
-      if (sortBy === "name") return a.name.localeCompare(b.name);
-      if (sortBy === "net-desc") return b.net - a.net;
-      if (sortBy === "status") return a.status.localeCompare(b.status);
-      return b.date.localeCompare(a.date);
-    });
+    }), sortBy);
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Payroll History</h1>
-        <p className="text-muted-foreground">View all beneficiary payroll records and their current status.</p>
-      </div>
+      {showPageHeader && (
+        <div>
+          <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Payroll History</h1>
+          <p className="text-muted-foreground">View all beneficiary payroll records and their current status.</p>
+        </div>
+      )}
 
       <Card>
         <CardContent className="p-4 space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-            <Input placeholder="Search payroll slip, beneficiary, period..." className="h-9 min-w-0 flex-1 sm:min-w-[220px]" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <div className={PAYROLL_FILTER_TOOLBAR_CLASS}>
+            <Input placeholder="Search payroll slip, beneficiary, period..." className={PAYROLL_FILTER_INPUT_CLASS} value={search} onChange={(e) => setSearch(e.target.value)} />
             <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
+              <SelectTrigger className={PAYROLL_FILTER_SELECT_TRIGGER_CLASS}><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Statuses</SelectItem>
                 <SelectItem value="Draft">Draft</SelectItem>
@@ -917,13 +1364,15 @@ function PayrollHistory({ payroll }: { payroll: PayrollRow[] }) {
                 <SelectItem value="Returned">Returned</SelectItem>
               </SelectContent>
             </Select>
-            <Select value={sortBy} onValueChange={setSortBy}>
-              <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
+            <Select value={sortBy} onValueChange={(value) => onSortChange(value as PayrollSortKey)}>
+              <SelectTrigger className={PAYROLL_FILTER_SELECT_TRIGGER_CLASS}><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="date-desc">Newest Date</SelectItem>
+                <SelectItem value="date-asc">Oldest Date</SelectItem>
                 <SelectItem value="name">Beneficiary A-Z</SelectItem>
                 <SelectItem value="net-desc">Highest Net Pay</SelectItem>
-                <SelectItem value="status">Status A-Z</SelectItem>
+                <SelectItem value="net-asc">Lowest Net Pay</SelectItem>
+                <SelectItem value="period-desc">Latest Payroll Period</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -954,9 +1403,9 @@ function PayrollHistory({ payroll }: { payroll: PayrollRow[] }) {
                     <TableCell className="text-xs">{row.period}</TableCell>
                     <TableCell>{row.name}</TableCell>
                     <TableCell>{row.date}</TableCell>
-                    <TableCell className="text-right">₱{row.gross.toLocaleString()}</TableCell>
-                    <TableCell className="text-right text-red-600">−₱{row.deductions.toLocaleString()}</TableCell>
-                    <TableCell className="text-right"><strong>₱{row.net.toLocaleString()}</strong></TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(row.gross, "PHP")}</TableCell>
+                    <TableCell className="text-right text-red-600">−{formatPayrollCurrencyAmount(row.deductions, "PHP")}</TableCell>
+                    <TableCell className="text-right"><strong>{formatPayrollCurrencyAmount(row.net, "PHP")}</strong></TableCell>
                     <TableCell><PayrollHistoryBadge status={row.status} /></TableCell>
                     <TableCell>
                       <Button size="sm" variant="outline" className="h-8" onClick={() => setView(row)}>
@@ -972,30 +1421,15 @@ function PayrollHistory({ payroll }: { payroll: PayrollRow[] }) {
       </Card>
 
       <Dialog open={!!view} onOpenChange={(open) => !open && setView(null)}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[700px]">
-          {view && (
+        <DialogContent className="flex h-[calc(100dvh-2rem)] max-h-[900px] min-h-0 w-[calc(100vw-2rem)] flex-col overflow-hidden p-0 !max-w-[calc(100vw-2rem)] xl:!max-w-[1200px]">
+          {view && viewDetails && (
             <>
-              <DialogHeader><DialogTitle>Payroll Record - {view.id}</DialogTitle></DialogHeader>
-              <div className="space-y-3">
-                <div className="grid grid-cols-1 gap-3 rounded-md bg-slate-50 p-3 sm:grid-cols-2">
-                  <Field label="Beneficiary" value={view.name} />
-                  <Field label="Payroll Period" value={view.period} />
-                  <Field label="Date" value={view.date} />
-                  <div className="space-y-0.5">
-                    <div className="text-xs text-muted-foreground">Status</div>
-                    <PayrollHistoryBadge status={view.status} />
-                  </div>
-                  <Field label="Validated By" value={view.validatedBy} />
-                  <Field label="Return Reason" value={view.returnReason || "-"} />
-                </div>
-                <Table>
-                  <TableBody>
-                    <TableRow><TableCell>Gross Pay</TableCell><TableCell className="text-right">₱{view.gross.toLocaleString()}</TableCell></TableRow>
-                    <TableRow><TableCell>Total Deductions</TableCell><TableCell className="text-right text-red-600">−₱{view.deductions.toLocaleString()}</TableCell></TableRow>
-                    <TableRow className="bg-emerald-50"><TableCell><strong>Net Pay</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">₱{view.net.toLocaleString()}</strong></TableCell></TableRow>
-                  </TableBody>
-                </Table>
-                <div className="flex flex-col gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+              <DialogHeader className="shrink-0 border-b border-slate-100 px-5 py-3 pr-12 sm:px-6">
+                <ManagerPayrollSlipDetailsHeader slip={viewDetails} />
+              </DialogHeader>
+              <ManagerPayrollSlipDetails slip={viewDetails} />
+              <div className="shrink-0 border-t border-slate-100 px-4 py-3 sm:px-6">
+                <div className="flex justify-end">
                   <Button variant="outline" onClick={() => setView(null)}>Close</Button>
                 </div>
               </div>
@@ -1018,13 +1452,24 @@ function PayrollHistoryBadge({ status }: { status: PayrollRow["status"] }) {
   return <Badge className={map[status]}>{status}</Badge>;
 }
 
-function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void> }) {
+function RestockRequests({ restock, onApprove, onReturn, openRequestId, onNotificationRequestOpened, showPageHeader = true }: { restock: RestockRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void>; openRequestId?: number | null; onNotificationRequestOpened?: () => void; showPageHeader?: boolean }) {
   const [view, setView] = useState<RestockRow | null>(null);
   const [confirmingApproval, setConfirmingApproval] = useState<RestockRow | null>(null);
   const [returning, setReturning] = useState<RestockRow | null>(null);
   const [reason, setReason] = useState("");
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [returningId, setReturningId] = useState<string | null>(null);
+  const approvalStockComparison = confirmingApproval
+    ? getRestockApprovalStockComparisonLabel(confirmingApproval.currentStockAtRequest, confirmingApproval.liveCurrentStock)
+    : null;
+
+  useEffect(() => {
+    if (openRequestId == null) return;
+    const request = restock.find((item) => item.dbId === openRequestId);
+    if (!request) return;
+    setView(request);
+    onNotificationRequestOpened?.();
+  }, [openRequestId, onNotificationRequestOpened, restock]);
 
   const openApproveConfirmation = (row: RestockRow) => {
     if (row.status !== "Pending Review") {
@@ -1059,10 +1504,12 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
 
   return (
     <div className="space-y-5">
-      <div className="space-y-1">
-        <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Requests</h1>
-        <p className="text-sm text-muted-foreground">Review inventory replenishment requests submitted by the Bookkeeper.</p>
-      </div>
+      {showPageHeader && (
+        <div className="space-y-1">
+          <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Requests</h1>
+          <p className="text-sm text-muted-foreground">Review inventory replenishment requests submitted by the Bookkeeper.</p>
+        </div>
+      )}
 
       <Card className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <CardContent className="p-0">
@@ -1077,10 +1524,10 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
             </colgroup>
             <TableHeader>
               <TableRow className="bg-slate-50/80 hover:bg-slate-50/80">
-                <TableHead className="h-12 px-4 font-semibold text-slate-700">Material / Request</TableHead>
+                <TableHead className="h-12 px-4 font-semibold text-slate-700">Requested Material</TableHead>
                 <TableHead className="h-12 px-4 font-semibold text-slate-700">Date</TableHead>
-                <TableHead className="h-12 px-4 text-right font-semibold text-slate-700">Stock</TableHead>
-                <TableHead className="h-12 px-4 text-right font-semibold text-slate-700">Req. Qty</TableHead>
+                <TableHead className="h-12 px-4 text-right font-semibold text-slate-700">Initial Stock</TableHead>
+                <TableHead className="h-12 px-4 text-right font-semibold text-slate-700">Requested Quantity</TableHead>
                 <TableHead className="h-12 px-4 text-center font-semibold text-slate-700">Status</TableHead>
                 <TableHead className="h-12 px-2 text-center font-semibold text-slate-700">Actions</TableHead>
               </TableRow>
@@ -1108,8 +1555,8 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                       <button type="button" title="Approve" aria-label={`Approve ${r.id}`} className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-emerald-50 text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60" disabled={r.status !== "Pending Review" || approvingId === r.id || returningId === r.id} onClick={() => openApproveConfirmation(r)}>
                         {approvingId === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
                       </button>
-                      <button type="button" title="Return" aria-label={`Return ${r.id}`} className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-amber-50 text-amber-700 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-60" disabled={r.status !== "Pending Review" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
-                        {returningId === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Undo2 className="h-4 w-4" />}
+                      <button type="button" title="Decline Request" aria-label={`Decline Request ${r.id}`} className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-red-50 text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-60" disabled={r.status !== "Pending Review" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
+                        {returningId === r.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <CircleX className="h-4 w-4" />}
                       </button>
                     </div>
                   </TableCell>
@@ -1152,7 +1599,7 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <Field label="Material" value={view.item || "N/A"} />
                       <Field label="Category" value={view.category || "N/A"} />
-                      <Field label="Current Qty at Request" value={String(view.currentStockAtRequest ?? "N/A")} />
+                      <Field label="Initial Stock" value={String(view.currentStockAtRequest ?? "N/A")} />
                       <Field label="Minimum Stock at Request" value={String(view.minimumStockAtRequest ?? "N/A")} />
                     </div>
                   </section>
@@ -1175,7 +1622,7 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                   <section className="grid grid-cols-1 gap-3 rounded-md border bg-slate-50 p-4 sm:grid-cols-2">
                     {view.reviewedBy && <Field label="Decision By" value={view.reviewedBy} />}
                     {view.finalizedAt && <Field label="Decision Date" value={formatDatabaseDateTime(view.finalizedAt)} />}
-                    {view.returnReason && <div className="sm:col-span-2"><Field label={view.status === "Returned" ? "Return Reason" : "Decision Notes"} value={view.returnReason} /></div>}
+                    {view.returnReason && <div className="sm:col-span-2"><Field label={view.status === "Returned" ? "Decline Reason" : "Decision Notes"} value={view.returnReason} /></div>}
                   </section>
                 )}
               </div>
@@ -1201,9 +1648,13 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field label="Request ID" value={confirmingApproval.id} />
                   <Field label="Item" value={confirmingApproval.item} />
-                  <Field label="Stock at Request" value={confirmingApproval.currentStockAtRequest == null ? "N/A" : String(confirmingApproval.currentStockAtRequest)} />
-                  <Field label="Current Stock (Live)" value={confirmingApproval.liveCurrentStock == null ? "N/A" : String(confirmingApproval.liveCurrentStock)} />
-                  <Field label="Requested Quantity" value={confirmingApproval.qty.toLocaleString()} />
+                  <div className="grid grid-cols-1 gap-3 rounded-md border border-emerald-100 bg-white p-3 sm:col-span-2 sm:grid-cols-2">
+                    <Field label="Current Stock" value={confirmingApproval.liveCurrentStock == null ? "N/A" : confirmingApproval.liveCurrentStock.toLocaleString()} />
+                    <Field label="Requested Quantity" value={confirmingApproval.qty.toLocaleString()} />
+                  </div>
+                  {approvalStockComparison && (
+                    <p className="text-xs text-muted-foreground sm:col-span-2">{approvalStockComparison}</p>
+                  )}
                 </div>
               </div>
               <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
@@ -1222,11 +1673,11 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
         <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[560px]">
           {returning && (
             <>
-              <DialogHeader><DialogTitle>Return Restock Request — {returning.id}</DialogTitle></DialogHeader>
+              <DialogHeader><DialogTitle className="text-red-700">Decline Restock Request — {returning.id}</DialogTitle></DialogHeader>
               <div className="space-y-3">
                 <div className="space-y-1">
-                  <Label>Reason for Return <span className="text-red-500">*</span></Label>
-                  <Textarea value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Explain why this request is being returned." />
+                  <Label>Reason for Decline <span className="text-red-500">*</span></Label>
+                  <Textarea value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Explain why this request is being declined." />
                 </div>
                 <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
                   <Button variant="outline" disabled={!!returningId} onClick={() => { setReturning(null); setReason(""); }}>Cancel</Button>
@@ -1240,7 +1691,7 @@ function RestockRequests({ restock, onApprove, onReturn }: { restock: RestockRow
                     } finally {
                       setReturningId(null);
                     }
-                  }}>{returningId ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}Confirm Return</Button>
+                  }}>{returningId ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}Decline Request</Button>
                 </div>
               </div>
             </>
@@ -1749,7 +2200,7 @@ function printManagerReport(report: ManagerReport) {
 }
 
 function managerMoney(value: number) {
-  return `PHP ${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatPayrollCurrencyAmount(value, "PHP");
 }
 
 function drawPdfMetaBox(doc: jsPDF, x: number, y: number, width: number, label: string, value: string) {
@@ -1787,7 +2238,11 @@ function downloadBlob(blob: Blob, fileName: string) {
   URL.revokeObjectURL(url);
 }
 
-function AuditHistory({ audit }: { audit: AuditRow[] }) {
+function AuditHistory({ audit, pendingAuditId, onAuditOpened }: {
+  audit: AuditRow[];
+  pendingAuditId: string | null;
+  onAuditOpened: () => void;
+}) {
   const [search, setSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState("all");
   const [moduleFilter, setModuleFilter] = useState("all");
@@ -1795,6 +2250,16 @@ function AuditHistory({ audit }: { audit: AuditRow[] }) {
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
   const [viewing, setViewing] = useState<{ row: AuditRow; activityId: string } | null>(null);
+
+  useEffect(() => {
+    if (!pendingAuditId) return;
+
+    const row = audit.find((entry) => entry.id === pendingAuditId && entry.module === "Inventory" && entry.action === "Updated");
+    if (!row) return;
+
+    setViewing({ row, activityId: row.id || pendingAuditId });
+    onAuditOpened();
+  }, [audit, pendingAuditId, onAuditOpened]);
 
   const filtered = useMemo(() => audit.filter((a) => {
     const query = search.toLowerCase();
@@ -2367,25 +2832,94 @@ function UserManagement({ users, setUsers, setAudit, adminId, adminName }: {
   );
 }
 
-function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, users, setUsers, setAudit, adminId, adminName }: {
+function newMasterRecordRegistrationEntry(): MasterRecordRegistrationEntry {
+  return createRegistrationEntry(`registration-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+}
+
+function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, setAudit, adminId, adminName }: {
   beneficiaries: MasterBeneficiary[];
   setBeneficiaries: React.Dispatch<React.SetStateAction<MasterBeneficiary[]>>;
-  users: Account[];
-  setUsers: React.Dispatch<React.SetStateAction<Account[]>>;
   setAudit: React.Dispatch<React.SetStateAction<AuditRow[]>>;
   adminId: string;
   adminName: string;
 }) {
   const [tab, setTab] = useState<"beneficiaries" | "harvesters">("beneficiaries");
   const [search, setSearch] = useState("");
+  const [entriesPerPage, setEntriesPerPage] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
   const [saving, setSaving] = useState(false);
+  const [harvesterRecords, setHarvesterRecords] = useState<HarvesterMasterRecord[]>([]);
+  const [harvesterRecordsLoading, setHarvesterRecordsLoading] = useState(true);
+  const [harvesterRecordsError, setHarvesterRecordsError] = useState("");
   const [editingBeneficiary, setEditingBeneficiary] = useState<MasterBeneficiary | null>(null);
-  const [editingHarvester, setEditingHarvester] = useState<Account | null>(null);
+  const [beneficiaryEditBaseline, setBeneficiaryEditBaseline] = useState<MasterBeneficiary | null>(null);
+  const [beneficiaryNameEditOpen, setBeneficiaryNameEditOpen] = useState(false);
+  const [replaceBeneficiaryFullMiddleName, setReplaceBeneficiaryFullMiddleName] = useState(false);
+  const [beneficiaryEditNameErrors, setBeneficiaryEditNameErrors] = useState<NameEditErrors>({});
+  const [editingHarvester, setEditingHarvester] = useState<HarvesterMasterRecord | null>(null);
+  const [harvesterNameEditOpen, setHarvesterNameEditOpen] = useState(false);
+  const [harvesterEditNameErrors, setHarvesterEditNameErrors] = useState<NameEditErrors>({});
   const [statusTarget, setStatusTarget] = useState<MasterBeneficiary | null>(null);
-  const [beneficiaryForm, setBeneficiaryForm] = useState({ code: "", name: "", contact: "", address: "", active: true, remarks: "" });
-  const [harvesterForm, setHarvesterForm] = useState({ code: "", name: "", contact: "", address: "", active: true });
-  const [harvesterEditForm, setHarvesterEditForm] = useState({ name: "", contact: "", address: "", active: true });
-  const harvesters = users.filter((user) => user.role === "harvester");
+  const [registrationKind, setRegistrationKind] = useState<MasterRecordRegistrationKind | null>(null);
+  const [registrationEntries, setRegistrationEntries] = useState<MasterRecordRegistrationEntry[]>([]);
+  const [registrationErrors, setRegistrationErrors] = useState<MasterRecordRegistrationErrors>({});
+  const [registrationGeneralError, setRegistrationGeneralError] = useState("");
+  const [registrationSaving, setRegistrationSaving] = useState(false);
+  const [harvesterEditForm, setHarvesterEditForm] = useState({ code: "", firstName: "", middleName: "", lastName: "", manualNameReviewConfirmed: false, replaceFullMiddleName: false, contact: "", address: "", active: true });
+  const [harvesterEditCodeError, setHarvesterEditCodeError] = useState("");
+  const isLegacyBeneficiary = Boolean(beneficiaryEditBaseline && isLegacyNameRecord(beneficiaryEditBaseline));
+  const isLegacyBeneficiaryConversion = Boolean(beneficiaryNameEditOpen && editingBeneficiary && beneficiaryEditBaseline && isLegacyBeneficiary
+    && !areNamePartsUnchanged(editingBeneficiary, beneficiaryEditBaseline));
+  const isLegacyHarvester = Boolean(editingHarvester && isLegacyNameRecord(editingHarvester));
+  const isLegacyHarvesterConversion = Boolean(harvesterNameEditOpen && editingHarvester && isLegacyHarvester
+    && !areNamePartsUnchanged(harvesterEditForm, editingHarvester));
+  const masterRecordFieldClass = "focus-visible:border-emerald-700 focus-visible:ring-2 focus-visible:ring-emerald-700/30";
+
+  useEffect(() => {
+    let isMounted = true;
+    setHarvesterRecordsLoading(true);
+    fetchHarvesterMasterRecords()
+      .then((records) => {
+        if (isMounted) {
+          setHarvesterRecords(records.map(mapHarvesterMasterRecord));
+          setHarvesterRecordsError("");
+        }
+      })
+      .catch((error: unknown) => {
+        if (isMounted) {
+          setHarvesterRecordsError(error instanceof Error ? error.message : "Unable to load Harvester master records.");
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setHarvesterRecordsLoading(false);
+        }
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const updateBeneficiaryNamePart = (field: "firstName" | "middleName" | "lastName", value: string) => {
+    if (!editingBeneficiary) return;
+
+    setEditingBeneficiary({
+      ...editingBeneficiary,
+      [field]: value,
+      ...(isLegacyBeneficiary ? { manualNameReviewConfirmed: false } : {}),
+    });
+    setBeneficiaryEditNameErrors({});
+  };
+
+  const updateHarvesterNamePart = (field: "firstName" | "middleName" | "lastName", value: string) => {
+    setHarvesterEditForm((current) => ({
+      ...current,
+      [field]: value,
+      ...(isLegacyHarvester ? { manualNameReviewConfirmed: false } : {}),
+    }));
+    setHarvesterEditNameErrors({});
+  };
 
   const recordManagementAudit = (action: AuditRow["action"], module: string, affectedRecord: string, description: string, remarks?: string) => {
     setAudit((current) => [{
@@ -2404,56 +2938,182 @@ function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, users
 
   const filteredBeneficiaries = beneficiaries.filter((beneficiary) => {
     const query = search.toLowerCase();
-    return !query || `${beneficiary.code} ${beneficiary.name} ${beneficiary.contact} ${beneficiary.address}`.toLowerCase().includes(query);
+    return !query || `${beneficiary.code} ${beneficiary.name} ${displayRegisteredName(beneficiary)} ${beneficiary.contact} ${beneficiary.address}`.toLowerCase().includes(query);
   });
 
-  const filteredHarvesters = harvesters.filter((harvester) => {
+  const filteredHarvesters = harvesterRecords.filter((harvester) => {
     const query = search.toLowerCase();
-    return !query || `${harvester.username} ${harvester.name} ${harvester.contact} ${harvester.remarks}`.toLowerCase().includes(query);
+    return !query || `${harvester.code} ${harvester.name} ${displayRegisteredName(harvester)} ${harvester.contact} ${harvester.address}`.toLowerCase().includes(query);
   });
 
-  const submitBeneficiary = async () => {
-    if (!beneficiaryForm.name.trim()) {
-      toast.error("Beneficiary name is required");
+  const filteredEntryCount = tab === "beneficiaries" ? filteredBeneficiaries.length : filteredHarvesters.length;
+  const totalEntryCount = tab === "beneficiaries" ? beneficiaries.length : harvesterRecords.length;
+  const pageCount = Math.max(1, Math.ceil(filteredEntryCount / entriesPerPage));
+  const visiblePage = Math.min(currentPage, pageCount);
+  const firstVisibleIndex = filteredEntryCount === 0 ? 0 : (visiblePage - 1) * entriesPerPage;
+  const lastVisibleIndex = Math.min(firstVisibleIndex + entriesPerPage, filteredEntryCount);
+  const paginatedBeneficiaries = filteredBeneficiaries.slice(firstVisibleIndex, lastVisibleIndex);
+  const paginatedHarvesters = filteredHarvesters.slice(firstVisibleIndex, lastVisibleIndex);
+
+  useEffect(() => {
+    if (currentPage > pageCount) {
+      setCurrentPage(pageCount);
+    }
+  }, [currentPage, pageCount]);
+
+  const openBeneficiaryEdit = (beneficiary: MasterBeneficiary) => {
+    setEditingBeneficiary({ ...beneficiary, manualNameReviewConfirmed: false });
+    setBeneficiaryEditBaseline(beneficiary);
+    setBeneficiaryNameEditOpen(false);
+    setReplaceBeneficiaryFullMiddleName(false);
+    setBeneficiaryEditNameErrors({});
+  };
+
+  const cancelBeneficiaryNameEdit = () => {
+    if (beneficiaryEditBaseline) {
+      setEditingBeneficiary((current) => current ? {
+        ...current,
+        firstName: beneficiaryEditBaseline.firstName,
+        middleName: beneficiaryEditBaseline.middleName ?? null,
+        lastName: beneficiaryEditBaseline.lastName,
+        manualNameReviewConfirmed: false,
+      } : current);
+    }
+    setBeneficiaryNameEditOpen(false);
+    setReplaceBeneficiaryFullMiddleName(false);
+    setBeneficiaryEditNameErrors({});
+  };
+
+  const openRegistrationModal = (kind: MasterRecordRegistrationKind) => {
+    setRegistrationKind(kind);
+    setRegistrationEntries([newMasterRecordRegistrationEntry()]);
+    setRegistrationErrors({});
+    setRegistrationGeneralError("");
+  };
+
+  const registrationHasUnsavedChanges = hasMasterRecordRegistrationChanges(registrationEntries);
+
+  const closeRegistrationModal = (force = false) => {
+    if (registrationSaving && !force) return;
+    if (!force && registrationHasUnsavedChanges && !window.confirm("Discard the unsaved registration entries?")) return;
+
+    setRegistrationKind(null);
+    setRegistrationEntries([]);
+    setRegistrationErrors({});
+    setRegistrationGeneralError("");
+  };
+
+  const updateRegistrationEntry = (entryKey: string, field: keyof Omit<MasterRecordRegistrationEntry, "key">, value: string | boolean) => {
+    setRegistrationEntries((current) => current.map((entry) => entry.key === entryKey ? { ...entry, [field]: value } : entry));
+    setRegistrationErrors({});
+    setRegistrationGeneralError("");
+  };
+
+  const validateRegistrationEntries = () => validateMasterRecordRegistrationEntries(
+    registrationEntries,
+    (registrationKind === "beneficiaries" ? beneficiaries : harvesterRecords).map((record) => record.code),
+  );
+
+  const mapRegistrationApiErrors = (error: BatchRegistrationApiError) => {
+    const mapped = mapMasterRecordBatchValidationErrors(error.validationErrors, registrationEntries, error.message);
+    setRegistrationErrors(mapped.errors);
+    setRegistrationGeneralError(mapped.generalError);
+  };
+
+  const submitRegistrationBatch = async () => {
+    if (!registrationKind || registrationSaving) return;
+
+    const validationErrors = validateRegistrationEntries();
+    if (Object.keys(validationErrors).length > 0) {
+      setRegistrationErrors(validationErrors);
+      setRegistrationGeneralError("Please correct the highlighted fields before registering.");
       return;
     }
-    if (saving) return;
-    setSaving(true);
+
+    const entries = toMasterRecordBatchEntryInputs(registrationEntries);
+
+    setRegistrationSaving(true);
+    setRegistrationErrors({});
+    setRegistrationGeneralError("");
 
     try {
-      const saved = mapBeneficiary(await createBeneficiary({
-        code: beneficiaryForm.code.trim(),
-        name: beneficiaryForm.name.trim(),
-        contact_number: beneficiaryForm.contact.trim(),
-        address: beneficiaryForm.address.trim(),
-        active: beneficiaryForm.active,
-        remarks: "",
-        admin_id: Number(adminId) || undefined,
-        admin_name: adminName,
-      }));
-      setBeneficiaries((current) => [saved, ...current]);
-      recordManagementAudit("Created", "Beneficiaries", saved.id, `Created beneficiary ${saved.name}`, "New beneficiary added.");
-      setBeneficiaryForm({ code: "", name: "", contact: "", address: "", active: true, remarks: "" });
-      toast.success("Beneficiary added");
+      if (registrationKind === "beneficiaries") {
+        const result = await createBeneficiaryBatch(entries);
+        const savedRecords = result.records.map((record: BeneficiaryBatchRecordData) => mapBeneficiary(record));
+        const savedIds = new Set(savedRecords.map((record) => record.id));
+        setBeneficiaries((current) => [...savedRecords, ...current.filter((record) => !savedIds.has(record.id))]);
+        savedRecords.forEach((record) => recordManagementAudit("Created", "Beneficiaries", record.id, `Created beneficiary ${record.name}`, "New beneficiary added."));
+        setCurrentPage(1);
+        toast.success(`${result.created_count} ${result.created_count === 1 ? "beneficiary" : "beneficiaries"} registered successfully.`);
+      } else {
+        const result = await createHarvesterMasterRecordBatch(entries);
+        const savedRecords = result.records.map(mapHarvesterMasterRecord);
+        const savedIds = new Set(savedRecords.map((record) => record.id));
+        setHarvesterRecords((current) => [...savedRecords, ...current.filter((record) => !savedIds.has(record.id))]);
+        savedRecords.forEach((record) => recordManagementAudit("Created", "Harvesters", record.id, `Created Harvester master record ${record.code}.`));
+        setCurrentPage(1);
+        toast.success(`${result.created_count} ${result.created_count === 1 ? "harvester" : "harvesters"} registered successfully.`);
+      }
+
+      closeRegistrationModal(true);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to create beneficiary.");
+      if (error instanceof BatchRegistrationApiError) {
+        mapRegistrationApiErrors(error);
+      } else {
+        setRegistrationGeneralError(error instanceof Error ? error.message : "Unable to register these records.");
+      }
     } finally {
-      setSaving(false);
+      setRegistrationSaving(false);
     }
   };
 
   const saveBeneficiaryEdit = async () => {
-    if (!editingBeneficiary?.name.trim()) {
-      toast.error("Beneficiary name is required");
+    if (!editingBeneficiary) return;
+    const firstName = (editingBeneficiary.firstName ?? "").trim();
+    const rawMiddleName = String(editingBeneficiary.middleName ?? "");
+    const lastName = (editingBeneficiary.lastName ?? "").trim();
+    const hasNameChanges = beneficiaryEditBaseline !== null
+      && !areNamePartsUnchanged(editingBeneficiary, beneficiaryEditBaseline);
+    const isLegacyNameConversion = Boolean(beneficiaryEditBaseline && isLegacyNameRecord(beneficiaryEditBaseline) && hasNameChanges);
+    const preservesSavedFullMiddleName = isSavedFullMiddleName(beneficiaryEditBaseline?.middleName)
+      && !replaceBeneficiaryFullMiddleName;
+    const nameErrors: NameEditErrors = {};
+
+    if (hasNameChanges) {
+      if (!firstName) nameErrors.firstName = "Enter a first name.";
+      if (!lastName) nameErrors.lastName = "Enter a last name.";
+      if (!preservesSavedFullMiddleName && !isValidMiddleInitial(rawMiddleName)) {
+        nameErrors.middleName = "Enter one alphabetic letter, optionally followed by a period.";
+      }
+      if (isLegacyNameConversion && !editingBeneficiary.manualNameReviewConfirmed) {
+        nameErrors.confirmation = "Confirm this manual name conversion to continue.";
+      }
+    }
+
+    if (Object.keys(nameErrors).length > 0) {
+      setBeneficiaryEditNameErrors(nameErrors);
       return;
     }
+
+    setBeneficiaryEditNameErrors({});
     if (saving || !editingBeneficiary) return;
     setSaving(true);
 
     try {
+      const middleName = preservesSavedFullMiddleName
+        ? String(beneficiaryEditBaseline?.middleName ?? "")
+        : normalizeMiddleInitial(rawMiddleName);
       const saved = mapBeneficiary(await updateBeneficiary(editingBeneficiary.id, {
         code: editingBeneficiary.code.trim(),
-        name: editingBeneficiary.name.trim(),
+        name: hasNameChanges
+          ? composeCanonicalFullName(firstName, middleName, lastName)
+          : editingBeneficiary.name,
+        ...(hasNameChanges ? {
+          first_name: firstName,
+          middle_name: middleName || null,
+          last_name: lastName,
+          ...(isLegacyNameConversion ? { name_review_confirmed: editingBeneficiary.manualNameReviewConfirmed } : {}),
+        } : {}),
         contact_number: editingBeneficiary.contact.trim(),
         address: editingBeneficiary.address.trim(),
         active: editingBeneficiary.active,
@@ -2464,6 +3124,10 @@ function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, users
       setBeneficiaries((current) => current.map((beneficiary) => beneficiary.id === saved.id ? saved : beneficiary));
       recordManagementAudit("Updated", "Beneficiaries", saved.id, `Updated beneficiary ${saved.name}`, "Beneficiary master record updated.");
       setEditingBeneficiary(null);
+      setBeneficiaryEditBaseline(null);
+      setBeneficiaryNameEditOpen(false);
+      setReplaceBeneficiaryFullMiddleName(false);
+      setBeneficiaryEditNameErrors({});
       toast.success("Beneficiary updated");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Unable to update beneficiary.");
@@ -2495,95 +3159,113 @@ function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, users
     }
   };
 
-  const submitHarvester = async () => {
-    if (!harvesterForm.name.trim()) {
-      toast.error("Harvester name is required");
-      return;
-    }
-    if (saving) return;
-    setSaving(true);
-
-    try {
-      const uniqueSuffix = Date.now().toString().slice(-6);
-      const generatedCode = `HAR-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}${uniqueSuffix}`;
-      const harvesterCode = (harvesterForm.code.trim() || generatedCode).toUpperCase();
-      const accountKey = harvesterCode.toLowerCase().replace(/[^a-z0-9]+/g, ".").replace(/^\.+|\.+$/g, "") || `harvester.${uniqueSuffix}`;
-      const harvester = mapAccount(await createUserAccount({
-        name: harvesterForm.name.trim(),
-        email: `${accountKey}.${uniqueSuffix}@harvester.local`,
-        username: harvesterCode,
-        password: `Harvester-${uniqueSuffix}`,
-        role: "harvester",
-        active: harvesterForm.active,
-        contact: harvesterForm.contact.trim(),
-        remarks: harvesterForm.address.trim(),
-        admin_id: Number(adminId) || undefined,
-        admin_name: adminName,
-      }));
-      setUsers([harvester, ...users]);
-      recordManagementAudit("Created", "Harvesters", harvester.id, `Created harvester ${harvester.name}`, "New harvester added.");
-      setHarvesterForm({ code: "", name: "", contact: "", address: "", active: true });
-      toast.success("Harvester added");
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to create harvester.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const updateHarvesterStatus = async (harvester: Account) => {
-    if (saving) return;
-    const next = !harvester.active;
-    setSaving(true);
-
-    try {
-      const updated = mapAccount(await updateUserAccountStatus(harvester.id, {
-        active: next,
-        admin_id: Number(adminId) || undefined,
-        admin_name: adminName,
-        remarks: next ? "Harvester restored for production selection." : "Harvester disabled from new production selection.",
-      }));
-      setUsers(users.map((user) => user.id === updated.id ? updated : user));
-      recordManagementAudit(next ? "Activated" : "Deactivated", "Harvesters", updated.id, `${next ? "Activated" : "Deactivated"} harvester ${updated.name}`);
-      toast.success(`Harvester ${next ? "activated" : "deactivated"}`);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to update harvester status.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const openHarvesterEdit = (harvester: Account) => {
+  const openHarvesterEdit = (harvester: HarvesterMasterRecord) => {
     setEditingHarvester(harvester);
+    setHarvesterNameEditOpen(false);
+    setHarvesterEditCodeError("");
+    setHarvesterEditNameErrors({});
     setHarvesterEditForm({
-      name: harvester.name,
+      code: harvester.code ?? "",
+      firstName: harvester.firstName ?? "",
+      middleName: harvester.middleName ?? "",
+      lastName: harvester.lastName ?? "",
+      manualNameReviewConfirmed: false,
+      replaceFullMiddleName: false,
       contact: harvester.contact ?? "",
-      address: harvester.remarks ?? "",
+      address: harvester.address ?? "",
       active: harvester.active,
     });
   };
 
+  const cancelHarvesterNameEdit = () => {
+    if (editingHarvester) {
+      setHarvesterEditForm((current) => ({
+        ...current,
+        firstName: editingHarvester.firstName ?? "",
+        middleName: editingHarvester.middleName ?? "",
+        lastName: editingHarvester.lastName ?? "",
+        manualNameReviewConfirmed: false,
+        replaceFullMiddleName: false,
+      }));
+    }
+    setHarvesterNameEditOpen(false);
+    setHarvesterEditNameErrors({});
+  };
+
   const saveHarvesterEdit = async () => {
     if (!editingHarvester || saving) return;
-    if (!harvesterEditForm.name.trim()) {
-      toast.error("Harvester name is required");
+    const code = harvesterEditForm.code.trim();
+    if (!code) {
+      setHarvesterEditCodeError("Harvester Code is required.");
       return;
     }
 
+    const duplicateCode = harvesterRecords.find((record) => record.id !== editingHarvester.id
+      && record.code.trim().toLowerCase() === code.toLowerCase());
+    if (duplicateCode) {
+      setHarvesterEditCodeError("This Harvester Code is already assigned to another harvester.");
+      return;
+    }
+
+    setHarvesterEditCodeError("");
+    const firstName = harvesterEditForm.firstName.trim();
+    const rawMiddleName = harvesterEditForm.middleName;
+    const lastName = harvesterEditForm.lastName.trim();
+    const hasNameChanges = !areNamePartsUnchanged(harvesterEditForm, editingHarvester);
+    const isLegacyNameConversion = isLegacyHarvester && hasNameChanges;
+    const preservesSavedFullMiddleName = isSavedFullMiddleName(editingHarvester.middleName)
+      && !harvesterEditForm.replaceFullMiddleName;
+    const nameErrors: NameEditErrors = {};
+
+    if (hasNameChanges) {
+      if (!firstName) nameErrors.firstName = "Enter a first name.";
+      if (!lastName) nameErrors.lastName = "Enter a last name.";
+      if (!preservesSavedFullMiddleName && !isValidMiddleInitial(rawMiddleName)) {
+        nameErrors.middleName = "Enter one alphabetic letter, optionally followed by a period.";
+      }
+      if (isLegacyNameConversion && !harvesterEditForm.manualNameReviewConfirmed) {
+        nameErrors.confirmation = "Confirm this manual name conversion to continue.";
+      }
+    }
+
+    if (Object.keys(nameErrors).length > 0) {
+      setHarvesterEditNameErrors(nameErrors);
+      return;
+    }
+
+    setHarvesterEditNameErrors({});
     setSaving(true);
     try {
-      const updated = mapAccount(await updateHarvester(editingHarvester.id, {
-        name: harvesterEditForm.name.trim(),
+      const middleName = preservesSavedFullMiddleName
+        ? String(editingHarvester.middleName ?? "")
+        : normalizeMiddleInitial(rawMiddleName);
+      const updated = mapHarvesterMasterRecord(await updateHarvesterMasterRecord(editingHarvester.id, {
+        code,
+        name: hasNameChanges
+          ? composeCanonicalFullName(firstName, middleName, lastName)
+          : editingHarvester.name,
+        ...(hasNameChanges ? {
+          first_name: firstName,
+          middle_name: middleName || null,
+          last_name: lastName,
+          ...(isLegacyNameConversion ? { name_review_confirmed: harvesterEditForm.manualNameReviewConfirmed } : {}),
+        } : {}),
         contact: harvesterEditForm.contact.trim(),
         address: harvesterEditForm.address.trim(),
         active: harvesterEditForm.active,
       }));
-      setUsers((current) => current.map((user) => user.id === updated.id ? updated : user));
+      setHarvesterRecords((current) => current.map((record) => record.id === updated.id ? updated : record));
       recordManagementAudit("Updated", "Harvesters", updated.id, `Updated harvester ${updated.name}`, "Harvester master information updated.");
       setEditingHarvester(null);
+      setHarvesterNameEditOpen(false);
+      setHarvesterEditNameErrors({});
       toast.success("Harvester information updated");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to update harvester.");
+      const message = error instanceof Error ? error.message : "Unable to update harvester.";
+      if (/code.*already been taken/i.test(message)) {
+        setHarvesterEditCodeError("This Harvester Code is already assigned to another harvester.");
+      }
+      toast.error(message);
     } finally {
       setSaving(false);
     }
@@ -2591,169 +3273,512 @@ function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, users
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+      <div className="space-y-3">
         <div>
           <h1 className="flex items-center gap-2"><UserPlus className="h-6 w-6 text-emerald-700" />Beneficiary / Harvester Management</h1>
           <p className="text-muted-foreground">Maintain selectable beneficiary and harvester master records.</p>
         </div>
-        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row">
-          <Button variant={tab === "beneficiaries" ? "default" : "outline"} className={tab === "beneficiaries" ? "bg-emerald-600 hover:bg-emerald-700" : ""} onClick={() => setTab("beneficiaries")}>Beneficiaries</Button>
-          <Button variant={tab === "harvesters" ? "default" : "outline"} className={tab === "harvesters" ? "bg-emerald-600 hover:bg-emerald-700" : ""} onClick={() => setTab("harvesters")}>Harvesters</Button>
+        <div className="grid w-full grid-cols-2 gap-2">
+          <Button type="button" variant="outline" className={`h-10 w-full min-w-0 gap-2 whitespace-nowrap rounded-xl border px-3 py-2 text-center transition-colors ${tab === "beneficiaries" ? "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700" : "border-slate-200 bg-white text-slate-900 hover:bg-slate-50"}`} onClick={() => {
+            setTab("beneficiaries");
+            setCurrentPage(1);
+          }}><Users className="h-4 w-4 shrink-0" />Beneficiaries</Button>
+          <Button type="button" variant="outline" className={`h-10 w-full min-w-0 gap-2 whitespace-nowrap rounded-xl border px-3 py-2 text-center transition-colors ${tab === "harvesters" ? "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700" : "border-slate-200 bg-white text-slate-900 hover:bg-slate-50"}`} onClick={() => {
+            setTab("harvesters");
+            setCurrentPage(1);
+          }}><UserPlus className="h-4 w-4 shrink-0" />Harvesters</Button>
         </div>
       </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2"><Plus className="h-4 w-4 text-emerald-700" />Add {tab === "beneficiaries" ? "Beneficiary" : "Harvester"}</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {tab === "beneficiaries" ? (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-              <div className="space-y-1"><Label>Beneficiary Code</Label><Input name="beneficiary_code" autoComplete="off" value={beneficiaryForm.code} onChange={(e) => setBeneficiaryForm({ ...beneficiaryForm, code: e.target.value })} placeholder="Auto-generated if blank" /></div>
-              <div className="space-y-1"><Label>Complete Name</Label><Input name="beneficiary_full_name" autoComplete="name" value={beneficiaryForm.name} onChange={(e) => setBeneficiaryForm({ ...beneficiaryForm, name: e.target.value })} /></div>
-              <div className="space-y-1"><Label>Contact Number</Label><Input name="beneficiary_contact_number" autoComplete="tel" inputMode="tel" value={beneficiaryForm.contact} onChange={(e) => setBeneficiaryForm({ ...beneficiaryForm, contact: e.target.value })} /></div>
-              <div className="space-y-1">
-                <Label>Status</Label>
-                <Select value={beneficiaryForm.active ? "active" : "inactive"} onValueChange={(value) => setBeneficiaryForm({ ...beneficiaryForm, active: value === "active" })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1 md:col-span-2"><Label>Address</Label><Input name="beneficiary_address" autoComplete="street-address" value={beneficiaryForm.address} onChange={(e) => setBeneficiaryForm({ ...beneficiaryForm, address: e.target.value })} /></div>
-              <div className="md:col-span-2 xl:col-span-4 flex justify-end"><Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submitBeneficiary} disabled={saving}>{saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Plus className="h-4 w-4 mr-2" />}Save Beneficiary</Button></div>
+        <CardHeader className="gap-2 px-4 pb-2 pt-4 sm:px-5 sm:pt-5">
+          <div className="flex w-full flex-col gap-3">
+            <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <CardTitle className="text-base">{tab === "beneficiaries" ? "Beneficiary Master List" : "Harvester Master List"}</CardTitle>
+              <Button type="button" className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto sm:shrink-0" onClick={() => openRegistrationModal(tab)}>
+                <Plus className="mr-2 h-4 w-4" />Register {tab === "beneficiaries" ? "Beneficiaries" : "Harvesters"}
+              </Button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
-              <div className="space-y-1"><Label>Harvester Code</Label><Input name="harvester_code" autoComplete="off" value={harvesterForm.code} onChange={(e) => setHarvesterForm({ ...harvesterForm, code: e.target.value })} placeholder="Auto-generated if blank" /></div>
-              <div className="space-y-1"><Label>Harvester Name</Label><Input name="harvester_full_name" autoComplete="name" value={harvesterForm.name} onChange={(e) => setHarvesterForm({ ...harvesterForm, name: e.target.value })} /></div>
-              <div className="space-y-1"><Label>Contact Number</Label><Input name="harvester_contact_number" autoComplete="tel" inputMode="tel" value={harvesterForm.contact} onChange={(e) => setHarvesterForm({ ...harvesterForm, contact: e.target.value })} /></div>
-              <div className="space-y-1">
-                <Label>Status</Label>
-                <Select value={harvesterForm.active ? "active" : "inactive"} onValueChange={(value) => setHarvesterForm({ ...harvesterForm, active: value === "active" })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
+            <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex shrink-0 items-center gap-2 text-sm text-muted-foreground">
+                <span>Show</span>
+                <Select value={String(entriesPerPage)} onValueChange={(value) => {
+                  setEntriesPerPage(Number(value));
+                  setCurrentPage(1);
+                }}>
+                  <SelectTrigger className="h-9 w-[76px]" aria-label="Entries per page"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="10">10</SelectItem>
+                    <SelectItem value="25">25</SelectItem>
+                    <SelectItem value="50">50</SelectItem>
+                  </SelectContent>
                 </Select>
+                <span>entries</span>
               </div>
-              <div className="space-y-1 md:col-span-2"><Label>Address</Label><Input name="harvester_address" autoComplete="street-address" value={harvesterForm.address} onChange={(e) => setHarvesterForm({ ...harvesterForm, address: e.target.value })} /></div>
-              <div className="md:col-span-2 xl:col-span-4 flex justify-end"><Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submitHarvester} disabled={saving}>{saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Plus className="h-4 w-4 mr-2" />}Save Harvester</Button></div>
+              <Input className="w-full sm:ml-auto sm:w-80" placeholder={`Search ${tab === "beneficiaries" ? "beneficiaries" : "harvesters"}...`} value={search} onChange={(e) => {
+                setSearch(e.target.value);
+                setCurrentPage(1);
+              }} />
             </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader className="gap-3 lg:flex-row lg:items-center lg:justify-between">
-          <CardTitle className="text-base">{tab === "beneficiaries" ? "Beneficiary Master List" : "Harvester Master List"}</CardTitle>
-          <Input className="w-full lg:w-80" placeholder={`Search ${tab === "beneficiaries" ? "beneficiaries" : "harvesters"}...`} value={search} onChange={(e) => setSearch(e.target.value)} />
+          </div>
         </CardHeader>
-        <CardContent>
+        <CardContent className="px-4 pb-4 pt-0 sm:px-5 sm:pb-5">
           {tab === "beneficiaries" ? (
-            <Table>
+            <Table className="min-w-[900px] table-fixed">
               <TableHeader>
-                <TableRow><TableHead>Code</TableHead><TableHead>Name</TableHead><TableHead>Contact</TableHead><TableHead>Status</TableHead><TableHead>Updated</TableHead><TableHead>Action</TableHead></TableRow>
+                <TableRow className="bg-slate-50">
+                  <TableHead className="w-[15%] px-3 py-3 font-semibold text-slate-600">Code</TableHead>
+                  <TableHead className="w-[27%] px-3 py-3 font-semibold text-slate-600">Name</TableHead>
+                  <TableHead className="w-[18%] px-3 py-3 font-semibold text-slate-600">Contact</TableHead>
+                  <TableHead className="w-[12%] px-3 py-3 font-semibold text-slate-600">Status</TableHead>
+                  <TableHead className="w-[20%] px-3 py-3 font-semibold text-slate-600">Last Updated</TableHead>
+                  <TableHead className="w-[8%] px-3 py-3 text-center font-semibold text-slate-600">Action</TableHead>
+                </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredBeneficiaries.map((beneficiary) => (
+                {paginatedBeneficiaries.map((beneficiary) => (
                   <TableRow key={beneficiary.id}>
-                    <TableCell className="text-xs">{beneficiary.code || "-"}</TableCell>
-                    <TableCell><div>{beneficiary.name}</div><div className="text-xs text-muted-foreground">{beneficiary.address || "-"}</div></TableCell>
-                    <TableCell>{beneficiary.contact || "-"}</TableCell>
-                    <TableCell><Badge className={beneficiary.active ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"}>{beneficiary.active ? "Active" : "Inactive"}</Badge></TableCell>
-                    <TableCell className="text-xs">{beneficiary.updatedAt || "-"}</TableCell>
-                    <TableCell>
-                      <div className="flex gap-1">
-                        <button className="p-1.5 rounded bg-sky-100 text-sky-700 hover:bg-sky-200" onClick={() => setEditingBeneficiary(beneficiary)} title="Edit"><Edit className="h-3.5 w-3.5" /></button>
-                        <button className={`p-1.5 rounded ${beneficiary.active ? "bg-red-100 text-red-700 hover:bg-red-200" : "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"}`} onClick={() => setStatusTarget(beneficiary)} title={beneficiary.active ? "Deactivate" : "Activate"}><Power className="h-3.5 w-3.5" /></button>
+                    <TableCell className="whitespace-normal break-all px-3 py-3 align-middle font-mono text-xs">{beneficiary.code || "—"}</TableCell>
+                    <TableCell className="whitespace-normal break-words px-3 py-3 align-middle">
+                      <div className="break-words text-sm font-medium leading-5">{displayRegisteredName(beneficiary)}</div>
+                      <div className="mt-0.5 break-words text-xs leading-4 text-muted-foreground">{beneficiary.address || "—"}</div>
+                    </TableCell>
+                    <TableCell className="whitespace-normal break-words px-3 py-3 align-middle">{beneficiary.contact || "—"}</TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 align-middle"><Badge className={beneficiary.active ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"}>{beneficiary.active ? "Active" : "Inactive"}</Badge></TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 align-middle text-xs">{beneficiary.updatedAt || "—"}</TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 text-center align-middle">
+                      <div className="inline-flex items-center justify-center">
+                        <button type="button" className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-sky-100 text-sky-700 hover:bg-sky-200" onClick={() => openBeneficiaryEdit(beneficiary)} title="Edit Beneficiary" aria-label="Edit Beneficiary"><Edit className="h-3.5 w-3.5" /></button>
                       </div>
                     </TableCell>
                   </TableRow>
                 ))}
+                {paginatedBeneficiaries.length === 0 && (
+                  <TableRow><TableCell colSpan={6} className="h-20 text-center text-sm text-muted-foreground">{search ? "No beneficiaries match your search." : "No beneficiaries available."}</TableCell></TableRow>
+                )}
               </TableBody>
             </Table>
           ) : (
-            <Table>
+            <Table className="min-w-[900px] table-fixed">
               <TableHeader>
-                <TableRow><TableHead>Code</TableHead><TableHead>Harvester</TableHead><TableHead>Contact</TableHead><TableHead>Status</TableHead><TableHead>Updated</TableHead><TableHead>Action</TableHead></TableRow>
+                <TableRow className="bg-slate-50">
+                  <TableHead className="w-[15%] px-3 py-3 font-semibold text-slate-600">Code</TableHead>
+                  <TableHead className="w-[27%] px-3 py-3 font-semibold text-slate-600">Name</TableHead>
+                  <TableHead className="w-[18%] px-3 py-3 font-semibold text-slate-600">Contact</TableHead>
+                  <TableHead className="w-[12%] px-3 py-3 font-semibold text-slate-600">Status</TableHead>
+                  <TableHead className="w-[20%] px-3 py-3 font-semibold text-slate-600">Last Updated</TableHead>
+                  <TableHead className="w-[8%] px-3 py-3 text-center font-semibold text-slate-600">Action</TableHead>
+                </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredHarvesters.map((harvester) => (
+                {paginatedHarvesters.map((harvester) => (
                   <TableRow key={harvester.id}>
-                    <TableCell className="text-xs">{harvester.username || "-"}</TableCell>
-                    <TableCell><div>{harvester.name}</div><div className="text-xs text-muted-foreground">{harvester.remarks || "-"}</div></TableCell>
-                    <TableCell>{harvester.contact || "-"}</TableCell>
-                    <TableCell><Badge className={harvester.active ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"}>{harvester.active ? "Active" : "Inactive"}</Badge></TableCell>
-                    <TableCell className="text-xs">{harvester.updatedAt || harvester.createdAt || "-"}</TableCell>
-                    <TableCell>
-                      <div className="flex items-center gap-1">
-                        <button type="button" className="p-1.5 rounded bg-sky-100 text-sky-700 hover:bg-sky-200" onClick={() => openHarvesterEdit(harvester)} title="Edit Harvester" aria-label="Edit Harvester">
+                    <TableCell className="whitespace-normal break-all px-3 py-3 align-middle font-mono text-xs">{harvester.code || "—"}</TableCell>
+                    <TableCell className="whitespace-normal break-words px-3 py-3 align-middle">
+                      <div className="break-words text-sm font-medium leading-5">{displayRegisteredName(harvester)}</div>
+                      <div className="mt-0.5 break-words text-xs leading-4 text-muted-foreground">{harvester.address || "—"}</div>
+                    </TableCell>
+                    <TableCell className="whitespace-normal break-words px-3 py-3 align-middle">{harvester.contact || "—"}</TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 align-middle"><Badge className={harvester.active ? "bg-emerald-100 text-emerald-800" : "bg-slate-100 text-slate-700"}>{harvester.active ? "Active" : "Inactive"}</Badge></TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 align-middle text-xs">{harvester.updatedAt || "—"}</TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3 text-center align-middle">
+                      <div className="inline-flex items-center justify-center">
+                        <button type="button" className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-sky-100 text-sky-700 hover:bg-sky-200" onClick={() => openHarvesterEdit(harvester)} title="Edit Harvester" aria-label="Edit Harvester">
                           <Edit className="h-3.5 w-3.5" />
                         </button>
-                        <button type="button" className={`p-1.5 rounded ${harvester.active ? "bg-red-100 text-red-700 hover:bg-red-200" : "bg-emerald-100 text-emerald-700 hover:bg-emerald-200"}`} onClick={() => updateHarvesterStatus(harvester)} title={harvester.active ? "Deactivate" : "Activate"} aria-label={harvester.active ? "Deactivate Harvester" : "Activate Harvester"}>
-                          <Power className="h-3.5 w-3.5" />
-                        </button>
                       </div>
                     </TableCell>
                   </TableRow>
                 ))}
+                {paginatedHarvesters.length === 0 && (
+                  <TableRow><TableCell colSpan={6} className="h-20 text-center text-sm text-muted-foreground" role={harvesterRecordsError ? "alert" : undefined}>{harvesterRecordsLoading ? "Loading Harvester master records..." : harvesterRecordsError || (search ? "No harvesters match your search." : "No harvesters available.")}</TableCell></TableRow>
+                )}
               </TableBody>
             </Table>
           )}
+          <div className="mt-4 flex flex-col gap-3 border-t pt-3 sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-sm text-muted-foreground">
+              Showing {filteredEntryCount === 0 ? 0 : firstVisibleIndex + 1} to {lastVisibleIndex} of {filteredEntryCount} entries
+              {search.length > 0 && ` (filtered from ${totalEntryCount} total entries)`}
+            </span>
+            <div className="flex items-center justify-between gap-2 sm:justify-end">
+              <Button type="button" variant="outline" size="sm" className="h-8 gap-1 px-2" onClick={() => setCurrentPage(visiblePage - 1)} disabled={visiblePage <= 1} aria-label="Previous page">
+                <ChevronLeft className="h-4 w-4" /><span>Previous</span>
+              </Button>
+              <span className="min-w-[5rem] text-center text-sm text-muted-foreground" aria-live="polite">Page {visiblePage} of {pageCount}</span>
+              <Button type="button" variant="outline" size="sm" className="h-8 gap-1 px-2" onClick={() => setCurrentPage(visiblePage + 1)} disabled={visiblePage >= pageCount} aria-label="Next page">
+                <span>Next</span><ChevronRight className="h-4 w-4" />
+              </Button>
+            </div>
+          </div>
         </CardContent>
       </Card>
 
-      <Dialog open={!!editingBeneficiary} onOpenChange={(open) => !open && setEditingBeneficiary(null)}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
-          {editingBeneficiary && (
-            <>
-              <DialogHeader><DialogTitle className="flex items-center gap-2 text-emerald-700"><Edit className="h-5 w-5" />Edit Beneficiary</DialogTitle></DialogHeader>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="space-y-1"><Label>Beneficiary Code</Label><Input name="edit_beneficiary_code" autoComplete="off" value={editingBeneficiary.code} onChange={(e) => setEditingBeneficiary({ ...editingBeneficiary, code: e.target.value })} /></div>
-                <div className="space-y-1"><Label>Complete Name</Label><Input name="edit_beneficiary_full_name" autoComplete="name" value={editingBeneficiary.name} onChange={(e) => setEditingBeneficiary({ ...editingBeneficiary, name: e.target.value })} /></div>
-                <div className="space-y-1"><Label>Contact Number</Label><Input name="edit_beneficiary_contact_number" autoComplete="tel" inputMode="tel" value={editingBeneficiary.contact} onChange={(e) => setEditingBeneficiary({ ...editingBeneficiary, contact: e.target.value })} /></div>
-                <div className="space-y-1">
-                  <Label>Status</Label>
-                  <Select value={editingBeneficiary.active ? "active" : "inactive"} onValueChange={(value) => setEditingBeneficiary({ ...editingBeneficiary, active: value === "active" })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
-                  </Select>
-                </div>
-                <div className="space-y-1 md:col-span-2"><Label>Address</Label><Textarea name="edit_beneficiary_address" autoComplete="street-address" value={editingBeneficiary.address} onChange={(e) => setEditingBeneficiary({ ...editingBeneficiary, address: e.target.value })} /></div>
+      <Dialog open={registrationKind !== null} onOpenChange={(open) => {
+        if (!open) closeRegistrationModal();
+      }}>
+        <DialogContent className="max-h-[90dvh] w-[calc(100vw-1rem)] overflow-y-auto sm:!max-w-[820px]">
+          {registrationKind && (
+            <div className="space-y-4">
+              <DialogHeader className="border-b pb-3">
+                <DialogTitle className="flex items-center gap-2 text-emerald-700">
+                  {registrationKind === "beneficiaries" ? <Users className="h-5 w-5" /> : <UserPlus className="h-5 w-5" />}
+                  Register {registrationKind === "beneficiaries" ? "Beneficiaries" : "Harvesters"}
+                </DialogTitle>
+                <DialogDescription>
+                  {registrationKind === "beneficiaries"
+                    ? "Enter the information of each beneficiary."
+                    : "Enter the information of each harvester."}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-3">
+                {registrationGeneralError && <p className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{registrationGeneralError}</p>}
+                {registrationEntries.map((entry, index) => {
+                  const errors = registrationErrors[entry.key] ?? {};
+                  const inputPrefix = `${registrationKind}-${entry.key}`;
+
+                  return (
+                    <section key={entry.key} className="space-y-4 border-b border-slate-200 pb-5 last:border-b-0 last:pb-0">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <h3 className="text-sm font-semibold">{registrationKind === "beneficiaries" ? "Beneficiary" : "Harvester"} {index + 1}</h3>
+                        </div>
+                        {registrationEntries.length > 1 && (
+                          <Button type="button" variant="outline" size="sm" className="shrink-0 gap-1 text-red-700 hover:bg-red-50 hover:text-red-800" onClick={() => {
+                            setRegistrationEntries((current) => removeMasterRecordRegistrationEntry(current, entry.key));
+                            setRegistrationErrors({});
+                            setRegistrationGeneralError("");
+                          }} disabled={registrationSaving} aria-label={`Remove ${registrationKind === "beneficiaries" ? "beneficiary" : "harvester"} ${index + 1}`}>
+                            <Trash2 className="h-4 w-4" /><span>Remove</span>
+                          </Button>
+                        )}
+                      </div>
+
+                      {errors.row && <p className="text-xs text-red-700" role="alert">{errors.row}</p>}
+
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">Personal Information</h4>
+                        <div className="grid grid-cols-1 gap-x-4 gap-y-3 md:grid-cols-[minmax(0,1fr)_minmax(7rem,0.42fr)_minmax(0,1fr)]">
+                        <div className="space-y-1">
+                          <Label htmlFor={`${inputPrefix}-first-name`}>First Name <span className="text-red-600">*</span></Label>
+                          <Input className={masterRecordFieldClass} id={`${inputPrefix}-first-name`} autoComplete="given-name" maxLength={120} required value={entry.firstName} aria-invalid={Boolean(errors.first_name)} aria-describedby={errors.first_name ? `${inputPrefix}-first-name-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "firstName", event.target.value)} disabled={registrationSaving} />
+                          {errors.first_name && <p id={`${inputPrefix}-first-name-error`} className="text-xs text-red-700" role="alert">{errors.first_name}</p>}
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor={`${inputPrefix}-middle-name`}>M.I. <span className="text-muted-foreground">(Optional)</span></Label>
+                          <Input className={masterRecordFieldClass} id={`${inputPrefix}-middle-name`} autoComplete="additional-name" maxLength={120} value={entry.middleName} aria-invalid={Boolean(errors.middle_name)} aria-describedby={errors.middle_name ? `${inputPrefix}-middle-name-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "middleName", event.target.value)} onBlur={() => updateRegistrationEntry(entry.key, "middleName", normalizeMiddleInitial(entry.middleName))} disabled={registrationSaving} />
+                          {errors.middle_name && <p id={`${inputPrefix}-middle-name-error`} className="text-xs text-red-700" role="alert">{errors.middle_name}</p>}
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor={`${inputPrefix}-last-name`}>Last Name <span className="text-red-600">*</span></Label>
+                          <Input className={masterRecordFieldClass} id={`${inputPrefix}-last-name`} autoComplete="family-name" maxLength={120} required value={entry.lastName} aria-invalid={Boolean(errors.last_name)} aria-describedby={errors.last_name ? `${inputPrefix}-last-name-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "lastName", event.target.value)} disabled={registrationSaving} />
+                          {errors.last_name && <p id={`${inputPrefix}-last-name-error`} className="text-xs text-red-700" role="alert">{errors.last_name}</p>}
+                        </div>
+                      </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">Contact Information</h4>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <Label htmlFor={`${inputPrefix}-contact`}>Contact Number</Label>
+                          <Input className={masterRecordFieldClass} id={`${inputPrefix}-contact`} autoComplete="tel" inputMode="tel" maxLength={255} value={entry.contactNumber} aria-invalid={Boolean(errors.contact_number)} aria-describedby={errors.contact_number ? `${inputPrefix}-contact-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "contactNumber", event.target.value)} disabled={registrationSaving} />
+                          {errors.contact_number && <p id={`${inputPrefix}-contact-error`} className="text-xs text-red-700" role="alert">{errors.contact_number}</p>}
+                        </div>
+                        <div className="space-y-1 sm:col-span-2">
+                          <Label htmlFor={`${inputPrefix}-address`}>Address</Label>
+                          <Input className={masterRecordFieldClass} id={`${inputPrefix}-address`} autoComplete="street-address" value={entry.address} aria-invalid={Boolean(errors.address)} aria-describedby={errors.address ? `${inputPrefix}-address-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "address", event.target.value)} disabled={registrationSaving} />
+                          {errors.address && <p id={`${inputPrefix}-address-error`} className="text-xs text-red-700" role="alert">{errors.address}</p>}
+                        </div>
+                      </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-600">{registrationKind === "beneficiaries" ? "Beneficiary Information" : "Harvester Information"}</h4>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1">
+                            <Label htmlFor={`${inputPrefix}-code`}>{registrationKind === "beneficiaries" ? "Beneficiary Code" : "Harvester Code"} <span className="text-red-600">*</span></Label>
+                            <Input className={masterRecordFieldClass} id={`${inputPrefix}-code`} autoComplete="off" maxLength={255} required value={entry.code} aria-invalid={Boolean(errors.code)} aria-describedby={errors.code ? `${inputPrefix}-code-error` : undefined} onChange={(event) => updateRegistrationEntry(entry.key, "code", event.target.value)} disabled={registrationSaving} placeholder="Enter assigned code" />
+                            {errors.code && <p id={`${inputPrefix}-code-error`} className="text-xs text-red-700" role="alert">{errors.code}</p>}
+                          </div>
+                          <div className="space-y-1">
+                            <Label htmlFor={`${inputPrefix}-status`}>Status</Label>
+                            <Select value={entry.active ? "active" : "inactive"} onValueChange={(value) => updateRegistrationEntry(entry.key, "active", value === "active")} disabled={registrationSaving}>
+                              <SelectTrigger className={masterRecordFieldClass} id={`${inputPrefix}-status`} aria-label={`Status for ${registrationKind === "beneficiaries" ? "beneficiary" : "harvester"} ${index + 1}`}><SelectValue /></SelectTrigger>
+                              <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
+                            </Select>
+                            {errors.active && <p className="text-xs text-red-700" role="alert">{errors.active}</p>}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })}
+
+                <Button type="button" variant="outline" className="w-full justify-center sm:w-auto" onClick={() => {
+                  setRegistrationEntries((current) => [...current, newMasterRecordRegistrationEntry()]);
+                  setRegistrationErrors({});
+                  setRegistrationGeneralError("");
+                }} disabled={registrationSaving}>
+                  <Plus className="mr-2 h-4 w-4" />Add Another {registrationKind === "beneficiaries" ? "Beneficiary" : "Harvester"}
+                </Button>
               </div>
-              <div className="flex flex-col-reverse gap-2 pt-2 border-t sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
-                <Button variant="outline" onClick={() => setEditingBeneficiary(null)} disabled={saving}>Cancel</Button>
-                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={saveBeneficiaryEdit} disabled={saving}>Save Changes</Button>
+
+              <div className="sticky bottom-0 -mx-1 flex flex-col-reverse gap-2 border-t border-slate-200 bg-white/95 px-1 pt-3 pb-1 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+                <Button type="button" variant="outline" onClick={() => closeRegistrationModal()} disabled={registrationSaving}>Cancel</Button>
+                <Button type="button" className="bg-emerald-600 hover:bg-emerald-700" onClick={submitRegistrationBatch} disabled={registrationSaving}>
+                  {registrationSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Plus className="mr-2 h-4 w-4" />}
+                  {registrationSaving
+                    ? "Registering..."
+                    : registrationEntries.length === 1
+                      ? `Register ${registrationKind === "beneficiaries" ? "Beneficiary" : "Harvester"}`
+                      : `Register All (${registrationEntries.length})`}
+                </Button>
               </div>
-            </>
+            </div>
           )}
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!editingHarvester} onOpenChange={(open) => !open && !saving && setEditingHarvester(null)}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
-          {editingHarvester && (
-            <>
-              <DialogHeader>
-                <DialogTitle className="flex items-center gap-2 text-emerald-700"><Edit className="h-5 w-5" />Edit Harvester Information</DialogTitle>
-                <DialogDescription>Update this harvester's master information. The existing code and linked records will be preserved.</DialogDescription>
+      <Dialog open={!!editingBeneficiary} onOpenChange={(open) => {
+        if (!open && !saving) {
+          setEditingBeneficiary(null);
+          setBeneficiaryEditBaseline(null);
+          setBeneficiaryNameEditOpen(false);
+          setReplaceBeneficiaryFullMiddleName(false);
+          setBeneficiaryEditNameErrors({});
+        }
+      }}>
+        <DialogContent className="max-h-[90vh] w-[calc(100vw-1rem)] overflow-y-auto sm:!max-w-[760px]">
+          {editingBeneficiary && (
+            <div className="space-y-4">
+              <DialogHeader className="border-b pb-3">
+                <DialogTitle className="flex items-center gap-2 text-emerald-700"><Edit className="h-5 w-5" />Edit Beneficiary</DialogTitle>
               </DialogHeader>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="space-y-1"><Label>Harvester Code</Label><Input value={editingHarvester.username || "-"} readOnly aria-readonly="true" /></div>
-                <div className="space-y-1"><Label>Harvester Name</Label><Input autoComplete="name" value={harvesterEditForm.name} onChange={(event) => setHarvesterEditForm({ ...harvesterEditForm, name: event.target.value })} /></div>
-                <div className="space-y-1"><Label>Contact Number</Label><Input autoComplete="tel" inputMode="tel" value={harvesterEditForm.contact} onChange={(event) => setHarvesterEditForm({ ...harvesterEditForm, contact: event.target.value })} /></div>
-                <div className="space-y-1">
-                  <Label>Status</Label>
-                  <Select value={harvesterEditForm.active ? "active" : "inactive"} onValueChange={(value) => setHarvesterEditForm({ ...harvesterEditForm, active: value === "active" })}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
-                  </Select>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Personal Information</h3>
+                <div className="flex flex-col gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{isLegacyBeneficiary ? "Saved Full Name" : "Current Full Name"}</p>
+                    <p className="break-words text-sm font-medium">{isLegacyBeneficiary ? (beneficiaryEditBaseline?.name || "N/A") : displayRegisteredName(editingBeneficiary)}</p>
+                  </div>
+                  {!beneficiaryNameEditOpen && <Button type="button" size="sm" variant="outline" className="h-8 shrink-0" onClick={() => {
+                    setBeneficiaryNameEditOpen(true);
+                    setBeneficiaryEditNameErrors({});
+                  }} disabled={saving}>Edit Name</Button>}
                 </div>
-                <div className="space-y-1 md:col-span-2"><Label>Address</Label><Textarea autoComplete="street-address" value={harvesterEditForm.address} onChange={(event) => setHarvesterEditForm({ ...harvesterEditForm, address: event.target.value })} /></div>
+
+                {beneficiaryNameEditOpen && (
+                  <div className="space-y-3">
+                    {isLegacyBeneficiary && (
+                      <div className={`space-y-2 rounded-md border p-3 text-sm ${isLegacyBeneficiaryConversion ? "border-amber-300 bg-amber-50" : "border-slate-200 bg-white"}`}>
+                        <p className="text-xs text-muted-foreground">Enter the name components from your manual review. DARBCO will not split the saved name automatically.</p>
+                        {isLegacyBeneficiaryConversion && (
+                          <div className="space-y-2 border-t border-amber-200 pt-2">
+                            <label className="flex items-start gap-2">
+                              <input type="checkbox" className="mt-1" checked={Boolean(editingBeneficiary.manualNameReviewConfirmed)} onChange={(event) => {
+                                setEditingBeneficiary({ ...editingBeneficiary, manualNameReviewConfirmed: event.target.checked });
+                                setBeneficiaryEditNameErrors((current) => ({ ...current, confirmation: undefined }));
+                              }} />
+                              <span>I reviewed the saved name and confirm these components.</span>
+                            </label>
+                            {beneficiaryEditNameErrors.confirmation && <p className="text-xs text-red-700" role="alert">{beneficiaryEditNameErrors.confirmation}</p>}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-3 md:grid-cols-[minmax(0,1fr)_minmax(7rem,0.42fr)_minmax(0,1fr)]">
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_beneficiary_first_name">First Name</Label>
+                        <Input className={masterRecordFieldClass} id="edit_beneficiary_first_name" name="edit_beneficiary_first_name" autoComplete="given-name" aria-invalid={Boolean(beneficiaryEditNameErrors.firstName)} aria-describedby={beneficiaryEditNameErrors.firstName ? "edit_beneficiary_first_name_error" : undefined} value={editingBeneficiary.firstName ?? ""} onChange={(event) => updateBeneficiaryNamePart("firstName", event.target.value)} />
+                        {beneficiaryEditNameErrors.firstName && <p id="edit_beneficiary_first_name_error" className="text-xs text-red-700" role="alert">{beneficiaryEditNameErrors.firstName}</p>}
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_beneficiary_middle_name">M.I. <span className="text-muted-foreground">(Optional)</span></Label>
+                        <Input className={masterRecordFieldClass} id="edit_beneficiary_middle_name" name="edit_beneficiary_middle_name" autoComplete="additional-name" aria-invalid={Boolean(beneficiaryEditNameErrors.middleName)} aria-describedby={beneficiaryEditNameErrors.middleName ? "edit_beneficiary_middle_name_error" : undefined} readOnly={isSavedFullMiddleName(beneficiaryEditBaseline?.middleName) && !replaceBeneficiaryFullMiddleName} value={editingBeneficiary.middleName ?? ""} onChange={(event) => updateBeneficiaryNamePart("middleName", event.target.value)} onBlur={() => {
+                          if (!isSavedFullMiddleName(beneficiaryEditBaseline?.middleName) || replaceBeneficiaryFullMiddleName) {
+                            setEditingBeneficiary((current) => current ? { ...current, middleName: normalizeMiddleInitial(current.middleName) } : current);
+                          }
+                        }} />
+                        {beneficiaryEditNameErrors.middleName && <p id="edit_beneficiary_middle_name_error" className="text-xs text-red-700" role="alert">{beneficiaryEditNameErrors.middleName}</p>}
+                        {isSavedFullMiddleName(beneficiaryEditBaseline?.middleName) && !replaceBeneficiaryFullMiddleName && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span>Saved full middle name is preserved as-is.</span>
+                            <button type="button" className="font-medium text-emerald-700 underline" onClick={() => {
+                              setReplaceBeneficiaryFullMiddleName(true);
+                              updateBeneficiaryNamePart("middleName", "");
+                            }}>Replace with Initial</button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_beneficiary_last_name">Last Name</Label>
+                        <Input className={masterRecordFieldClass} id="edit_beneficiary_last_name" name="edit_beneficiary_last_name" autoComplete="family-name" aria-invalid={Boolean(beneficiaryEditNameErrors.lastName)} aria-describedby={beneficiaryEditNameErrors.lastName ? "edit_beneficiary_last_name_error" : undefined} value={editingBeneficiary.lastName ?? ""} onChange={(event) => updateBeneficiaryNamePart("lastName", event.target.value)} />
+                        {beneficiaryEditNameErrors.lastName && <p id="edit_beneficiary_last_name_error" className="text-xs text-red-700" role="alert">{beneficiaryEditNameErrors.lastName}</p>}
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <Button type="button" variant="outline" size="sm" onClick={cancelBeneficiaryNameEdit} disabled={saving}>Cancel Name Edit</Button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Contact Information</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1"><Label htmlFor="edit_beneficiary_contact_number">Contact Number</Label><Input className={masterRecordFieldClass} id="edit_beneficiary_contact_number" name="edit_beneficiary_contact_number" autoComplete="tel" inputMode="tel" value={editingBeneficiary.contact} onChange={(event) => setEditingBeneficiary({ ...editingBeneficiary, contact: event.target.value })} /></div>
+                  <div className="space-y-1 sm:col-span-2"><Label htmlFor="edit_beneficiary_address">Address</Label><Textarea className={masterRecordFieldClass} id="edit_beneficiary_address" name="edit_beneficiary_address" autoComplete="street-address" rows={2} value={editingBeneficiary.address} onChange={(event) => setEditingBeneficiary({ ...editingBeneficiary, address: event.target.value })} /></div>
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Beneficiary Information</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1"><Label htmlFor="edit_beneficiary_code">Beneficiary Code</Label><Input className={masterRecordFieldClass} id="edit_beneficiary_code" name="edit_beneficiary_code" autoComplete="off" value={editingBeneficiary.code} onChange={(event) => setEditingBeneficiary({ ...editingBeneficiary, code: event.target.value })} /></div>
+                  <div className="space-y-1">
+                    <Label>Status</Label>
+                    <Select value={editingBeneficiary.active ? "active" : "inactive"} onValueChange={(value) => setEditingBeneficiary({ ...editingBeneficiary, active: value === "active" })}>
+                      <SelectTrigger className={masterRecordFieldClass}><SelectValue /></SelectTrigger>
+                      <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </section>
+
+              <div className="flex flex-col-reverse gap-2 border-t pt-3 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+                <Button variant="outline" onClick={() => setEditingBeneficiary(null)} disabled={saving}>Cancel</Button>
+                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={saveBeneficiaryEdit} disabled={saving}>
+                  {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Save Changes
+                </Button>
               </div>
-              <div className="flex flex-col-reverse gap-2 pt-2 border-t sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!editingHarvester} onOpenChange={(open) => {
+        if (!open && !saving) {
+          setEditingHarvester(null);
+          setHarvesterNameEditOpen(false);
+          setHarvesterEditCodeError("");
+          setHarvesterEditNameErrors({});
+        }
+      }}>
+        <DialogContent className="max-h-[90vh] w-[calc(100vw-1rem)] overflow-y-auto sm:!max-w-[760px]">
+          {editingHarvester && (
+            <div className="space-y-4">
+              <DialogHeader className="border-b pb-3">
+                <DialogTitle className="flex items-center gap-2 text-emerald-700"><Edit className="h-5 w-5" />Edit Harvester</DialogTitle>
+              </DialogHeader>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Personal Information</h3>
+                <div className="flex flex-col gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{isLegacyHarvester ? "Saved Full Name" : "Current Full Name"}</p>
+                    <p className="break-words text-sm font-medium">{isLegacyHarvester ? editingHarvester.name || "N/A" : displayRegisteredName(editingHarvester)}</p>
+                  </div>
+                  {!harvesterNameEditOpen && <Button type="button" size="sm" variant="outline" className="h-8 shrink-0" onClick={() => {
+                    setHarvesterNameEditOpen(true);
+                    setHarvesterEditNameErrors({});
+                  }} disabled={saving}>Edit Name</Button>}
+                </div>
+
+                {harvesterNameEditOpen && (
+                  <div className="space-y-3">
+                    {isLegacyHarvester && (
+                      <div className={`space-y-2 rounded-md border p-3 text-sm ${isLegacyHarvesterConversion ? "border-amber-300 bg-amber-50" : "border-slate-200 bg-white"}`}>
+                        <p className="text-xs text-muted-foreground">Enter the name components from your manual review. DARBCO will not split the saved name automatically.</p>
+                        {isLegacyHarvesterConversion && (
+                          <div className="space-y-2 border-t border-amber-200 pt-2">
+                            <label className="flex items-start gap-2">
+                              <input type="checkbox" className="mt-1" checked={harvesterEditForm.manualNameReviewConfirmed} onChange={(event) => {
+                                setHarvesterEditForm({ ...harvesterEditForm, manualNameReviewConfirmed: event.target.checked });
+                                setHarvesterEditNameErrors((current) => ({ ...current, confirmation: undefined }));
+                              }} />
+                              <span>I reviewed the saved name and confirm these components.</span>
+                            </label>
+                            {harvesterEditNameErrors.confirmation && <p className="text-xs text-red-700" role="alert">{harvesterEditNameErrors.confirmation}</p>}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-x-4 gap-y-3 md:grid-cols-[minmax(0,1fr)_minmax(7rem,0.42fr)_minmax(0,1fr)]">
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_harvester_first_name">First Name</Label>
+                        <Input className={masterRecordFieldClass} id="edit_harvester_first_name" autoComplete="given-name" aria-invalid={Boolean(harvesterEditNameErrors.firstName)} aria-describedby={harvesterEditNameErrors.firstName ? "edit_harvester_first_name_error" : undefined} value={harvesterEditForm.firstName} onChange={(event) => updateHarvesterNamePart("firstName", event.target.value)} />
+                        {harvesterEditNameErrors.firstName && <p id="edit_harvester_first_name_error" className="text-xs text-red-700" role="alert">{harvesterEditNameErrors.firstName}</p>}
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_harvester_middle_name">M.I. <span className="text-muted-foreground">(Optional)</span></Label>
+                        <Input className={masterRecordFieldClass} id="edit_harvester_middle_name" autoComplete="additional-name" aria-invalid={Boolean(harvesterEditNameErrors.middleName)} aria-describedby={harvesterEditNameErrors.middleName ? "edit_harvester_middle_name_error" : undefined} readOnly={isSavedFullMiddleName(editingHarvester.middleName) && !harvesterEditForm.replaceFullMiddleName} value={harvesterEditForm.middleName} onChange={(event) => updateHarvesterNamePart("middleName", event.target.value)} onBlur={() => {
+                          if (!isSavedFullMiddleName(editingHarvester.middleName) || harvesterEditForm.replaceFullMiddleName) {
+                            setHarvesterEditForm((current) => ({ ...current, middleName: normalizeMiddleInitial(current.middleName) }));
+                          }
+                        }} />
+                        {harvesterEditNameErrors.middleName && <p id="edit_harvester_middle_name_error" className="text-xs text-red-700" role="alert">{harvesterEditNameErrors.middleName}</p>}
+                        {isSavedFullMiddleName(editingHarvester.middleName) && !harvesterEditForm.replaceFullMiddleName && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                            <span>Saved full middle name is preserved as-is.</span>
+                            <button type="button" className="font-medium text-emerald-700 underline" onClick={() => {
+                              setHarvesterEditForm((current) => ({ ...current, middleName: "", replaceFullMiddleName: true, ...(isLegacyHarvester ? { manualNameReviewConfirmed: false } : {}) }));
+                              setHarvesterEditNameErrors({});
+                            }}>Replace with Initial</button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="edit_harvester_last_name">Last Name</Label>
+                        <Input className={masterRecordFieldClass} id="edit_harvester_last_name" autoComplete="family-name" aria-invalid={Boolean(harvesterEditNameErrors.lastName)} aria-describedby={harvesterEditNameErrors.lastName ? "edit_harvester_last_name_error" : undefined} value={harvesterEditForm.lastName} onChange={(event) => updateHarvesterNamePart("lastName", event.target.value)} />
+                        {harvesterEditNameErrors.lastName && <p id="edit_harvester_last_name_error" className="text-xs text-red-700" role="alert">{harvesterEditNameErrors.lastName}</p>}
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <Button type="button" variant="outline" size="sm" onClick={cancelHarvesterNameEdit} disabled={saving}>Cancel Name Edit</Button>
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Contact Information</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1"><Label htmlFor="edit_harvester_contact">Contact Number</Label><Input className={masterRecordFieldClass} id="edit_harvester_contact" autoComplete="tel" inputMode="tel" value={harvesterEditForm.contact} onChange={(event) => setHarvesterEditForm({ ...harvesterEditForm, contact: event.target.value })} /></div>
+                  <div className="space-y-1 sm:col-span-2"><Label htmlFor="edit_harvester_address">Address</Label><Textarea className={masterRecordFieldClass} id="edit_harvester_address" autoComplete="street-address" rows={2} value={harvesterEditForm.address} onChange={(event) => setHarvesterEditForm({ ...harvesterEditForm, address: event.target.value })} /></div>
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                <h3 className="text-sm font-semibold">Harvester Information</h3>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1">
+                    <Label htmlFor="edit_harvester_code">Harvester Code</Label>
+                    <Input className={masterRecordFieldClass} id="edit_harvester_code" name="edit_harvester_code" autoComplete="off" maxLength={255} required aria-invalid={Boolean(harvesterEditCodeError)} aria-describedby={harvesterEditCodeError ? "edit_harvester_code_error" : undefined} value={harvesterEditForm.code} onChange={(event) => {
+                      setHarvesterEditForm({ ...harvesterEditForm, code: event.target.value });
+                      setHarvesterEditCodeError("");
+                    }} />
+                    {harvesterEditCodeError && <p id="edit_harvester_code_error" className="text-xs text-red-700" role="alert">{harvesterEditCodeError}</p>}
+                  </div>
+                  <div className="space-y-1">
+                    <Label>Status</Label>
+                    <Select value={harvesterEditForm.active ? "active" : "inactive"} onValueChange={(value) => setHarvesterEditForm({ ...harvesterEditForm, active: value === "active" })}>
+                      <SelectTrigger className={masterRecordFieldClass}><SelectValue /></SelectTrigger>
+                      <SelectContent><SelectItem value="active">Active</SelectItem><SelectItem value="inactive">Inactive</SelectItem></SelectContent>
+                    </Select>
+                  </div>
+                </div>
+              </section>
+
+              <div className="flex flex-col-reverse gap-2 border-t pt-3 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
                 <Button variant="outline" onClick={() => setEditingHarvester(null)} disabled={saving}>Cancel</Button>
-                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={saveHarvesterEdit} disabled={saving}>{saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}Save Changes</Button>
+                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={saveHarvesterEdit} disabled={saving}>
+                  {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}Save Changes
+                </Button>
               </div>
-            </>
+            </div>
           )}
         </DialogContent>
       </Dialog>

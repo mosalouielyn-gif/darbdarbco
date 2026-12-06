@@ -5,16 +5,34 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Notifications\RestockRequestDecision;
+use App\Notifications\RestockRequestSubmitted;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class RestockRequestController extends Controller
 {
     public function store(Request $request): JsonResponse
     {
+        if (is_array($request->input('requests'))) {
+            return $this->storeBatch($request);
+        }
+
         $payload = $this->validatedPayload($request);
+        $authenticatedUser = $request->user();
+        abort_unless($authenticatedUser instanceof User, 401, 'Authentication is required.');
+        $authenticatedUserId = (int) $authenticatedUser->getAuthIdentifier();
+        $nameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : 'name';
+        $authenticatedUserName = Schema::hasColumn('users', $nameColumn)
+            ? (string) $authenticatedUser->getAttribute($nameColumn)
+            : null;
+        $payload['user_id'] = $authenticatedUserId;
+        $payload['user_name'] = $authenticatedUserName;
+
         $inventoryItem = $this->inventoryItemForSnapshot($payload);
         $payload['item_id'] = $inventoryItem->id;
         $requestNo = 'RR-'.now()->format('YmdHis');
@@ -27,12 +45,73 @@ class RestockRequestController extends Controller
             $values['minimum_stock_at_request'] = $inventoryItem->minimum_stock;
         }
 
-        $id = DB::table('restock_requests')->insertGetId($values);
-        $record = $this->findRequest($id);
+        $record = DB::transaction(function () use ($values, $requestNo, $authenticatedUserId, $authenticatedUserName): object {
+            $id = DB::table('restock_requests')->insertGetId($values);
+            $savedRequest = $this->findRequest($id);
 
-        $this->recordAudit($payload['user_id'] ?? null, $payload['user_name'] ?? null, 'Created', "Created restock request {$requestNo}");
+            $this->recordAudit($authenticatedUserId, $authenticatedUserName, 'Created', "Created restock request {$requestNo}");
+            $this->notifyActiveRestockReviewers($savedRequest, $authenticatedUserName);
+
+            return $savedRequest;
+        });
 
         return response()->json($record, 201);
+    }
+
+    private function storeBatch(Request $request): JsonResponse
+    {
+        $payload = $request->validate([
+            'requests' => ['required', 'array', 'min:1'],
+            'requests.*' => ['required', 'array'],
+            'requests.*.item_id' => ['required', 'integer', 'distinct', Rule::exists('inventory_items', 'id')],
+            'requests.*.material_name' => ['nullable', 'string', 'max:255'],
+            'requests.*.category' => ['nullable', 'string', 'max:255'],
+            'requests.*.current_quantity' => ['nullable', 'numeric', 'min:0'],
+            'requests.*.minimum_stock' => ['nullable', 'numeric', 'min:0'],
+            'requests.*.requested_quantity' => ['required', 'numeric', 'min:0.01'],
+            'requests.*.priority' => ['nullable', 'string', 'max:50'],
+            'requests.*.reason' => ['required', 'string'],
+            'requests.*.notes' => ['nullable', 'string'],
+        ]);
+
+        $authenticatedUser = $request->user();
+        abort_unless($authenticatedUser instanceof User, 401, 'Authentication is required.');
+        $authenticatedUserId = (int) $authenticatedUser->getAuthIdentifier();
+        $nameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : 'name';
+        $authenticatedUserName = Schema::hasColumn('users', $nameColumn)
+            ? (string) $authenticatedUser->getAttribute($nameColumn)
+            : null;
+
+        $records = DB::transaction(function () use ($payload, $authenticatedUserId, $authenticatedUserName): array {
+            $createdRequests = [];
+
+            foreach ($payload['requests'] as $requestPayload) {
+                $requestPayload['user_id'] = $authenticatedUserId;
+                $requestPayload['user_name'] = $authenticatedUserName;
+
+                $inventoryItem = $this->inventoryItemForSnapshot($requestPayload);
+                $requestPayload['item_id'] = $inventoryItem->id;
+                $requestNo = 'RR-'.now()->format('YmdHis').'-'.strtoupper(Str::random(6));
+                $values = $this->values($requestPayload, $requestNo, true);
+
+                if (Schema::hasColumn('restock_requests', 'current_quantity_at_request')) {
+                    $values['current_quantity_at_request'] = $inventoryItem->on_hand;
+                }
+                if (Schema::hasColumn('restock_requests', 'minimum_stock_at_request')) {
+                    $values['minimum_stock_at_request'] = $inventoryItem->minimum_stock;
+                }
+
+                $id = DB::table('restock_requests')->insertGetId($values);
+                $savedRequest = $this->findRequest($id);
+                $this->recordAudit($authenticatedUserId, $authenticatedUserName, 'Created', "Created restock request {$requestNo}");
+                $this->notifyActiveRestockReviewers($savedRequest, $authenticatedUserName);
+                $createdRequests[] = $savedRequest;
+            }
+
+            return $createdRequests;
+        });
+
+        return response()->json(['requests' => $records], 201);
     }
 
     public function update(Request $request, int $id): JsonResponse
@@ -106,17 +185,21 @@ class RestockRequestController extends Controller
             $updatedBalance = $this->applyDeliveredRestock($current, $payload, $receivedQuantity);
 
             $values = ['status' => 'Completed'];
-            if (Schema::hasColumn('restock_requests', 'updated_at')) $values['updated_at'] = now();
-            if (Schema::hasColumn('restock_requests', 'current_quantity')) $values['current_quantity'] = $updatedBalance;
+            if (Schema::hasColumn('restock_requests', 'updated_at')) {
+                $values['updated_at'] = now();
+            }
+            if (Schema::hasColumn('restock_requests', 'current_quantity')) {
+                $values['current_quantity'] = $updatedBalance;
+            }
             if (Schema::hasColumn('restock_requests', 'review_notes')) {
                 $reference = trim((string) ($payload['delivery_reference'] ?? ''));
                 $notes = trim((string) ($payload['delivery_notes'] ?? ''));
-                $values['review_notes'] = trim(($current->review_notes ? "{$current->review_notes}\n" : '')."Delivery confirmed".($reference ? " ({$reference})" : '').($notes ? ": {$notes}" : "."));
+                $values['review_notes'] = trim(($current->review_notes ? "{$current->review_notes}\n" : '').'Delivery confirmed'.($reference ? " ({$reference})" : '').($notes ? ": {$notes}" : '.'));
             }
 
             DB::table('restock_requests')->where('id', $id)->update($values);
             $record = $this->findRequest($id);
-            $this->recordAudit($payload['user_id'] ?? null, $payload['user_name'] ?? null, 'Completed', "Confirmed delivery for restock request {$record->request_no}");
+            $this->recordAudit($payload['user_id'] ?? null, $payload['user_name'] ?? null, 'Completed', "Confirmed delivery for restock request {$record->request_no}", true);
 
             return $record;
         }));
@@ -172,23 +255,56 @@ class RestockRequestController extends Controller
             'status' => 'Pending',
         ];
 
-        if (Schema::hasColumn('restock_requests', 'updated_at')) $values['updated_at'] = now();
-        if ($requestNo && Schema::hasColumn('restock_requests', 'request_no')) $values['request_no'] = $requestNo;
-        if (Schema::hasColumn('restock_requests', 'item_id')) $values['item_id'] = $payload['item_id'] ?? null;
-        if (Schema::hasColumn('restock_requests', 'material_name')) $values['material_name'] = $payload['material_name'] ?? null;
-        if (Schema::hasColumn('restock_requests', 'category')) $values['category'] = $payload['category'] ?? null;
-        if (Schema::hasColumn('restock_requests', 'current_quantity')) $values['current_quantity'] = $payload['current_quantity'] ?? 0;
-        if (Schema::hasColumn('restock_requests', 'minimum_stock')) $values['minimum_stock'] = $payload['minimum_stock'] ?? 0;
-        if (Schema::hasColumn('restock_requests', 'requested_quantity')) $values['requested_quantity'] = $payload['requested_quantity'];
-        if (Schema::hasColumn('restock_requests', 'quantity')) $values['quantity'] = $payload['requested_quantity'];
-        if (Schema::hasColumn('restock_requests', 'priority')) $values['priority'] = strtolower($payload['priority'] ?? 'normal');
-        if (Schema::hasColumn('restock_requests', 'reason')) $values['reason'] = $payload['reason'];
-        if (Schema::hasColumn('restock_requests', 'notes')) $values['notes'] = $payload['notes'] ?? null;
+        if (Schema::hasColumn('restock_requests', 'updated_at')) {
+            $values['updated_at'] = now();
+        }
+        if ($requestNo && Schema::hasColumn('restock_requests', 'request_no')) {
+            $values['request_no'] = $requestNo;
+        }
+        $itemReferenceColumn = Schema::hasColumn('restock_requests', 'item_id')
+            ? 'item_id'
+            : (Schema::hasColumn('restock_requests', 'inventory_item_id') ? 'inventory_item_id' : null);
+        if ($itemReferenceColumn !== null) {
+            $values[$itemReferenceColumn] = $payload['item_id'] ?? null;
+        }
+        if (Schema::hasColumn('restock_requests', 'material_name')) {
+            $values['material_name'] = $payload['material_name'] ?? null;
+        }
+        if (Schema::hasColumn('restock_requests', 'category')) {
+            $values['category'] = $payload['category'] ?? null;
+        }
+        if (Schema::hasColumn('restock_requests', 'current_quantity')) {
+            $values['current_quantity'] = $payload['current_quantity'] ?? 0;
+        }
+        if (Schema::hasColumn('restock_requests', 'minimum_stock')) {
+            $values['minimum_stock'] = $payload['minimum_stock'] ?? 0;
+        }
+        if (Schema::hasColumn('restock_requests', 'requested_quantity')) {
+            $values['requested_quantity'] = $payload['requested_quantity'];
+        }
+        if (Schema::hasColumn('restock_requests', 'quantity')) {
+            $values['quantity'] = $payload['requested_quantity'];
+        }
+        if (Schema::hasColumn('restock_requests', 'priority')) {
+            $values['priority'] = strtolower($payload['priority'] ?? 'normal');
+        }
+        if (Schema::hasColumn('restock_requests', 'reason')) {
+            $values['reason'] = $payload['reason'];
+        }
+        if (Schema::hasColumn('restock_requests', 'notes')) {
+            $values['notes'] = $payload['notes'] ?? null;
+        }
 
         if ($creating) {
-            if (Schema::hasColumn('restock_requests', 'requested_by')) $values['requested_by'] = $this->resolveUserId($payload['user_id'] ?? null, $payload['user_name'] ?? null);
-            if (Schema::hasColumn('restock_requests', 'requested_at')) $values['requested_at'] = now();
-            if (Schema::hasColumn('restock_requests', 'created_at')) $values['created_at'] = now();
+            if (Schema::hasColumn('restock_requests', 'requested_by')) {
+                $values['requested_by'] = $this->resolveUserId($payload['user_id'] ?? null, $payload['user_name'] ?? null);
+            }
+            if (Schema::hasColumn('restock_requests', 'requested_at')) {
+                $values['requested_at'] = now();
+            }
+            if (Schema::hasColumn('restock_requests', 'created_at')) {
+                $values['created_at'] = now();
+            }
         }
 
         return $values;
@@ -202,10 +318,18 @@ class RestockRequestController extends Controller
             abort_if(($current->status ?? '') !== 'Pending', 422, 'Only pending restock requests can be updated.');
 
             $values = ['status' => $status];
-            if (Schema::hasColumn('restock_requests', 'updated_at')) $values['updated_at'] = now();
-            if (Schema::hasColumn('restock_requests', 'reviewed_by')) $values['reviewed_by'] = $this->resolveUserId($payload['user_id'] ?? null, $payload['user_name'] ?? null);
-            if (Schema::hasColumn('restock_requests', 'reviewed_at')) $values['reviewed_at'] = now();
-            if (Schema::hasColumn('restock_requests', 'review_notes')) $values['review_notes'] = $payload['review_notes'] ?? null;
+            if (Schema::hasColumn('restock_requests', 'updated_at')) {
+                $values['updated_at'] = now();
+            }
+            if (Schema::hasColumn('restock_requests', 'reviewed_by')) {
+                $values['reviewed_by'] = $this->resolveUserId($payload['user_id'] ?? null, $payload['user_name'] ?? null);
+            }
+            if (Schema::hasColumn('restock_requests', 'reviewed_at')) {
+                $values['reviewed_at'] = now();
+            }
+            if (Schema::hasColumn('restock_requests', 'review_notes')) {
+                $values['review_notes'] = $payload['review_notes'] ?? null;
+            }
 
             DB::table('restock_requests')->where('id', $id)->update($values);
             $record = $this->findRequest($id);
@@ -229,6 +353,60 @@ class RestockRequestController extends Controller
 
             return $record;
         });
+    }
+
+    private function notifyActiveRestockReviewers(object $record, ?string $requesterName): void
+    {
+        $requestNo = (string) ($record->request_no ?? $record->id);
+        $materialName = (string) ($record->material_name ?? $record->inventory_item_name ?? 'Unknown material');
+        $requestedQuantity = (float) ($record->requested_quantity ?? $record->quantity ?? 0);
+        $submittedAt = $record->requested_at ?? $record->created_at ?? null;
+        $notificationData = [
+            'title' => 'New Restock Request',
+            'restock_request_id' => (int) $record->id,
+            'request_id' => $requestNo,
+            'material_name' => $materialName,
+            'requested_quantity' => $requestedQuantity,
+            'requester_name' => $requesterName,
+            'status' => 'Pending',
+            'message' => 'A new restock request is awaiting review.',
+            'submitted_at' => $submittedAt === null ? null : (string) $submittedAt,
+        ];
+
+        foreach ($this->activeRestockReviewers() as $reviewer) {
+            $reviewer->notify(new RestockRequestSubmitted($notificationData));
+        }
+    }
+
+    /** @return Collection<int, User> */
+    private function activeRestockReviewers(): Collection
+    {
+        if (! Schema::hasTable('users')) {
+            return new Collection;
+        }
+
+        $activeColumn = Schema::hasColumn('users', 'is_active')
+            ? 'is_active'
+            : (Schema::hasColumn('users', 'active') ? 'active' : null);
+        if ($activeColumn === null) {
+            return new Collection;
+        }
+
+        $reviewerQuery = DB::table('users as users');
+        if (Schema::hasColumn('users', 'role_id') && Schema::hasTable('roles') && Schema::hasColumn('roles', 'code')) {
+            $reviewerQuery->join('roles', 'roles.id', '=', 'users.role_id')
+                ->where('roles.code', 'manager_admin');
+        } elseif (Schema::hasColumn('users', 'role')) {
+            $reviewerQuery->where('users.role', 'manager_admin');
+        } else {
+            return new Collection;
+        }
+
+        $reviewerIds = $reviewerQuery
+            ->where("users.{$activeColumn}", true)
+            ->pluck('users.id');
+
+        return User::query()->whereKey($reviewerIds)->get();
     }
 
     private function applyDeliveredRestock(object $request, array $payload, float $quantity): float
@@ -301,6 +479,7 @@ class RestockRequestController extends Controller
             ];
 
             DB::table('stock_transactions')->insert($values);
+
             return;
         }
 
@@ -337,14 +516,18 @@ class RestockRequestController extends Controller
     {
         $query = DB::table('restock_requests');
 
-        if (Schema::hasColumn('restock_requests', 'item_id') && Schema::hasTable('inventory_items')) {
+        $itemReferenceColumn = Schema::hasColumn('restock_requests', 'item_id')
+            ? 'item_id'
+            : (Schema::hasColumn('restock_requests', 'inventory_item_id') ? 'inventory_item_id' : null);
+
+        if ($itemReferenceColumn !== null && Schema::hasTable('inventory_items')) {
             $itemName = Schema::hasColumn('inventory_items', 'item_name') ? 'item_name' : 'name';
             $categoryName = Schema::hasTable('inventory_categories') && Schema::hasColumn('inventory_categories', 'label')
                 ? 'inventory_categories.label'
                 : 'null';
 
             $query
-                ->leftJoin('inventory_items', 'inventory_items.id', '=', 'restock_requests.item_id')
+                ->leftJoin('inventory_items', 'inventory_items.id', '=', "restock_requests.{$itemReferenceColumn}")
                 ->when(Schema::hasTable('inventory_categories') && Schema::hasColumn('inventory_items', 'category_id'), function ($query) {
                     $query->leftJoin('inventory_categories', 'inventory_categories.id', '=', 'inventory_items.category_id');
                 })
@@ -354,25 +537,51 @@ class RestockRequestController extends Controller
         return $query->where('restock_requests.id', $id)->first();
     }
 
-    private function recordAudit(?int $userId, ?string $userName, string $action, string $description): void
+    private function recordAudit(?int $userId, ?string $userName, string $action, string $description, bool $required = false): void
     {
-        if (! Schema::hasTable('audit_logs')) return;
+        if (! Schema::hasTable('audit_logs')) {
+            if ($required) {
+                throw new \RuntimeException('Unable to record the required restock delivery audit entry.');
+            }
+
+            return;
+        }
 
         $userId = $this->resolveUserId($userId, $userName);
         $values = ['module' => 'Inventory', 'action' => $action];
 
-        if (Schema::hasColumn('audit_logs', 'user_id')) $values['user_id'] = $userId;
-        if (Schema::hasColumn('audit_logs', 'user_name')) $values['user_name'] = $userName;
-        if (Schema::hasColumn('audit_logs', 'details')) $values['details'] = $description;
-        if (Schema::hasColumn('audit_logs', 'description')) $values['description'] = $description;
-        if (Schema::hasColumn('audit_logs', 'status')) $values['status'] = 'Completed';
-        if (Schema::hasColumn('audit_logs', 'created_at')) $values['created_at'] = now();
-        if (Schema::hasColumn('audit_logs', 'updated_at')) $values['updated_at'] = now();
-        if (Schema::hasColumn('audit_logs', 'logged_at')) $values['logged_at'] = now();
+        if (Schema::hasColumn('audit_logs', 'user_id')) {
+            $values['user_id'] = $userId;
+        }
+        if (Schema::hasColumn('audit_logs', 'user_name')) {
+            $values['user_name'] = $userName;
+        }
+        if (Schema::hasColumn('audit_logs', 'details')) {
+            $values['details'] = $description;
+        }
+        if (Schema::hasColumn('audit_logs', 'description')) {
+            $values['description'] = $description;
+        }
+        if (Schema::hasColumn('audit_logs', 'status')) {
+            $values['status'] = 'Completed';
+        }
+        if (Schema::hasColumn('audit_logs', 'created_at')) {
+            $values['created_at'] = now();
+        }
+        if (Schema::hasColumn('audit_logs', 'updated_at')) {
+            $values['updated_at'] = now();
+        }
+        if (Schema::hasColumn('audit_logs', 'logged_at')) {
+            $values['logged_at'] = now();
+        }
 
         try {
             DB::table('audit_logs')->insert($values);
-        } catch (\Throwable) {
+        } catch (\Throwable $exception) {
+            if ($required) {
+                throw $exception;
+            }
+
             // Audit logging should never block restock request saves.
         }
     }
@@ -391,7 +600,9 @@ class RestockRequestController extends Controller
             $nameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : (Schema::hasColumn('users', 'name') ? 'name' : null);
             if ($nameColumn) {
                 $matched = DB::table('users')->where($nameColumn, $userName)->value('id');
-                if ($matched) return (int) $matched;
+                if ($matched) {
+                    return (int) $matched;
+                }
             }
         }
 

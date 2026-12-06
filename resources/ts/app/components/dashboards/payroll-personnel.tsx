@@ -1,4 +1,4 @@
-import { useState, useEffect, type Dispatch, type SetStateAction } from "react";
+import { useState, useEffect, useMemo, type Dispatch, type SetStateAction } from "react";
 import { DarbcoLayout } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 import { Input } from "../ui/input";
@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Textarea } from "../ui/textarea";
-import { DateInput } from "../ui/date-input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import {
   LayoutDashboard, Wallet, Calculator, FileText, History, Plus, Search, Eye, Edit,
   Send, ChevronLeft, ChevronRight, ChevronDown, ChevronUp, Printer, Download, Save, X, Loader2,
@@ -18,23 +18,67 @@ import { User } from "../types";
 import { toast } from "sonner";
 import { jsPDF } from "jspdf";
 import { useAppData } from "../../lib/app-data-context";
-import { createPayrollSlip, fetchPayrollSlipStatistics, submitPayrollSlip, updatePayrollSlip, type PayrollSlipStatistics } from "../../lib/api";
+import {
+  createPayrollSlip,
+  fetchAppData,
+  fetchAllPayrollProductionSources,
+  fetchPayrollProductionAvailability,
+  fetchPayrollSlip,
+  fetchPayrollSlipStatistics,
+  fetchPayrollPricingPreview,
+  submitPayrollSlip,
+  updatePayrollSlip,
+  type AppNotification,
+  type PayrollProductionAvailabilityRow,
+  type PayrollSlipStatistics,
+} from "../../lib/api";
+import { getAwaitingPreparationBeneficiaryCount } from "../../lib/payroll-preparation-count";
+import { getPayrollManagementSlipDisplay } from "../../lib/payroll-management-display";
 import { currentPayrollPeriodLabel, databaseDateKey, formatDatabaseDateTime, formatSystemDate, formatSystemDateTime, todaySystemDate } from "../../lib/date-time";
 import { usePersistentState } from "../../lib/use-persistent-state";
+import { getPayrollPersonnelSubmittedStatusDisplay, getPayrollWorkflowStatusDisplay } from "../../lib/payroll-personnel-status-display";
+import { isPayrollSourceAvailableForSlip } from "../../lib/payroll-source-allocation";
+import { PayrollPricingSnapshotDetails } from "../payroll-pricing-snapshot-details";
+import {
+  getPayrollCorrectionSectionId,
+  PayrollCorrectionSectionNotice,
+  PayrollCorrectionSummary,
+  type PayrollCorrectionDiscrepancy,
+} from "../payroll-correction-navigation";
+import { PayrollPricingBreakdown, PayrollPricingSummary, usePayrollPricingPreview } from "../payroll-pricing-preview";
+import { buildPayrollPricingSummaryDisplay } from "../../lib/payroll-pricing-summary-display";
+import { formatExactPricingAmount, mapPayrollPricingSources } from "../../lib/payroll-pricing-snapshots";
+import { formatPayrollCurrencyAmount, formatPayrollPricingAmount, formatPayrollQuantity } from "../../lib/payroll-pricing-display";
+import {
+  getPayrollPersonnelNavigationTarget,
+  getPayrollPersonnelPageId,
+  getPayrollPersonnelSidebarActiveId,
+  getPayrollPersonnelTab,
+  isPayrollPersonnelPageId,
+} from "../../lib/payroll-personnel-navigation";
+import { filterPayrollPersonnelRecords, filterPayrollPersonnelTableRecords, filterPayrollPreparationAvailabilityRows, getPayrollPersonnelRecordTab, paginatePayrollPersonnelRecords } from "../../lib/payroll-personnel-records";
+import { navigateToReturnedPayrollSlip } from "../../lib/payroll-return-notification";
 
 interface Props { user: User; onLogout: () => void }
 
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { id: "work", label: "Prepare Beneficiary Payroll", icon: <Calculator className="h-4 w-4" /> },
-  { id: "beneficiary", label: "Beneficiary Payroll History", icon: <Wallet className="h-4 w-4" /> },
+  { id: "payroll-management", label: "Payroll Management", icon: <Calculator className="h-4 w-4" /> },
 ];
 
 export function PayrollPersonnelDashboard({ user, onLogout }: Props) {
   const { data } = useAppData();
   const [active, setActive] = usePersistentState("darbco.payrollPersonnel.active", "dashboard");
   const [prepareSignal, setPrepareSignal] = useState(0);
+  const [prepareTarget, setPrepareTarget] = useState<PayrollPreparationSelection | null>(null);
+  const [openPayrollSignal, setOpenPayrollSignal] = useState(0);
+  const [openPayrollRequest, setOpenPayrollRequest] = useState<PayrollOpenRequest | null>(null);
   const [payrollRecords, setPayrollRecords] = useState<PayrollRecord[]>([]);
+  const [selectedPayrollPeriod, setSelectedPayrollPeriod] = useState(currentPayrollPeriodLabel());
+  const [availabilityRows, setAvailabilityRows] = useState<PayrollProductionAvailabilityRow[] | null>(null);
+  const [availabilityLoading, setAvailabilityLoading] = useState(false);
+  const [availabilityError, setAvailabilityError] = useState("");
+  const [availabilityReloadKey, setAvailabilityReloadKey] = useState(0);
   const beneficiaries = uniqueBeneficiaries((data?.beneficiaries ?? []).map(mapBeneficiary));
   const productionRecords = (data?.productionRecords ?? []).map(mapProductionRecord);
   const creditTransactions = (data?.creditTransactions ?? []).map(mapCreditTransaction);
@@ -43,27 +87,201 @@ export function PayrollPersonnelDashboard({ user, onLogout }: Props) {
     setPayrollRecords((data?.payrollSlips ?? []).map(mapPayrollSlip));
   }, [data?.payrollSlips]);
 
-  const openPreparePayroll = () => {
+  useEffect(() => {
+    const abortController = new AbortController();
+    let active = true;
+    setAvailabilityRows(null);
+    setAvailabilityLoading(true);
+    setAvailabilityError("");
+
+    fetchPayrollProductionAvailability(selectedPayrollPeriod, abortController.signal)
+      .then((response) => {
+        if (!active) return;
+        if (!Array.isArray(response.data)) {
+          throw new Error("The production availability response was incomplete.");
+        }
+        setAvailabilityRows(response.data);
+      })
+      .catch((error: unknown) => {
+        if (!active || abortController.signal.aborted) return;
+        setAvailabilityError(error instanceof Error ? error.message : "Unable to load available production records.");
+      })
+      .finally(() => {
+        if (active) setAvailabilityLoading(false);
+      });
+
+    return () => {
+      active = false;
+      abortController.abort();
+    };
+  }, [selectedPayrollPeriod, availabilityReloadKey]);
+
+  const openPreparePayroll = (selection: PayrollPreparationSelection | null = null) => {
+    setPrepareTarget(selection);
     setPrepareSignal((current) => current + 1);
     setActive("work");
   };
+
+  const openExistingPayroll = async (slipId: number, action: "edit" | "view"): Promise<boolean> => {
+    try {
+      const record = mapPayrollSlip(await fetchPayrollSlip(slipId));
+      const safeAction = action === "edit"
+        && ((record.validationStatus === "Draft" && record.approvalStatus !== "Approved")
+          || record.validationStatus === "Returned for Correction")
+        ? "edit"
+        : "view";
+      const recordTab = getPayrollPersonnelRecordTab(record);
+      const mode = recordTab === "history"
+        ? "history"
+        : recordTab === "submitted" || recordTab === "returned" ? recordTab : "work";
+
+      setPayrollRecords((current) => [record, ...current.filter((item) => item.id !== record.id)]);
+      setOpenPayrollRequest({ mode, action: safeAction, record });
+      setOpenPayrollSignal((current) => current + 1);
+      setActive(mode === "history" ? "beneficiary" : mode);
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to open the saved payroll slip.");
+      return false;
+    }
+  };
+
+  const openReturnedPayrollNotification = (notification: AppNotification): Promise<boolean> => (
+    navigateToReturnedPayrollSlip(notification, (slipId) => openExistingPayroll(slipId, "edit"))
+  );
+
+  useEffect(() => {
+    if (!isPayrollPersonnelPageId(active) || !data) return;
+
+    let isCurrent = true;
+    let isRefreshing = false;
+    const refreshPayrollSlips = async () => {
+      if (!isCurrent || isRefreshing || document.visibilityState === "hidden") return;
+
+      isRefreshing = true;
+      try {
+        const latestData = await fetchAppData("payroll_personnel");
+        if (isCurrent) {
+          setPayrollRecords((latestData.payrollSlips ?? []).map(mapPayrollSlip));
+        }
+      } catch {
+        // Keep the latest successful payroll list visible if a read-only refresh fails.
+      } finally {
+        isRefreshing = false;
+      }
+    };
+
+    void refreshPayrollSlips();
+    const intervalId = window.setInterval(() => void refreshPayrollSlips(), 30_000);
+    window.addEventListener("focus", refreshPayrollSlips);
+    document.addEventListener("visibilitychange", refreshPayrollSlips);
+
+    return () => {
+      isCurrent = false;
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", refreshPayrollSlips);
+      document.removeEventListener("visibilitychange", refreshPayrollSlips);
+    };
+  }, [active, data]);
+
+  const supportedPeriods = Array.from(new Set([
+    currentPayrollPeriodLabel(),
+    ...payrollRecords.map((record) => record.period).filter(Boolean),
+  ]));
 
   return (
     <DarbcoLayout
       user={user}
       onLogout={onLogout}
       navItems={NAV}
-      active={active}
-      onChange={(id) => id === "work" ? openPreparePayroll() : setActive(id)}
+      active={getPayrollPersonnelSidebarActiveId(active)}
+      onChange={(id) => setActive(getPayrollPersonnelNavigationTarget(id))}
+      onNotificationNavigate={openReturnedPayrollNotification}
     >
-      {active === "dashboard" && <Dashboard onNavigate={setActive} onPrepare={openPreparePayroll} />}
-      {active === "work" && <BeneficiaryPayroll mode="work" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={prepareSignal} />}
-      {active === "beneficiary" && <BeneficiaryPayroll mode="history" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={0} />}
+      {active === "dashboard" && (
+        <Dashboard
+          onNavigate={setActive}
+          selectedPeriod={selectedPayrollPeriod}
+          onPeriodChange={setSelectedPayrollPeriod}
+          supportedPeriods={supportedPeriods}
+          availabilityRows={availabilityRows}
+          availabilityLoading={availabilityLoading}
+          availabilityError={availabilityError}
+          onRefreshAvailability={() => setAvailabilityReloadKey((current) => current + 1)}
+        />
+      )}
+      {isPayrollPersonnelPageId(active) && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="flex items-center gap-2"><Calculator className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+            <p className="text-muted-foreground text-sm">Prepare payrolls, address returned corrections, and view payroll history.</p>
+          </div>
+          <Tabs value={getPayrollPersonnelTab(active)} onValueChange={(tab) => setActive(getPayrollPersonnelPageId(tab))}>
+            <TabsList className="grid w-full grid-cols-1 items-stretch gap-2 rounded-none bg-transparent p-0 sm:grid-cols-2 xl:grid-cols-4">
+              <TabsTrigger
+                value="prepare"
+                className="h-auto min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white"
+              >
+                Prepare Payroll
+              </TabsTrigger>
+              <TabsTrigger
+                value="submitted"
+                className="h-auto min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white"
+              >
+                Submitted Payrolls
+                {filterPayrollPersonnelRecords(payrollRecords, "submitted").length > 0 && (
+                  <Badge className="border-transparent bg-sky-100 px-1.5 py-0 text-[11px] text-sky-800 data-[state=active]:bg-white/20 data-[state=active]:text-white">
+                    {filterPayrollPersonnelRecords(payrollRecords, "submitted").length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger
+                value="returned"
+                className="h-auto min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white"
+              >
+                Returned Payrolls
+                {filterPayrollPersonnelRecords(payrollRecords, "returned").length > 0 && (
+                  <Badge className="border-transparent bg-amber-100 px-1.5 py-0 text-[11px] text-amber-800 data-[state=active]:bg-white/20 data-[state=active]:text-white">
+                    {filterPayrollPersonnelRecords(payrollRecords, "returned").length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+              <TabsTrigger
+                value="history"
+                className="h-auto min-h-10 w-full min-w-0 gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white"
+              >
+                Payroll History
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="prepare" forceMount className="mt-3 data-[state=inactive]:hidden">
+              <BeneficiaryPayroll mode="work" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={prepareSignal} prepareTarget={prepareTarget} openPayrollSignal={openPayrollSignal} openPayrollRequest={openPayrollRequest} showPageHeader={false} selectedPayrollPeriod={selectedPayrollPeriod} supportedPayrollPeriods={supportedPeriods} availabilityRows={availabilityRows} availabilityLoading={availabilityLoading} availabilityError={availabilityError} onPayrollPeriodChange={setSelectedPayrollPeriod} onRefreshAvailability={() => setAvailabilityReloadKey((current) => current + 1)} onPrepareEligibleBeneficiary={openPreparePayroll} onOpenPayroll={(slipId, action) => void openExistingPayroll(slipId, action)} />
+            </TabsContent>
+            <TabsContent value="submitted" forceMount className="mt-3 data-[state=inactive]:hidden">
+              <BeneficiaryPayroll mode="submitted" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={0} prepareTarget={null} openPayrollSignal={openPayrollSignal} openPayrollRequest={openPayrollRequest} showPageHeader={false} onOpenPayroll={(slipId, action) => void openExistingPayroll(slipId, action)} />
+            </TabsContent>
+            <TabsContent value="returned" forceMount className="mt-3 data-[state=inactive]:hidden">
+              <BeneficiaryPayroll mode="returned" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={0} prepareTarget={null} openPayrollSignal={openPayrollSignal} openPayrollRequest={openPayrollRequest} showPageHeader={false} onRefreshAvailability={() => setAvailabilityReloadKey((current) => current + 1)} onOpenPayroll={(slipId, action) => void openExistingPayroll(slipId, action)} />
+            </TabsContent>
+            <TabsContent value="history" forceMount className="mt-3 data-[state=inactive]:hidden">
+              <BeneficiaryPayroll mode="history" user={user} beneficiaries={beneficiaries} productionRecords={productionRecords} creditTransactions={creditTransactions} payrollRecords={payrollRecords} setPayrollRecords={setPayrollRecords} prepareSignal={0} prepareTarget={null} openPayrollSignal={openPayrollSignal} openPayrollRequest={openPayrollRequest} showPageHeader={false} />
+            </TabsContent>
+          </Tabs>
+        </div>
+      )}
     </DarbcoLayout>
   );
 }
 
-function Dashboard({ onNavigate, onPrepare }: { onNavigate: (id: string) => void; onPrepare: () => void }) {
+function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriods, availabilityRows, availabilityLoading, availabilityError, onRefreshAvailability }: {
+  onNavigate: (id: string) => void;
+  selectedPeriod: string;
+  onPeriodChange: (period: string) => void;
+  supportedPeriods: string[];
+  availabilityRows: PayrollProductionAvailabilityRow[] | null;
+  availabilityLoading: boolean;
+  availabilityError: string;
+  onRefreshAvailability: () => void;
+}) {
   const [statistics, setStatistics] = useState<PayrollSlipStatistics | null>(null);
 
   useEffect(() => {
@@ -101,87 +319,82 @@ function Dashboard({ onNavigate, onPrepare }: { onNavigate: (id: string) => void
     };
   }, []);
 
+  const availabilitySummaryState = availabilityError
+    ? "error"
+    : availabilityLoading || !availabilityRows
+      ? "loading"
+      : "ready";
+  const awaitingPreparationCount = getAwaitingPreparationBeneficiaryCount(
+    availabilityRows,
+    availabilitySummaryState,
+  );
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <h1 className="flex items-center gap-2">
           <LayoutDashboard className="h-6 w-6 text-emerald-700" />Payroll Dashboard
         </h1>
-        <div className="text-muted-foreground">{formatSystemDate()}</div>
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <span className="text-sm text-muted-foreground">{formatSystemDate()}</span>
+          <Select value={selectedPeriod} onValueChange={onPeriodChange}>
+            <SelectTrigger aria-label="Payroll period for awaiting preparation" className="h-9 w-full sm:w-52">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {supportedPeriods.map((period) => (
+                <SelectItem key={period} value={period}>{period}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button type="button" variant="outline" size="sm" className="h-9" onClick={onRefreshAvailability} disabled={availabilityLoading}>
+            {availabilityLoading ? "Refreshing…" : "Refresh"}
+          </Button>
+          <Button type="button" variant="outline" className="h-9 border-emerald-200 text-emerald-700 hover:bg-emerald-50" onClick={() => onNavigate("work")}>
+            Go to Payroll Management
+          </Button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard
-          label="Pending Payroll"
-          value={statistics ? String(statistics.pending) : "—"}
-          subtext="Awaiting preparation"
+          label="Awaiting Preparation"
+          value={awaitingPreparationCount === null ? "—" : String(awaitingPreparationCount)}
+          subtext={availabilitySummaryState === "loading"
+            ? "Loading selected period…"
+            : availabilitySummaryState === "error"
+              ? "Selected period unavailable"
+              : `Eligible beneficiaries · ${selectedPeriod}`}
           color="amber"
-          onClick={() => onNavigate("beneficiary")}
+        />
+        <KpiCard
+          label="Draft Payroll"
+          value={statistics ? String(statistics.pending) : "—"}
+          subtext="Saved draft slips · all periods"
+          color="violet"
         />
         <KpiCard
           label="For Validation"
           value={statistics ? String(statistics.for_validation) : "—"}
-          subtext="Submitted to Finance"
+          subtext="Submitted to Finance · all periods"
           color="violet"
-          onClick={() => onNavigate("beneficiary")}
         />
         <KpiCard
           label="Approved Payroll"
           value={statistics ? String(statistics.approved) : "—"}
-          subtext="Ready for release"
+          subtext="Ready for release · all periods"
           color="emerald"
-          onClick={() => onNavigate("beneficiary")}
         />
       </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Quick Actions</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <Button
-              className="h-20 bg-emerald-600 hover:bg-emerald-700 justify-start"
-              onClick={onPrepare}
-            >
-              <div className="flex items-center gap-3">
-                <div className="h-12 w-12 rounded-full bg-white/20 flex items-center justify-center">
-                  <Plus className="h-6 w-6" />
-                </div>
-                <div className="text-left">
-                  <div className="font-semibold">Prepare Beneficiary Payroll</div>
-                  <div className="text-xs opacity-90">Calculate earnings and deductions</div>
-                </div>
-              </div>
-            </Button>
-            <Button
-              variant="outline"
-              className="h-20 justify-start border-emerald-200 hover:bg-emerald-50"
-              onClick={() => onNavigate("beneficiary")}
-            >
-              <div className="flex items-center gap-3">
-                <div className="h-12 w-12 rounded-full bg-emerald-100 flex items-center justify-center">
-                  <History className="h-6 w-6 text-emerald-700" />
-                </div>
-                <div className="text-left">
-                  <div className="font-semibold text-emerald-700">View Beneficiary Payroll History</div>
-                  <div className="text-xs text-muted-foreground">Access all payroll history</div>
-                </div>
-              </div>
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
     </div>
   );
 }
-
-function KpiCard({ label, value, subtext, color, onClick }: any) {
+function KpiCard({ label, value, subtext, color }: any) {
   const bgColor = color === "emerald" ? "bg-emerald-100" : color === "amber" ? "bg-amber-100" : "bg-violet-100";
   const textColor = color === "emerald" ? "text-emerald-700" : color === "amber" ? "text-amber-700" : "text-violet-700";
 
   return (
-    <Card className="cursor-pointer hover:shadow-md transition-shadow" onClick={onClick}>
+    <Card>
       <CardContent className="p-5">
         <div className="text-muted-foreground text-xs mb-1">{label}</div>
         <div className={`break-words text-2xl font-bold sm:text-3xl ${textColor}`}>{value}</div>
@@ -202,10 +415,19 @@ function CurrencyInput({ value, onChange, label }: { value: string; onChange: (v
         step="0.01"
         value={value}
         onChange={(event) => onChange(event.target.value)}
-        className="h-8 pl-7 text-right"
+        onWheel={(event) => event.currentTarget.blur()}
+        className="h-8 pl-7 text-right [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
       />
     </div>
   );
+}
+
+function formatExactAmount(value: string | null | undefined, currency: "PHP" | "USD"): string {
+  if (value == null || value === "") return "—";
+  const match = value.match(/^(\d+)(?:\.(\d+))?$/);
+  if (!match) return `${currency} ${value}`;
+  const whole = match[1].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${currency} ${whole}${match[2] ? `.${match[2]}` : ""}`;
 }
 
 type PayrollRecord = {
@@ -217,13 +439,17 @@ type PayrollRecord = {
   beneficiaryCode?: string;
   beneficiaryContactNumber?: string;
   beneficiaryAddress?: string;
+  payrollDate?: string;
   productionRecordId?: number;
   productionSources?: Array<{ sourceTable: string; id: number }>;
   harvestDate: string;
   totalBoxes: number;
   grossIncome: number;
+  grossAmountExact?: string | null;
   totalDeductions: number;
+  totalDeductionsExact?: string | null;
   netIncome: number;
+  netAmountExact?: string | null;
   validationStatus: string;
   approvalStatus: string;
   classABoxes?: number;
@@ -255,15 +481,39 @@ type PayrollRecord = {
   returnCategory?: string;
   returnReason?: string;
   returnRemarks?: string;
+  correctionDiscrepancies?: PayrollCorrectionDiscrepancy[];
   returnedByName?: string;
   returnedAt?: string;
+  returnedDate?: string;
+  submittedAt?: string;
   resubmittedAt?: string;
   resubmissionCount?: number;
+  pricingCalculationRuleId?: string | null;
+  exactGrossPhp?: string | null;
+  grossRoundingAdjustmentPhp?: string | null;
+  pricingSources?: Array<Record<string, unknown>>;
+  pricingMode?: "manager_usd" | "legacy_php";
+  sourceEligibilityFingerprint?: string;
+  managerPreviousBalance?: string;
+  managerLaborCost?: string;
+};
+
+type PayrollPreparationSelection = {
+  beneficiaryId: number;
+  beneficiaryName: string;
+  beneficiaryCode: string;
+  payrollPeriod: string;
+};
+
+type PayrollOpenRequest = {
+  mode: "work" | "submitted" | "returned" | "history";
+  action: "edit" | "view";
+  record: PayrollRecord;
 };
 
 type OtherAuthorizedDeductionItem = {
   type: string;
-  amount: number;
+  amount: number | string;
 };
 
 type BeneficiaryOption = { id: string; dbId: number; code: string; name: string; contactNumber?: string; address?: string };
@@ -314,13 +564,12 @@ function mapBeneficiary(row: any): BeneficiaryOption {
 }
 
 function uniqueBeneficiaries(rows: BeneficiaryOption[]) {
-  const byName = new Map<string, BeneficiaryOption>();
+  const byId = new Map<number, BeneficiaryOption>();
   rows.forEach((row) => {
-    const key = row.name.trim().toLowerCase();
-    if (!key) return;
-    byName.set(key, row);
+    if (!Number.isInteger(row.dbId) || row.dbId < 1) return;
+    byId.set(row.dbId, row);
   });
-  return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  return Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function formatBeneficiaryDisplayName(name: string) {
@@ -364,6 +613,9 @@ function mapPayrollSlip(row: any): PayrollRecord {
     beneficiaryCode: row.beneficiary_code ?? "",
     beneficiaryContactNumber: row.beneficiary_contact_number ?? row.contact_number ?? "",
     beneficiaryAddress: row.beneficiary_address ?? row.address ?? "",
+    payrollDate: row.payroll_date
+      ? databaseDateKey(row.payroll_date)
+      : row.created_at ? databaseDateKey(row.created_at) : "",
     productionRecordId: Number(row.production_record_id ?? row.production_box_record_id) || undefined,
     productionSources: Array.isArray(row.production_sources)
       ? row.production_sources.map((source: any) => ({ sourceTable: String(source.source_table ?? ""), id: Number(source.id) })).filter((source: { sourceTable: string; id: number }) => source.sourceTable && source.id > 0)
@@ -371,8 +623,11 @@ function mapPayrollSlip(row: any): PayrollRecord {
     harvestDate: row.harvest_date ? String(row.harvest_date).slice(0, 10) : databaseDateKey(row.created_at ?? todaySystemDate()),
     totalBoxes: Number(row.total_boxes ?? classABoxes + classBBoxes + specialBoxes),
     grossIncome: Number(row.gross_amount ?? row.gross_income ?? 0),
+    grossAmountExact: row.gross_amount == null && row.gross_income == null ? null : String(row.gross_amount ?? row.gross_income),
     totalDeductions: Number(row.total_deductions ?? 0),
+    totalDeductionsExact: row.total_deductions == null ? null : String(row.total_deductions),
     netIncome: Number(row.net_amount ?? row.net_income ?? 0),
+    netAmountExact: row.net_amount == null && row.net_income == null ? null : String(row.net_amount ?? row.net_income),
     validationStatus: row.validation_status ?? "Draft",
     approvalStatus: row.approval_status ?? "Pending Approval",
     classABoxes,
@@ -404,10 +659,35 @@ function mapPayrollSlip(row: any): PayrollRecord {
     returnCategory: row.return_category ?? "",
     returnReason: row.return_reason ?? "",
     returnRemarks: row.return_remarks ?? "",
+    correctionDiscrepancies: Array.isArray(row.correction_discrepancies)
+      ? row.correction_discrepancies
+        .filter((item: any) => item && typeof item.key === "string")
+        .map((item: any) => ({
+          key: item.key,
+          reason: typeof item.reason === "string" ? item.reason : "",
+          sourceRecords: Array.isArray(item.source_records)
+            ? item.source_records.filter((source: any) => source && typeof source.source_table === "string").map((source: any) => ({
+              sourceTable: source.source_table,
+              sourceRecordId: Number(source.source_record_id) || 0,
+              sourceReference: typeof source.source_reference === "string" ? source.source_reference : "Production record",
+              status: typeof source.status === "string" ? source.status : "",
+              sourceCorrectionReason: typeof source.source_correction_reason === "string" ? source.source_correction_reason : null,
+              correctedByName: typeof source.corrected_by_name === "string" ? source.corrected_by_name : null,
+            }))
+            : [],
+        }))
+      : [],
     returnedByName: row.returned_by_name ?? "",
     returnedAt: row.returned_at ? formatDatabaseDateTime(row.returned_at) : "",
+    returnedDate: row.returned_at ? formatSystemDate(databaseDateKey(row.returned_at), { month: "short" }) : "",
+    submittedAt: row.submitted_at ? formatSystemDate(databaseDateKey(row.submitted_at), { month: "short" }) : "",
     resubmittedAt: row.resubmitted_at ? formatDatabaseDateTime(row.resubmitted_at) : "",
     resubmissionCount: Number(row.resubmission_count ?? 0),
+    pricingCalculationRuleId: row.pricing_calculation_rule_id == null ? null : String(row.pricing_calculation_rule_id),
+    exactGrossPhp: row.exact_gross_php == null ? null : String(row.exact_gross_php),
+    grossRoundingAdjustmentPhp: row.gross_rounding_adjustment_php == null ? null : String(row.gross_rounding_adjustment_php),
+    pricingSources: Array.isArray(row.pricing_sources) ? row.pricing_sources : [],
+    pricingMode: row.pricing_calculation_rule_id ? "manager_usd" : "legacy_php",
   };
 }
 
@@ -475,7 +755,7 @@ function currentUserId(user: User) {
 }
 
 function payrollPayload(record: PayrollRecord, user: User) {
-  return {
+  const shared = {
     slip_no: record.slipNo,
     beneficiary_id: record.beneficiaryId ?? 0,
     beneficiary_name: record.beneficiary,
@@ -489,14 +769,38 @@ function payrollPayload(record: PayrollRecord, user: User) {
     class_a_boxes: record.classABoxes ?? 0,
     class_b_boxes: record.classBBoxes ?? 0,
     special_boxes: record.specialBoxes ?? 0,
-    class_a_price: record.classAPrice ?? 0,
-    class_b_price: record.classBPrice ?? 0,
     class_a_big_hands: record.classABigHands ?? 0,
     class_a_small_hands: record.classASmallHands ?? 0,
     class_a_cps: record.classACps ?? 0,
     class_b_big_hands: record.classBBigHands ?? 0,
     class_b_small_hands: record.classBSmallHands ?? 0,
     class_b_cps: record.classBCps ?? 0,
+    previous_balance: record.previousBalance ?? 0,
+    labor_cost: record.laborCost ?? 0,
+    validation_status: record.validationStatus,
+    approval_status: record.approvalStatus,
+    user_id: currentUserId(user),
+    user_name: user.name,
+  };
+
+  if (record.pricingMode === "manager_usd") {
+    return {
+      ...shared,
+      pricing_mode: "manager_usd" as const,
+      source_eligibility_fingerprint: record.sourceEligibilityFingerprint,
+      previous_balance: record.managerPreviousBalance ?? String(record.previousBalance ?? 0),
+      labor_cost: record.managerLaborCost ?? String(record.laborCost ?? 0),
+      other_deduction_items: (record.otherDeductionItems ?? []).map((deduction) => ({
+        type: String(deduction.type ?? "").trim() || "Other Authorized Deduction",
+        amount: String(deduction.amount),
+      })).filter((deduction) => Number(deduction.amount) > 0),
+    };
+  }
+
+  return {
+    ...shared,
+    class_a_price: record.classAPrice ?? 0,
+    class_b_price: record.classBPrice ?? 0,
     class_a_big_hands_price: record.classABigHandsPrice,
     class_a_small_hands_price: record.classASmallHandsPrice,
     class_a_cps_price: record.classACpsPrice,
@@ -505,18 +809,12 @@ function payrollPayload(record: PayrollRecord, user: User) {
     class_b_cps_price: record.classBCpsPrice,
     special_price: record.specialPrice ?? 0,
     material_deduction: record.creditDeduction ?? 0,
-    previous_balance: record.previousBalance ?? 0,
-    labor_cost: record.laborCost ?? 0,
     other_deductions: record.otherDeductions ?? 0,
     other_deduction_items: record.otherDeductionItems ?? [],
     gross_amount: record.grossIncome,
     credit_deduction: record.creditDeduction ?? 0,
     total_deductions: record.totalDeductions,
     net_amount: record.netIncome,
-    validation_status: record.validationStatus,
-    approval_status: record.approvalStatus,
-    user_id: currentUserId(user),
-    user_name: user.name,
   };
 }
 
@@ -530,8 +828,193 @@ type PayrollAuditRecord = {
   remarks: string;
 };
 
-function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, creditTransactions, payrollRecords, setPayrollRecords, prepareSignal }: {
-  mode: "work" | "history";
+function EligiblePayrollPreparationSection({
+  selectedPeriod,
+  supportedPeriods,
+  rows,
+  isLoading,
+  error,
+  onPeriodChange,
+  onRefresh,
+  onPrepare,
+  onOpenPayroll,
+}: {
+  selectedPeriod: string;
+  supportedPeriods: string[];
+  rows: PayrollProductionAvailabilityRow[] | null;
+  isLoading: boolean;
+  error: string;
+  onPeriodChange: (period: string) => void;
+  onRefresh: () => void;
+  onPrepare: (selection: PayrollPreparationSelection) => void;
+  onOpenPayroll: (slipId: number, action: "edit" | "view") => void;
+}) {
+  const [search, setSearch] = useState("");
+  const query = search.trim().toLowerCase();
+  const prepareRows = filterPayrollPreparationAvailabilityRows(rows ?? []);
+  const filteredRows = prepareRows.filter((row) => {
+    if (!query) return true;
+    const searchableValues = [
+      row.beneficiary_name,
+      row.beneficiary_code,
+      String(row.beneficiary_id),
+      ...row.existing_slips.map((slip) => slip.slip_no),
+    ];
+
+    return searchableValues.some((value) => value.toLowerCase().includes(query));
+  });
+
+  return (
+    <Card className="gap-0">
+      <CardHeader className="flex flex-col gap-3 p-4 pb-2 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <CardTitle className="text-base">Eligible Beneficiaries for Payroll Preparation</CardTitle>
+          <p className="mt-1 text-sm text-muted-foreground">Review available production and saved payroll slips for the selected period.</p>
+        </div>
+        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
+          <Select value={selectedPeriod} onValueChange={onPeriodChange}>
+            <SelectTrigger aria-label="Payroll period" className="h-9 w-full sm:w-52">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {supportedPeriods.map((period) => (
+                <SelectItem key={period} value={period}>{period}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Button type="button" variant="outline" size="sm" className="h-9" onClick={onRefresh} disabled={isLoading}>
+            {isLoading ? "Refreshing…" : "Refresh"}
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3 p-4 pt-2">
+        <div className="relative">
+          <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+          <Input
+            aria-label="Search beneficiaries"
+            placeholder="Search beneficiaries or payroll slip..."
+            className="h-9 pl-8"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+          />
+        </div>
+        {isLoading ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">Loading payroll availability…</p>
+        ) : error ? (
+          <div className="flex flex-col items-center gap-3 py-8 text-center">
+            <p className="text-sm text-red-700">{error}</p>
+            <Button type="button" variant="outline" size="sm" onClick={onRefresh}>Try again</Button>
+          </div>
+        ) : !rows ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">Payroll availability is not loaded.</p>
+        ) : filteredRows.length === 0 ? (
+          <p className="py-8 text-center text-sm text-muted-foreground">
+            {query ? "No beneficiaries match your search." : "No eligible records or saved payroll slips for this period."}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Beneficiary</TableHead>
+                  <TableHead className="w-36">Available Records</TableHead>
+                  <TableHead className="w-40">Latest Production Date</TableHead>
+                  <TableHead className="w-44">Payroll Status</TableHead>
+                  <TableHead className="min-w-[220px]">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredRows.map((row) => (
+                  <TableRow key={row.beneficiary_id}>
+                    <TableCell className="min-w-[180px]">
+                      <div className="font-medium">{row.beneficiary_name || `Beneficiary #${row.beneficiary_id}`}</div>
+                      <div className="text-xs text-muted-foreground">
+                        ID {row.beneficiary_id}{row.beneficiary_code ? ` · ${row.beneficiary_code}` : ""}
+                      </div>
+                    </TableCell>
+                    <TableCell>{row.available_record_count} {row.available_record_count === 1 ? "record" : "records"}</TableCell>
+                    <TableCell>{row.latest_production_date || "—"}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-col items-start gap-1.5">
+                        {row.existing_slips.length > 0 ? row.existing_slips.map((slip) => {
+                          const display = getPayrollManagementSlipDisplay(slip);
+                          const badgeClass = {
+                            draft: "bg-slate-100 text-slate-700",
+                            finance: "bg-violet-100 text-violet-700",
+                            manager: "bg-sky-100 text-sky-700",
+                            approved: "bg-emerald-100 text-emerald-700",
+                            returned: "bg-amber-100 text-amber-700",
+                            rejected: "bg-red-100 text-red-700",
+                            unknown: "bg-slate-100 text-slate-700",
+                          }[display.tone];
+
+                          return <Badge key={slip.id} className={badgeClass}>{display.label}</Badge>;
+                        }) : row.requires_review ? (
+                          <Badge variant="outline" className="border-amber-200 text-amber-800">Review Required</Badge>
+                        ) : row.available_record_count > 0 ? (
+                          <Badge className="bg-emerald-100 text-emerald-700">Awaiting Preparation</Badge>
+                        ) : <span className="text-sm text-muted-foreground">—</span>}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <div className="space-y-2">
+                        {row.existing_slips.length > 1 && (
+                          <p className="text-xs font-medium text-amber-700">
+                            Multiple payroll slips exist for this beneficiary and period. Choose a specific slip.
+                          </p>
+                        )}
+                        {row.requires_review && (
+                          <p className="text-xs font-medium text-amber-700">
+                            Production sources need review before payroll preparation.
+                          </p>
+                        )}
+                        {row.existing_slips.length > 0 ? (
+                          <div className="space-y-1.5">
+                            {row.existing_slips.map((slip) => {
+                              const display = getPayrollManagementSlipDisplay(slip);
+
+                              return (
+                                <div key={slip.id} className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs text-muted-foreground">{slip.slip_no}</span>
+                                  <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => onOpenPayroll(slip.id, display.action)}>
+                                    {display.actionLabel}
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : row.requires_review ? (
+                          <span className="text-sm text-muted-foreground">Review before preparing</span>
+                        ) : row.available_record_count > 0 ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="h-8 bg-emerald-600 hover:bg-emerald-700"
+                            onClick={() => onPrepare({
+                              beneficiaryId: row.beneficiary_id,
+                              beneficiaryName: row.beneficiary_name,
+                              beneficiaryCode: row.beneficiary_code,
+                              payrollPeriod: selectedPeriod,
+                            })}
+                          >
+                            Prepare Payroll
+                          </Button>
+                        ) : <span className="text-sm text-muted-foreground">—</span>}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, creditTransactions, payrollRecords, setPayrollRecords, prepareSignal, prepareTarget, openPayrollSignal, openPayrollRequest, showPageHeader = true, selectedPayrollPeriod, supportedPayrollPeriods, availabilityRows, availabilityLoading, availabilityError, onPayrollPeriodChange, onRefreshAvailability, onPrepareEligibleBeneficiary, onOpenPayroll }: {
+  mode: "work" | "submitted" | "returned" | "history";
   user: User;
   beneficiaries: BeneficiaryOption[];
   productionRecords: PayrollProductionRecord[];
@@ -539,43 +1022,56 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
   payrollRecords: PayrollRecord[];
   setPayrollRecords: Dispatch<SetStateAction<PayrollRecord[]>>;
   prepareSignal: number;
+  prepareTarget: PayrollPreparationSelection | null;
+  openPayrollSignal: number;
+  openPayrollRequest: PayrollOpenRequest | null;
+  showPageHeader?: boolean;
+  selectedPayrollPeriod?: string;
+  supportedPayrollPeriods?: string[];
+  availabilityRows?: PayrollProductionAvailabilityRow[] | null;
+  availabilityLoading?: boolean;
+  availabilityError?: string;
+  onPayrollPeriodChange?: (period: string) => void;
+  onRefreshAvailability?: () => void;
+  onPrepareEligibleBeneficiary?: (selection: PayrollPreparationSelection) => void;
+  onOpenPayroll?: (slipId: number, action: "edit" | "view") => void;
 }) {
   const [openPrepare, setOpenPrepare] = useState(false);
+  const [prepareSelection, setPrepareSelection] = useState<PayrollPreparationSelection | null>(null);
   const [viewSlip, setViewSlip] = useState<PayrollRecord | null>(null);
   const [editRecord, setEditRecord] = useState<PayrollRecord | null>(null);
   const [search, setSearch] = useState("");
   const [periodFilter, setPeriodFilter] = useState("all-period");
+  const [currentPage, setCurrentPage] = useState(1);
   const [auditRecords, setAuditRecords] = useState<PayrollAuditRecord[]>([]);
   const currentPeriod = currentPayrollPeriodLabel();
-  const visibleRecords = payrollRecords.filter((record) => mode === "history" ? record.approvalStatus === "Approved" : record.approvalStatus !== "Approved");
+  const visibleRecords = filterPayrollPersonnelRecords(payrollRecords, mode === "work" ? "prepare" : mode);
   const periodOptions = Array.from(new Set([currentPeriod, ...visibleRecords.map((record) => record.period).filter(Boolean)]));
 
   useEffect(() => {
     if (mode === "work" && prepareSignal > 0) {
       setEditRecord(null);
+      setPrepareSelection(prepareTarget);
       setOpenPrepare(true);
     }
-  }, [mode, prepareSignal]);
+  }, [mode, prepareSignal, prepareTarget]);
 
-  const getValidationBadge = (status: string) => {
-    if (status === "Draft") return <Badge className="bg-slate-100 text-slate-700">Draft</Badge>;
-    if (status === "Submitted for Validation") return <Badge className="bg-violet-100 text-violet-700">Submitted</Badge>;
-    if (status === "Validated") return <Badge className="bg-emerald-100 text-emerald-700">Validated</Badge>;
-    return <Badge className="bg-amber-100 text-amber-700">Returned</Badge>;
-  };
-
-  const getValidationCell = (record: PayrollRecord) => {
-    if (record.validationStatus === "Submitted for Validation" && (record.resubmissionCount ?? 0) > 0) {
-      return (
-        <div className="space-y-1">
-          <Badge className="bg-violet-100 text-violet-700">Resubmitted</Badge>
-          {record.resubmittedAt && <div className="text-[11px] text-muted-foreground">{record.resubmittedAt}</div>}
-        </div>
-      );
+  useEffect(() => {
+    if (openPayrollSignal < 1 || !openPayrollRequest || openPayrollRequest.mode !== mode) {
+      return;
     }
 
-    return getValidationBadge(record.validationStatus);
-  };
+    if (openPayrollRequest.action === "edit" && (mode === "work" || mode === "returned")) {
+      setViewSlip(null);
+      setEditRecord(openPayrollRequest.record);
+      setOpenPrepare(true);
+      return;
+    }
+
+    setOpenPrepare(false);
+    setEditRecord(null);
+    setViewSlip(openPayrollRequest.record);
+  }, [mode, openPayrollSignal, openPayrollRequest]);
 
   const getApprovalBadge = (status: string) => {
     if (status === "Approved") return <Badge className="bg-emerald-100 text-emerald-700">Approved</Badge>;
@@ -583,14 +1079,66 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
     return <Badge className="bg-slate-100 text-slate-700">Pending</Badge>;
   };
 
-  const filteredRecords = visibleRecords.filter((record) => {
-    const q = search.trim().toLowerCase();
-    if (q && !record.slipNo.toLowerCase().includes(q) && !record.beneficiary.toLowerCase().includes(q)) return false;
+  const getPayrollStatusBadge = (record: PayrollRecord) => {
+    const display = getPayrollWorkflowStatusDisplay(record.validationStatus, record.approvalStatus);
+    const className = {
+      draft: "bg-slate-100 text-slate-700",
+      finance: "bg-violet-100 text-violet-700",
+      manager: "bg-sky-100 text-sky-700",
+      approved: "bg-emerald-100 text-emerald-700",
+      returned: "bg-amber-100 text-amber-700",
+      rejected: "bg-red-100 text-red-700",
+      unknown: "bg-slate-100 text-slate-700",
+    }[display.tone];
 
-    if (periodFilter !== "all-period" && record.period !== periodFilter) return false;
+    return (
+      <div className={(record.resubmissionCount ?? 0) > 0 && record.validationStatus === "Submitted for Validation" ? "space-y-1" : undefined}>
+        <Badge className={`${className} max-w-[240px] whitespace-normal break-words text-left`}>{display.label}</Badge>
+        {(record.resubmissionCount ?? 0) > 0 && record.validationStatus === "Submitted for Validation" && (
+          <div className="text-[11px] text-muted-foreground">
+            {record.resubmittedAt ? `Resubmitted ${record.resubmittedAt}` : "Resubmitted"}
+          </div>
+        )}
+      </div>
+    );
+  };
 
-    return true;
-  });
+  const getSubmittedPayrollStatusBadge = (record: PayrollRecord) => {
+    const display = getPayrollPersonnelSubmittedStatusDisplay(record.validationStatus, record.approvalStatus, record.returnCategory);
+    const className = {
+      draft: "bg-slate-100 text-slate-700",
+      finance: "bg-violet-100 text-violet-700",
+      manager: "bg-sky-100 text-sky-700",
+      approved: "bg-emerald-100 text-emerald-700",
+      returned: "bg-amber-100 text-amber-700",
+      rejected: "bg-red-100 text-red-700",
+      unknown: "bg-slate-100 text-slate-700",
+    }[display.tone];
+
+    return <Badge className={`${className} whitespace-normal text-left`}>{display.label}</Badge>;
+  };
+
+  const filteredRecords = filterPayrollPersonnelTableRecords(
+    visibleRecords,
+    search,
+    periodFilter,
+    mode === "returned" || mode === "submitted",
+  );
+  const pageSize = 10;
+  const pageCount = Math.max(1, Math.ceil(filteredRecords.length / pageSize));
+  const pageRecords = mode === "submitted"
+    ? paginatePayrollPersonnelRecords(filteredRecords, currentPage, pageSize)
+    : filteredRecords;
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, periodFilter]);
+
+  useEffect(() => {
+    if (currentPage > pageCount) {
+      setCurrentPage(pageCount);
+    }
+  }, [currentPage, pageCount]);
 
   const createAuditRecord = (slip: PayrollRecord, action: PayrollAuditRecord["action"], remarks: string) => {
     setAuditRecords((current) => [
@@ -627,6 +1175,7 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
           saved = await submitPayrollSlip(draft.id, {
             user_id: currentUserId(user),
             user_name: user.name,
+            source_eligibility_fingerprint: record.sourceEligibilityFingerprint,
           });
         } catch (error) {
           const draftRecord = mapPayrollSlip(draft);
@@ -646,6 +1195,9 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
           ? current.map((item) => item.id === existing.id ? savedRecord : item)
           : [savedRecord, ...current];
       });
+      if (!existing || isSubmitted) {
+        onRefreshAvailability?.();
+      }
 
       if (!existing) {
         createAuditRecord(savedRecord, "Created", `Payroll slip ${savedRecord.slipNo} created for ${savedRecord.beneficiary}.`);
@@ -683,6 +1235,13 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
       toast.message(`${record.slipNo} has already passed validation.`);
       return;
     }
+    if (record.pricingMode === "manager_usd") {
+      setViewSlip(null);
+      setEditRecord(record);
+      setOpenPrepare(true);
+      toast.message("Review the refreshed production and credit details before submitting.");
+      return;
+    }
     const action = record.validationStatus === "Returned for Correction" ? "Resubmitted" : "Submitted";
 
     try {
@@ -692,6 +1251,7 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
       });
       const updatedRecord = mapPayrollSlip(saved);
       setPayrollRecords((current) => current.map((item) => item.id === record.id ? updatedRecord : item));
+      onRefreshAvailability?.();
       createAuditRecord(
         updatedRecord,
         action,
@@ -708,26 +1268,36 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="flex items-center gap-2">
-            <Wallet className="h-6 w-6 text-emerald-700" />{mode === "history" ? "Beneficiary Payroll History" : "Prepare Beneficiary Payroll"}
-          </h1>
-          <p className="text-muted-foreground text-sm">{mode === "history" ? "Approved beneficiary payroll records." : "Create drafts, edit returned payrolls, and submit records for validation."}</p>
+      {showPageHeader ? (
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="flex items-center gap-2">
+              <Wallet className="h-6 w-6 text-emerald-700" />{mode === "history" ? "Beneficiary Payroll History" : mode === "returned" ? "Returned Payrolls" : "Prepare Beneficiary Payroll"}
+            </h1>
+            <p className="text-muted-foreground text-sm">{mode === "history" ? "Approved beneficiary payroll records." : mode === "returned" ? "Payroll slips returned by Finance that require correction." : "Create drafts and submit payroll records for validation."}</p>
+          </div>
         </div>
-        {mode === "work" && (
-          <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={() => { setEditRecord(null); setOpenPrepare(true); }}>
-            <Plus className="h-4 w-4 mr-1" />Prepare Beneficiary Payroll
-          </Button>
-        )}
-      </div>
+      ) : null}
 
+      {mode === "work" ? (
+        <EligiblePayrollPreparationSection
+          selectedPeriod={selectedPayrollPeriod ?? currentPeriod}
+          supportedPeriods={supportedPayrollPeriods ?? periodOptions}
+          rows={availabilityRows ?? null}
+          isLoading={availabilityLoading ?? false}
+          error={availabilityError ?? ""}
+          onPeriodChange={onPayrollPeriodChange ?? (() => {})}
+          onRefresh={onRefreshAvailability ?? (() => {})}
+          onPrepare={onPrepareEligibleBeneficiary ?? (() => {})}
+          onOpenPayroll={onOpenPayroll ?? (() => {})}
+        />
+      ) : (
       <Card>
-        <CardContent className="p-4 space-y-3">
+        <CardContent className={mode === "work" ? "space-y-3 p-4 pt-2" : "space-y-3 p-4"}>
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
             <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
               <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-              <Input placeholder={mode === "history" ? "Search beneficiary payroll history..." : "Search payroll work queue..."} className="pl-8 h-9" value={search} onChange={(event) => setSearch(event.target.value)} />
+            <Input placeholder={mode === "history" ? "Search beneficiary payroll history..." : mode === "returned" || mode === "submitted" ? "Search slip, beneficiary, or payroll period..." : "Search payroll work queue..."} className="pl-8 h-9" value={search} onChange={(event) => setSearch(event.target.value)} />
             </div>
             <Select value={periodFilter} onValueChange={setPeriodFilter}>
               <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
@@ -743,68 +1313,119 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Payroll Slip No.</TableHead>
-                <TableHead>Payroll Period</TableHead>
-                <TableHead>Beneficiary</TableHead>
-                <TableHead>Harvest Date</TableHead>
-                <TableHead className="text-right">Total Boxes</TableHead>
-                <TableHead className="text-right">Gross Income</TableHead>
-                <TableHead className="text-right">Total Deductions</TableHead>
-                <TableHead className="text-right">Net Income</TableHead>
-                {mode === "work" && <TableHead>Validation Status</TableHead>}
-                <TableHead>Approval Status</TableHead>
-                <TableHead className={mode === "work" ? "w-[96px] text-center" : "w-[64px] text-center"}>Actions</TableHead>
+                {mode === "returned" ? (
+                  <>
+                    <TableHead>Payroll Slip Number</TableHead>
+                    <TableHead>Beneficiary Name</TableHead>
+                    <TableHead>Payroll Period</TableHead>
+                    <TableHead>Date Returned</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="w-[190px] text-right">Actions</TableHead>
+                  </>
+                ) : mode === "submitted" ? (
+                  <>
+                    <TableHead>Payroll Slip Number</TableHead>
+                    <TableHead>Beneficiary Name</TableHead>
+                    <TableHead>Payroll Period</TableHead>
+                    <TableHead>Date Submitted</TableHead>
+                    <TableHead>Current Status</TableHead>
+                    <TableHead className="w-[150px] text-right">Action</TableHead>
+                  </>
+                ) : (
+                  <>
+                    <TableHead>Payroll Slip No.</TableHead>
+                    <TableHead>Payroll Period</TableHead>
+                    <TableHead>Beneficiary</TableHead>
+                    <TableHead>Harvest Date</TableHead>
+                    <TableHead className="text-right">Total Boxes</TableHead>
+                    <TableHead className="text-right">Gross Income</TableHead>
+                    <TableHead className="text-right">Total Deductions</TableHead>
+                    <TableHead className="text-right">Net Income</TableHead>
+                    <TableHead>Approval Status</TableHead>
+                    <TableHead className="w-[64px] text-center">Actions</TableHead>
+                  </>
+                )}
               </TableRow>
             </TableHeader>
             <TableBody>
               {filteredRecords.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={mode === "work" ? 11 : 10} className="text-center text-muted-foreground h-24">
-                    {mode === "history" ? "No approved beneficiary payroll records yet." : "No draft, submitted, or returned payroll records yet."}
+                  <TableCell colSpan={mode === "returned" || mode === "submitted" ? 6 : 10} className="text-center text-muted-foreground h-24">
+                    {mode === "history"
+                      ? "No approved beneficiary payroll records yet."
+                      : mode === "returned"
+                        ? "No payroll slips currently require correction."
+                        : mode === "submitted"
+                          ? "No submitted payrolls are awaiting validation or final approval."
+                          : "No payroll records available in history."}
                   </TableCell>
                 </TableRow>
               ) : (
-                filteredRecords.map((record) => (
+                pageRecords.map((record) => (
                   <TableRow key={record.id}>
-                    <TableCell className="font-medium">{record.slipNo}</TableCell>
-                    <TableCell>{record.period}</TableCell>
-                    <TableCell>{record.beneficiary}</TableCell>
-                    <TableCell>{record.harvestDate}</TableCell>
-                    <TableCell className="text-right">{record.totalBoxes}</TableCell>
-                    <TableCell className="text-right">&#8369;{record.grossIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                    <TableCell className="text-right">&#8369;{record.totalDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                    <TableCell className="text-right font-semibold text-emerald-700">&#8369;{record.netIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                    {mode === "work" && <TableCell>{getValidationCell(record)}</TableCell>}
-                    <TableCell>{getApprovalBadge(record.approvalStatus)}</TableCell>
-                    <TableCell className={mode === "work" ? "w-[96px]" : "w-[64px]"}>
-                      <div className="flex items-center justify-center gap-1 whitespace-nowrap">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-8 w-8 shrink-0 p-0 text-blue-600 hover:text-blue-700"
-                          onClick={() => setViewSlip(record)}
-                          title="View"
-                          aria-label={`View ${record.slipNo}`}
-                        >
-                          <Eye className="h-4 w-4" />
-                        </Button>
-                        {mode === "work" && (
+                    {mode === "returned" ? (
+                      <>
+                        <TableCell className="font-medium">{record.slipNo}</TableCell>
+                        <TableCell>{record.beneficiary}</TableCell>
+                        <TableCell>{record.period}</TableCell>
+                        <TableCell className="whitespace-nowrap">{record.returnedDate || "—"}</TableCell>
+                        <TableCell>{getPayrollStatusBadge(record)}</TableCell>
+                        <TableCell className="text-right">
                           <Button
-                            variant="ghost"
+                            variant="outline"
                             size="sm"
-                            className="h-8 w-8 shrink-0 p-0 text-emerald-600 hover:text-emerald-700"
-                            onClick={() => {
-                              setEditRecord(record);
-                              setOpenPrepare(true);
-                            }}
-                            title="Edit"
-                            aria-label={`Edit ${record.slipNo}`}
+                            className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                            onClick={() => onOpenPayroll?.(record.id, "edit")}
                           >
-                            <Edit className="h-4 w-4" />
+                            <Edit className="mr-1.5 h-3.5 w-3.5" />Continue Correction
                           </Button>
-                        )}
-                      </div>
-                    </TableCell>
+                        </TableCell>
+                      </>
+                    ) : mode === "submitted" ? (
+                      <>
+                        <TableCell className="font-medium">{record.slipNo}</TableCell>
+                        <TableCell>{record.beneficiary}</TableCell>
+                        <TableCell>{record.period}</TableCell>
+                        <TableCell className="whitespace-nowrap">{record.submittedAt || "—"}</TableCell>
+                        <TableCell>{getSubmittedPayrollStatusBadge(record)}</TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                            onClick={() => onOpenPayroll?.(record.id, "view")}
+                          >
+                            <Eye className="mr-1.5 h-3.5 w-3.5" />View Payroll
+                          </Button>
+                        </TableCell>
+                      </>
+                    ) : (
+                      <>
+                        <TableCell className="font-medium">{record.slipNo}</TableCell>
+                        <TableCell>{record.period}</TableCell>
+                        <TableCell>{record.beneficiary}</TableCell>
+                        <TableCell>{record.harvestDate}</TableCell>
+                        <TableCell className="text-right">{formatPayrollQuantity(record.totalBoxes)}</TableCell>
+                        <TableCell className="text-right">{formatPayrollCurrencyAmount(record.grossIncome, "PHP")}</TableCell>
+                        <TableCell className="text-right">{formatPayrollCurrencyAmount(record.totalDeductions, "PHP")}</TableCell>
+                        <TableCell className="text-right font-semibold text-emerald-700">{formatPayrollCurrencyAmount(record.netIncome, "PHP")}</TableCell>
+                        <TableCell>{getApprovalBadge(record.approvalStatus)}</TableCell>
+                        <TableCell className="w-[64px]">
+                          <div className="flex items-center justify-center gap-1 whitespace-nowrap">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-8 w-8 shrink-0 p-0 text-blue-600 hover:text-blue-700"
+                              onClick={() => setViewSlip(record)}
+                              title="View"
+                              aria-label={`View ${record.slipNo}`}
+                            >
+                              <Eye className="h-4 w-4" />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </>
+                    )}
                   </TableRow>
                 ))
               )}
@@ -813,36 +1434,67 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
 
           <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
             <span className="text-sm text-muted-foreground">
-              {mode === "history"
-                ? `Showing ${filteredRecords.length} of ${visibleRecords.length} approved records`
-                : `Showing ${filteredRecords.length} of ${visibleRecords.length} payroll work records`}
+              {mode === "submitted"
+                ? filteredRecords.length === 0
+                  ? "Showing 0 submitted payrolls"
+                  : `Showing ${(currentPage - 1) * pageSize + 1}–${Math.min(currentPage * pageSize, filteredRecords.length)} of ${filteredRecords.length} submitted payrolls`
+                : mode === "history"
+                  ? `Showing ${filteredRecords.length} of ${visibleRecords.length} approved records`
+                  : mode === "returned"
+                    ? `Showing ${filteredRecords.length} of ${visibleRecords.length} returned payrolls`
+                    : `Showing ${filteredRecords.length} of ${visibleRecords.length} payroll records`}
             </span>
-            <div className="flex gap-1">
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0" disabled>
-                <ChevronLeft className="h-4 w-4" />
-              </Button>
-              <Button size="sm" className="h-8 w-8 p-0 bg-emerald-600 hover:bg-emerald-700">1</Button>
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0" disabled>
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
+            {mode === "submitted" ? (
+              pageCount > 1 && (
+                <div className="flex items-center gap-1" aria-label="Submitted payroll pages">
+                  <Button type="button" variant="outline" size="sm" className="h-8 w-8 p-0" aria-label="Previous page" disabled={currentPage <= 1} onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}>
+                    <ChevronLeft className="h-4 w-4" />
+                  </Button>
+                  <span className="px-2 text-sm text-muted-foreground">{currentPage} / {pageCount}</span>
+                  <Button type="button" variant="outline" size="sm" className="h-8 w-8 p-0" aria-label="Next page" disabled={currentPage >= pageCount} onClick={() => setCurrentPage((page) => Math.min(pageCount, page + 1))}>
+                    <ChevronRight className="h-4 w-4" />
+                  </Button>
+                </div>
+              )
+            ) : (
+              <div className="flex gap-1">
+                <Button variant="outline" size="sm" className="h-8 w-8 p-0" disabled>
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Button size="sm" className="h-8 w-8 p-0 bg-emerald-600 hover:bg-emerald-700">1</Button>
+                <Button variant="outline" size="sm" className="h-8 w-8 p-0" disabled>
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+              </div>
+            )}
           </div>
         </CardContent>
       </Card>
+      )}
 
       <PreparePayrollDialog
         open={openPrepare}
         onOpenChange={(open) => {
           setOpenPrepare(open);
-          if (!open) setEditRecord(null);
+          if (!open) {
+            setEditRecord(null);
+            setPrepareSelection(null);
+          }
         }}
         user={user}
         editRecord={editRecord}
+        prepareSelection={prepareSelection}
         beneficiaries={beneficiaries}
-        productionRecords={productionRecords}
         creditTransactions={creditTransactions}
+        payrollRecords={payrollRecords}
         nextSlipNo={`BP-2026-${String(payrollRecords.length + 1).padStart(3, "0")}`}
         onSave={handleSavePayroll}
+        onViewExistingPayroll={(record) => {
+          setOpenPrepare(false);
+          setEditRecord(null);
+          setPrepareSelection(null);
+          setViewSlip(record);
+        }}
       />
       {viewSlip && (
         <ViewPayrollSlipDialog
@@ -865,19 +1517,22 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
   );
 }
 
-function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiaries, productionRecords, creditTransactions, nextSlipNo, onSave }: {
+function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSelection, beneficiaries, creditTransactions, payrollRecords, nextSlipNo, onSave, onViewExistingPayroll }: {
   open: boolean;
   onOpenChange: (o: boolean) => void;
   user: User;
   editRecord?: PayrollRecord | null;
+  prepareSelection: PayrollPreparationSelection | null;
   beneficiaries: BeneficiaryOption[];
-  productionRecords: PayrollProductionRecord[];
   creditTransactions: PayrollCreditMaterial[];
+  payrollRecords: PayrollRecord[];
   nextSlipNo: string;
   onSave: (record: PayrollRecord) => Promise<void> | void;
+  onViewExistingPayroll: (record: PayrollRecord) => void;
 }) {
   const today = todaySystemDate();
   const [showProductionDetails, setShowProductionDetails] = useState(false);
+  const [activeCorrectionKey, setActiveCorrectionKey] = useState<string | null>(null);
   const [otherDeductions, setOtherDeductions] = useState<any[]>([]);
   const [deductionTypes, setDeductionTypes] = useState(DEFAULT_DEDUCTION_TYPES);
   const [openDeductionType, setOpenDeductionType] = useState(false);
@@ -894,13 +1549,35 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
   const [priceClassBCps, setPriceClassBCps] = useState("");
   const [priceSpecial, setPriceSpecial] = useState("");
   const [savingAction, setSavingAction] = useState<"draft" | "submit" | null>(null);
+  const [loadedProductionRecords, setLoadedProductionRecords] = useState<PayrollProductionRecord[]>([]);
+  const [productionSourcesLoading, setProductionSourcesLoading] = useState(false);
+  const [productionSourcesError, setProductionSourcesError] = useState("");
+  const [productionSourceReloadKey, setProductionSourceReloadKey] = useState(0);
+  const [resolvedProductionSourceRequestKey, setResolvedProductionSourceRequestKey] = useState("");
+
+  const dialogBeneficiaries = [...beneficiaries];
+  const selectedIdentity = prepareSelection ?? (editRecord?.beneficiaryId ? {
+    beneficiaryId: editRecord.beneficiaryId,
+    beneficiaryName: editRecord.beneficiary,
+    beneficiaryCode: editRecord.beneficiaryCode ?? "",
+    payrollPeriod: editRecord.period,
+  } : null);
+  if (selectedIdentity && !dialogBeneficiaries.some((beneficiary) => beneficiary.dbId === selectedIdentity.beneficiaryId)) {
+    dialogBeneficiaries.push({
+      id: String(selectedIdentity.beneficiaryId),
+      dbId: selectedIdentity.beneficiaryId,
+      code: selectedIdentity.beneficiaryCode,
+      name: selectedIdentity.beneficiaryName,
+    });
+  }
 
   // Populate form with edit data when editRecord is provided
   useEffect(() => {
     if (editRecord && open) {
+      setActiveCorrectionKey(null);
       // Map beneficiary name to ID
-      const beneficiary = beneficiaries.find((item) => item.dbId === editRecord.beneficiaryId);
-      setSelectedBeneficiary(beneficiary?.id || "");
+      const beneficiary = dialogBeneficiaries.find((item) => item.dbId === editRecord.beneficiaryId);
+      setSelectedBeneficiary(beneficiary?.id || String(editRecord.beneficiaryId ?? ""));
       setPayrollPeriod(editRecord.period);
       setLaborCost(String(editRecord.laborCost ?? 0));
       setOtherDeductions((editRecord.otherDeductionItems ?? []).map((deduction) => ({
@@ -915,7 +1592,12 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
       setPriceClassBSmallHands(editRecord.classBSmallHandsPrice == null ? "" : String(editRecord.classBSmallHandsPrice));
       setPriceClassBCps(editRecord.classBCpsPrice == null ? "" : String(editRecord.classBCpsPrice));
       setPriceSpecial(String(editRecord.specialPrice ?? ""));
+    } else if (open && prepareSelection) {
+      setActiveCorrectionKey(null);
+      setSelectedBeneficiary(String(prepareSelection.beneficiaryId));
+      setPayrollPeriod(prepareSelection.payrollPeriod);
     } else if (!open) {
+      setActiveCorrectionKey(null);
       // Reset form when closing
       setSelectedBeneficiary("");
       setPayrollPeriod(currentPeriod);
@@ -924,21 +1606,188 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
       setShowProductionDetails(false);
       resetPayrollPrices();
     }
-  }, [editRecord, open]);
+  }, [editRecord, open, prepareSelection]);
 
   const selectedBeneficiaryId = Number(selectedBeneficiary);
-  const selectedBeneficiaryOption = beneficiaries.find((item) => item.id === selectedBeneficiary);
+  const selectedBeneficiaryOption = dialogBeneficiaries.find((item) => item.id === selectedBeneficiary);
+  const beneficiaryReassignmentRestricted = Boolean(editRecord
+    && ((editRecord.productionSources?.length ?? 0) > 0 || editRecord.productionRecordId));
+  const managerUsdMode = !editRecord || editRecord.pricingCalculationRuleId != null;
+  const isReturnedCorrection = editRecord?.validationStatus === "Returned for Correction";
+  const correctionDiscrepancies = editRecord?.correctionDiscrepancies ?? [];
+  const getCorrectionSectionItems = (sectionId: string) => correctionDiscrepancies.filter(
+    (discrepancy) => getPayrollCorrectionSectionId(discrepancy.key, managerUsdMode) === sectionId,
+  );
+  const correctionNeedsReviewBadge = (sectionId: string) => isReturnedCorrection && getCorrectionSectionItems(sectionId).length > 0
+    ? <Badge variant="outline" className="border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">Needs Review</Badge>
+    : null;
+  const correctionSectionClassName = (sectionId: string) => {
+    if (!isReturnedCorrection) return "";
+    const sectionItems = getCorrectionSectionItems(sectionId);
+    if (sectionItems.length === 0) return "";
+
+    return sectionItems.some((item) => item.key === activeCorrectionKey)
+      ? "border-amber-300 bg-amber-50/20 ring-2 ring-amber-300"
+      : "";
+  };
   const periodRange = payrollPeriodRange(payrollPeriod);
-  const matchedProductionRecords = productionRecords.filter((record) => {
+  const productionSourceRequestKey = `${open ? "open" : "closed"}:${selectedBeneficiaryId}:${payrollPeriod}:${editRecord?.id ?? "new"}:${productionSourceReloadKey}`;
+  const hasProductionContext = open && Number.isInteger(selectedBeneficiaryId) && selectedBeneficiaryId > 0 && Boolean(periodRange);
+  const existingSubmittedPayroll = !editRecord && hasProductionContext
+    ? payrollRecords.find((record) => record.beneficiaryId === selectedBeneficiaryId
+      && record.period === payrollPeriod
+      && record.validationStatus === "Submitted for Validation")
+    : undefined;
+  const isProductionSourcesLoading = hasProductionContext
+    && !existingSubmittedPayroll
+    && (productionSourcesLoading || resolvedProductionSourceRequestKey !== productionSourceRequestKey);
+  const currentProductionSourcesError = resolvedProductionSourceRequestKey === productionSourceRequestKey
+    ? productionSourcesError
+    : "";
+  useEffect(() => {
+    if (!open || !Number.isInteger(selectedBeneficiaryId) || selectedBeneficiaryId < 1) {
+      setLoadedProductionRecords([]);
+      setProductionSourcesLoading(false);
+      setProductionSourcesError("");
+      setResolvedProductionSourceRequestKey(productionSourceRequestKey);
+      return;
+    }
+
+    if (!periodRange || existingSubmittedPayroll) {
+      setLoadedProductionRecords([]);
+      setProductionSourcesLoading(false);
+      setProductionSourcesError("");
+      setResolvedProductionSourceRequestKey(productionSourceRequestKey);
+      return;
+    }
+
+    const abortController = new AbortController();
+    let isCurrentRequest = true;
+    setLoadedProductionRecords([]);
+    setProductionSourcesLoading(true);
+    setProductionSourcesError("");
+
+    fetchAllPayrollProductionSources(selectedBeneficiaryId, payrollPeriod, abortController.signal, editRecord?.id)
+      .then((rows) => {
+        if (!isCurrentRequest) return;
+
+        const mappedRecords = rows.map(mapProductionRecord).sort((left, right) =>
+          right.harvestDate.localeCompare(left.harvestDate)
+          || left.sourceTable.localeCompare(right.sourceTable)
+          || left.dbId - right.dbId,
+        );
+        setLoadedProductionRecords(mappedRecords);
+      })
+      .catch((error: unknown) => {
+        if (!isCurrentRequest || abortController.signal.aborted) return;
+        setProductionSourcesError(error instanceof Error ? error.message : "Unable to load production records for payroll.");
+      })
+      .finally(() => {
+        if (isCurrentRequest) {
+          setProductionSourcesLoading(false);
+          setResolvedProductionSourceRequestKey(productionSourceRequestKey);
+        }
+      });
+
+    return () => {
+      isCurrentRequest = false;
+      abortController.abort();
+    };
+  }, [open, selectedBeneficiaryId, payrollPeriod, editRecord?.id, productionSourceReloadKey, productionSourceRequestKey, existingSubmittedPayroll?.id]);
+
+  const eligibleProductionRecords = loadedProductionRecords.filter((record) => {
     if (!selectedBeneficiaryOption) return false;
     if (!selectedBeneficiaryId || !record.beneficiaryId || record.beneficiaryId !== selectedBeneficiaryId) return false;
     if (!periodRange || !record.harvestDate) return false;
     const harvestDate = new Date(`${record.harvestDate}T00:00:00`);
-    if (Number.isNaN(harvestDate.getTime())) return true;
-    return harvestDate >= periodRange.start && harvestDate <= periodRange.end;
-  });
+    const isInPeriod = Number.isNaN(harvestDate.getTime())
+      || (harvestDate >= periodRange.start && harvestDate <= periodRange.end);
 
-  const creditMaterials = creditTransactions.filter((credit) => {
+    return isInPeriod && isPayrollSourceAvailableForSlip(
+      { sourceTable: record.sourceTable, id: record.dbId },
+      payrollRecords,
+      editRecord?.id,
+    );
+  });
+  const matchedProductionRecords = eligibleProductionRecords;
+
+  const pricingSourceKey = JSON.stringify(matchedProductionRecords.map((record) => ({
+    source_table: record.sourceTable,
+    id: record.dbId,
+  })));
+  const pricingSourceDataKey = JSON.stringify(matchedProductionRecords.map((record) => ({
+    source_table: record.sourceTable,
+    id: record.dbId,
+    production_date: record.harvestDate,
+    class_a_big_hands: record.classA_big,
+    class_a_small_hands: record.classA_small,
+    class_a_cps: record.classA_cp,
+    class_b_big_hands: record.classB_big,
+    class_b_small_hands: record.classB_small,
+    class_b_cps: record.classB_cp,
+    special_product: record.special,
+  })));
+  const pricingPreviewContextKey = JSON.stringify({
+    open,
+    managerUsdMode,
+    beneficiaryId: selectedBeneficiaryId,
+    payrollPeriod,
+    payrollSlipId: editRecord?.pricingCalculationRuleId ? editRecord.id : null,
+    previousBalance: String(editRecord?.previousBalance ?? 0),
+    productionSourceReloadKey,
+    productionSourcesLoading: isProductionSourcesLoading,
+    productionSourcesError: currentProductionSourcesError,
+    existingSubmittedPayrollSlipNo: existingSubmittedPayroll?.slipNo ?? null,
+    sourceReferences: pricingSourceKey,
+    sourceData: pricingSourceDataKey,
+  });
+  const canResolvePricingPreview = open
+    && managerUsdMode
+    && !isProductionSourcesLoading
+    && !currentProductionSourcesError
+    && matchedProductionRecords.length > 0;
+  const pricingPreviewRequest = useMemo(() => canResolvePricingPreview ? {
+    beneficiary_id: selectedBeneficiaryId,
+    payroll_period: payrollPeriod,
+    production_sources: JSON.parse(pricingSourceKey),
+    current_payroll_slip_id: editRecord?.pricingCalculationRuleId ? editRecord.id : undefined,
+    previous_balance: String(editRecord?.previousBalance ?? 0),
+    labor_cost: "0",
+    other_deduction_items: [],
+  } : null, [canResolvePricingPreview, pricingPreviewContextKey]);
+  const {
+    preview: pricingPreview,
+    loading: pricingPreviewLoading,
+    error: pricingPreviewError,
+  } = usePayrollPricingPreview(pricingPreviewContextKey, pricingPreviewRequest, fetchPayrollPricingPreview);
+  const productionCorrectionDiscrepancy = correctionDiscrepancies.find((discrepancy) => discrepancy.key === "production") ?? null;
+  const productionCorrectionPreviewIsReady = Boolean(
+    isReturnedCorrection
+    && managerUsdMode
+    && productionCorrectionDiscrepancy?.sourceRecords?.length
+    && pricingPreview
+    && !pricingPreviewLoading
+    && !pricingPreviewError
+    && !isProductionSourcesLoading
+    && !currentProductionSourcesError,
+  );
+  const productionCorrectionNoticeDiscrepancies = productionCorrectionPreviewIsReady && productionCorrectionDiscrepancy
+    ? (() => {
+      const unmatchedSources = (productionCorrectionDiscrepancy.sourceRecords ?? []).filter((source) => (
+        !pricingPreview?.sources.some((previewSource) => (
+          previewSource.source_table === source.sourceTable
+          && Number(previewSource.source_record_id) === Number(source.sourceRecordId)
+        ))
+      ));
+
+      return unmatchedSources.length > 0
+        ? [{ ...productionCorrectionDiscrepancy, sourceRecords: unmatchedSources }]
+        : [];
+    })()
+    : correctionDiscrepancies;
+
+  const livePreviewCredits = (pricingPreview?.credit_transactions ?? []).map(mapCreditTransaction);
+  const creditMaterials = managerUsdMode ? livePreviewCredits : creditTransactions.filter((credit) => {
     if (!selectedBeneficiaryOption) return false;
 
     const creditAccount = credit.beneficiaryAccountId.trim().toUpperCase();
@@ -987,13 +1836,45 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
     setPriceSpecial("");
   };
 
-  const totalCreditDeductions = creditMaterials.reduce((sum, c) => sum + c.remaining, 0);
+  const totalCreditDeductions = managerUsdMode
+    ? Number(pricingPreview?.settlement.credit_deduction_php ?? 0)
+    : creditMaterials.reduce((sum, c) => sum + c.remaining, 0);
+  const creditBalancesFullyApplied = creditMaterials.length > 0
+    && creditMaterials.every((credit) => credit.remaining === credit.amountCharged);
+  const shouldCondenseCreditBalances = isReturnedCorrection && creditBalancesFullyApplied;
   const previousBalance = editRecord?.previousBalance ?? 0;
   const laborCostAmount = Math.max(0, parseFloat(laborCost) || 0);
   const otherDeductionsTotal = otherDeductions.reduce((sum, d) => sum + (parseFloat(d.amount) || 0), 0);
   const invalidAuthorizedDeduction = otherDeductions.find((deduction) => (parseFloat(deduction.amount) || 0) < MIN_AUTHORIZED_DEDUCTION_AMOUNT);
   const totalDeductions = totalCreditDeductions + previousBalance + laborCostAmount + otherDeductionsTotal;
   const netIncome = grossIncome - totalDeductions;
+  const previewSettlement = pricingPreview?.settlement;
+  const pricingSummaryResult = previewSettlement
+    ? buildPayrollPricingSummaryDisplay(previewSettlement, laborCost, otherDeductions.map((deduction) => ({ amount: String(deduction.amount ?? "") })))
+    : null;
+  const managerPricingSummary = pricingSummaryResult?.summary ?? null;
+  const managerPricingSummaryError = pricingSummaryResult?.error ?? "";
+  const managerPricingUnavailable = managerUsdMode && (
+    pricingPreviewLoading
+    || Boolean(pricingPreviewError)
+    || !pricingPreview
+    || !managerPricingSummary
+    || Boolean(existingSubmittedPayroll)
+  );
+  const displayGross = managerUsdMode && previewSettlement
+    ? formatExactAmount(previewSettlement.gross_php, "PHP")
+    : formatPayrollCurrencyAmount(grossIncome, "PHP");
+  const displayCreditDeductions = managerUsdMode && previewSettlement
+    ? isReturnedCorrection
+      ? formatPayrollPricingAmount(previewSettlement.credit_deduction_php, "PHP")
+      : formatExactAmount(previewSettlement.credit_deduction_php, "PHP")
+    : formatPayrollCurrencyAmount(totalCreditDeductions, "PHP");
+  const displayTotalDeductions = managerUsdMode && previewSettlement
+    ? formatExactAmount(managerPricingSummary?.totalDeductionsPhp ?? previewSettlement.total_deductions_php, "PHP")
+    : formatPayrollCurrencyAmount(totalDeductions, "PHP");
+  const displayNet = managerUsdMode && previewSettlement
+    ? formatExactAmount(managerPricingSummary?.netPhp ?? previewSettlement.net_php, "PHP")
+    : formatPayrollCurrencyAmount(netIncome, "PHP");
 
   const addDeductionType = () => {
     const cleaned = newDeductionType.trim();
@@ -1024,7 +1905,19 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
 
   const handleSave = async (validationStatus: "Draft" | "Submitted for Validation") => {
     if (savingAction) return;
-    const beneficiary = beneficiaries.find((item) => item.id === selectedBeneficiary);
+    if (existingSubmittedPayroll) {
+      toast.error(`Payroll ${existingSubmittedPayroll.slipNo} has already been submitted for this beneficiary and period.`);
+      return;
+    }
+    if (isProductionSourcesLoading) {
+      toast.error("Wait for production records to finish loading before saving payroll.");
+      return;
+    }
+    if (currentProductionSourcesError) {
+      toast.error(currentProductionSourcesError);
+      return;
+    }
+    const beneficiary = dialogBeneficiaries.find((item) => item.id === selectedBeneficiary);
 
     if (!beneficiary || !payrollPeriod.trim()) {
       toast.error("Please select a beneficiary and payroll period.");
@@ -1036,14 +1929,31 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
       return;
     }
 
-    const rateValues = [priceClassABigHands, priceClassASmallHands, priceClassACps, priceClassBBigHands, priceClassBSmallHands, priceClassBCps, priceSpecial];
-    if (rateValues.some((rate) => rate.trim() === "" || !Number.isFinite(Number(rate)) || Number(rate) < 0)) {
-      toast.error("Enter all seven non-negative payroll rates before saving.");
+    if (managerUsdMode && (pricingPreviewLoading || pricingPreviewError || !pricingPreview)) {
+      toast.error(pricingPreviewError || "Wait for authoritative Box Rate pricing to finish loading before saving.");
       return;
     }
 
+    if (managerUsdMode && !pricingPreview?.eligibility_fingerprint) {
+      toast.error("Refresh and review the latest production and material credit details before saving.");
+      return;
+    }
+
+    if (managerUsdMode && !managerPricingSummary) {
+      toast.error(managerPricingSummaryError || "Complete the current deduction amounts before saving this payroll.");
+      return;
+    }
+
+    if (!managerUsdMode) {
+      const rateValues = [priceClassABigHands, priceClassASmallHands, priceClassACps, priceClassBBigHands, priceClassBSmallHands, priceClassBCps, priceSpecial];
+      if (rateValues.some((rate) => rate.trim() === "" || !Number.isFinite(Number(rate)) || Number(rate) < 0)) {
+        toast.error("Enter all seven non-negative payroll rates before saving.");
+        return;
+      }
+    }
+
     if (invalidAuthorizedDeduction) {
-      toast.error(`Each authorized deduction must be at least PHP ${MIN_AUTHORIZED_DEDUCTION_AMOUNT.toLocaleString("en-US", { minimumFractionDigits: 2 })}.`);
+      toast.error(`Each authorized deduction must be at least ${formatPayrollCurrencyAmount(MIN_AUTHORIZED_DEDUCTION_AMOUNT, "PHP")}.`);
       return;
     }
 
@@ -1063,9 +1973,9 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
         productionSources: matchedProductionRecords.map((record) => ({ sourceTable: record.sourceTable, id: record.dbId })),
         harvestDate: matchedProductionRecords[0]?.harvestDate ?? today,
         totalBoxes,
-        grossIncome,
-        totalDeductions,
-        netIncome,
+        grossIncome: managerUsdMode ? Number(pricingPreview?.settlement.gross_php ?? 0) : grossIncome,
+        totalDeductions: managerUsdMode ? Number(managerPricingSummary?.totalDeductionsPhp ?? 0) : totalDeductions,
+        netIncome: managerUsdMode ? Number(managerPricingSummary?.netPhp ?? 0) : netIncome,
         classABoxes,
         classBBoxes,
         specialBoxes,
@@ -1082,6 +1992,10 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
         classBSmallHandsPrice: rateClassBSmallHands,
         classBCpsPrice: rateClassBCps,
         specialPrice: rateSpecial,
+        pricingMode: managerUsdMode ? "manager_usd" : "legacy_php",
+        sourceEligibilityFingerprint: pricingPreview?.eligibility_fingerprint,
+        managerPreviousBalance: managerUsdMode ? String(pricingPreview?.settlement.previous_balance_php ?? editRecord?.previousBalance ?? 0) : undefined,
+        managerLaborCost: managerUsdMode ? String(laborCost || "0") : undefined,
         creditDeduction: totalCreditDeductions,
         previousBalance,
         laborCost: laborCostAmount,
@@ -1089,9 +2003,9 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
         otherDeductionItems: otherDeductions
           .map((deduction) => ({
             type: String(deduction.type ?? "").trim() || "Other Authorized Deduction",
-            amount: parseFloat(deduction.amount) || 0,
+            amount: managerUsdMode ? String(deduction.amount ?? "") : (parseFloat(deduction.amount) || 0),
           }))
-          .filter((deduction) => deduction.amount > 0),
+          .filter((deduction) => Number(deduction.amount) > 0),
         validationStatus,
         approvalStatus: validationStatus === "Submitted for Validation" ? "Pending Approval" : editRecord?.approvalStatus ?? "Pending Approval",
       });
@@ -1107,9 +2021,19 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
     }
   };
 
+  const navigateToCorrection = (discrepancy: PayrollCorrectionDiscrepancy) => {
+    setActiveCorrectionKey(discrepancy.key);
+    const sectionId = getPayrollCorrectionSectionId(discrepancy.key, managerUsdMode);
+    if (!sectionId) return;
+
+    const section = document.getElementById(sectionId);
+    section?.scrollIntoView({ behavior: "smooth", block: "start" });
+    section?.focus({ preventScroll: true });
+  };
+
   return (
     <Dialog open={open} onOpenChange={(open) => { if (!open) handleClose(); }}>
-      <DialogContent className="!max-w-[1080px] w-[calc(100vw-1rem)] max-h-[86dvh] overflow-y-auto p-0 overflow-x-hidden">
+      <DialogContent className={`!max-w-[1080px] w-[calc(100vw-1rem)] max-h-[86dvh] p-0 ${isReturnedCorrection ? "flex flex-col overflow-hidden" : "overflow-y-auto overflow-x-hidden"}`}>
         {/* Header */}
         <div className="bg-white border-b border-emerald-200 px-4 py-3 sm:px-5 sm:py-4">
           <DialogHeader>
@@ -1135,19 +2059,29 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
           </DialogHeader>
         </div>
 
-        <div className="px-4 py-4 space-y-4 sm:px-5">
+        <div className={`${isReturnedCorrection ? "min-h-0 flex-1 overflow-y-auto overflow-x-hidden " : ""}px-4 py-4 sm:px-5`}>
+          <div className="space-y-4">
           {editRecord?.validationStatus === "Returned for Correction" && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
-                <div>
+            <div className="rounded-md border border-amber-200 bg-amber-50/70 p-3 text-sm text-amber-950">
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0 flex-1">
                   <div className="font-semibold">Returned for Correction</div>
-                  <div className="mt-1">
-                    {editRecord.returnCategory || "Correction"}: {editRecord.returnReason || "Finance or Manager requested corrections for this payroll slip."}
-                  </div>
-                  {editRecord.returnRemarks && <div className="mt-1 text-xs">Remarks: {editRecord.returnRemarks}</div>}
+                  {correctionDiscrepancies.length > 0 ? (
+                    <PayrollCorrectionSummary
+                      discrepancies={correctionDiscrepancies}
+                      activeKey={activeCorrectionKey}
+                      managerUsdMode={managerUsdMode}
+                      onNavigate={navigateToCorrection}
+                    />
+                  ) : (
+                    <div className="mt-1">
+                      {editRecord.returnCategory || "Correction"}: {editRecord.returnReason || "Finance or Manager requested corrections for this payroll slip."}
+                    </div>
+                  )}
+                  {editRecord.returnRemarks && <div className="mt-2 whitespace-pre-wrap break-words border-t border-amber-200 pt-2 text-xs">Reviewer instructions: {editRecord.returnRemarks}</div>}
                 </div>
                 {(editRecord.returnedByName || editRecord.returnedAt) && (
-                  <div className="text-xs text-amber-800 sm:text-right">
+                  <div className="shrink-0 text-xs text-amber-800 sm:text-right">
                     <div>{editRecord.returnedByName || "Returned by reviewer"}</div>
                     <div>{editRecord.returnedAt}</div>
                   </div>
@@ -1156,75 +2090,122 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
             </div>
           )}
 
-          {/* Section A: Beneficiary Information */}
-          <Card className="border-emerald-200">
+          {/* Section A: Payroll Information */}
+          <Card
+            id="payroll-correction-beneficiary-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 border-emerald-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-beneficiary-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
-              <CardTitle className="text-base">Beneficiary Information</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base">Payroll Information</CardTitle>
+                {correctionNeedsReviewBadge("payroll-correction-beneficiary-section")}
+              </div>
             </CardHeader>
             <CardContent className="p-4 pt-2">
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-                    <div className="space-y-1">
-                      <Label>Beneficiary <span className="text-red-500">*</span></Label>
-                      <Select value={selectedBeneficiary} onValueChange={setSelectedBeneficiary}>
-                        <SelectTrigger><SelectValue placeholder="Select beneficiary" /></SelectTrigger>
-                        <SelectContent>
-                          {beneficiaries.map((b) => (
-                            <SelectItem key={b.id} value={b.id}>{b.name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div className="space-y-1">
-                      <Label>Beneficiary ID</Label>
-                      <Input
-                        value={selectedBeneficiaryOption?.code || ""}
-                        placeholder="Auto-filled"
-                        disabled
-                        className="bg-slate-50"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>Payroll Period <span className="text-red-500">*</span></Label>
-                      <Input
-                        type="text"
-                        placeholder="e.g. May 16-31, 2026"
-                        value={payrollPeriod}
-                        onChange={(e) => setPayrollPeriod(e.target.value)}
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>Harvest Date / Production Period</Label>
-                      <DateInput defaultValue={today} />
-                    </div>
-                    <div className="space-y-1">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-beneficiary-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div className="min-w-0 space-y-1">
+                  <Label>Beneficiary <span className="text-red-500">*</span></Label>
+                  <Select value={selectedBeneficiary} onValueChange={setSelectedBeneficiary} disabled={beneficiaryReassignmentRestricted}>
+                    <SelectTrigger><SelectValue placeholder="Select beneficiary" /></SelectTrigger>
+                    <SelectContent>
+                      {dialogBeneficiaries.map((b) => (
+                        <SelectItem key={b.id} value={b.id}>{b.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <Label>Beneficiary ID</Label>
+                  <Input value={selectedBeneficiaryOption?.code || ""} placeholder="Auto-filled" disabled className="bg-slate-50" />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <Label>Payroll Period <span className="text-red-500">*</span></Label>
+                  <Input
+                    type="text"
+                    placeholder="e.g. May 16-31, 2026"
+                    value={payrollPeriod}
+                    onChange={(e) => setPayrollPeriod(e.target.value)}
+                  />
+                </div>
+                <div className="min-w-0 space-y-1">
+                  <Label>Payroll Date</Label>
+                  <Input
+                    value={editRecord
+                      ? editRecord.payrollDate ? formatSystemDate(editRecord.payrollDate) : "—"
+                      : formatSystemDate(today)}
+                    readOnly
+                    className="bg-slate-50"
+                  />
+                </div>
+                {!isReturnedCorrection && (
+                  <>
+                    <div className="min-w-0 space-y-1">
                       <Label>Contact Number</Label>
                       <Input value={selectedBeneficiaryOption?.contactNumber || ""} placeholder="Auto-filled" disabled className="bg-slate-50" />
                     </div>
-                    <div className="space-y-1">
+                    <div className="min-w-0 space-y-1">
                       <Label>Address</Label>
                       <Input value={selectedBeneficiaryOption?.address || ""} placeholder="Auto-filled" disabled className="bg-slate-50" />
                     </div>
-                    <div className="space-y-1">
-                      <Label>Date Created</Label>
-                      <Input value={today} disabled className="bg-slate-50" />
-                    </div>
-                    <div className="space-y-1">
-                      <Label>Prepared By</Label>
-                      <Input value={user.name} disabled className="bg-slate-50" />
-                    </div>
+                  </>
+                )}
+                <div className="min-w-0 space-y-1">
+                  <Label>Prepared By</Label>
+                  <Input value={isReturnedCorrection ? editRecord?.preparedByName || user.name : user.name} disabled className="bg-slate-50" />
+                </div>
+              </div>
+              {isReturnedCorrection && <details className="mt-3 rounded-md border border-slate-200 px-3 py-2">
+                <summary className="w-fit cursor-pointer select-none text-sm font-medium text-slate-700">Beneficiary contact details</summary>
+                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="min-w-0 space-y-1">
+                    <Label>Contact Number</Label>
+                    <Input value={selectedBeneficiaryOption?.contactNumber || ""} placeholder="Not available" disabled className="bg-slate-50" />
                   </div>
-                </CardContent>
+                  <div className="min-w-0 space-y-1">
+                    <Label>Address</Label>
+                    <Input value={selectedBeneficiaryOption?.address || ""} placeholder="Not available" disabled className="bg-slate-50" />
+                  </div>
+                </div>
+              </details>}
+            </CardContent>
           </Card>
 
           {/* Section B: Production Records from Production Clerk */}
-          <Card>
+          <Card
+            id="payroll-correction-production-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-production-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
               <div className="flex items-center justify-between">
-                <CardTitle className="text-base text-emerald-700">Production Records from Production Clerk</CardTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle className="text-base text-emerald-700">{isReturnedCorrection ? "Production Records" : "Production Records from Production Clerk"}</CardTitle>
+                  {correctionNeedsReviewBadge("payroll-correction-production-section")}
+                </div>
                 <p className="text-xs text-muted-foreground">Read-only</p>
               </div>
             </CardHeader>
             <CardContent className="p-4 pt-2 space-y-3">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-production-section" discrepancies={productionCorrectionNoticeDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
+              {managerUsdMode ? (
+                <PayrollPricingBreakdown
+                  preview={pricingPreview}
+                  loading={pricingPreviewLoading}
+                  error={pricingPreviewError}
+                  productionLoading={isProductionSourcesLoading}
+                  productionError={currentProductionSourcesError}
+                  hasProductionContext={hasProductionContext}
+                  hasEligibleSources={matchedProductionRecords.length > 0}
+                  existingSubmittedPayrollSlipNo={existingSubmittedPayroll?.slipNo}
+                  compactCorrectionView={isReturnedCorrection}
+                  correctionDiscrepancy={isReturnedCorrection ? productionCorrectionDiscrepancy : null}
+                  onRetry={() => setProductionSourceReloadKey((current) => current + 1)}
+                  onViewExistingPayroll={existingSubmittedPayroll ? () => onViewExistingPayroll(existingSubmittedPayroll) : undefined}
+                />
+              ) : (
+                <>
               <div className="w-full overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -1235,25 +2216,49 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                       <TableHead className="text-right">Class B Boxes</TableHead>
                       <TableHead className="text-right">Special Product</TableHead>
                       <TableHead className="text-right">Total Boxes</TableHead>
+                      {managerUsdMode && <TableHead>Applied Rate Version</TableHead>}
+                      {managerUsdMode && <TableHead className="text-right">USD-to-PHP</TableHead>}
                     </TableRow>
                   </TableHeader>
                 <TableBody>
-                  {matchedProductionRecords.length === 0 ? (
+                  {isProductionSourcesLoading ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center text-muted-foreground h-16">
-                        No verified production records found for the selected beneficiary and payroll period.
+                      <TableCell colSpan={managerUsdMode ? 8 : 6} className="text-center text-muted-foreground h-16">
+                        Loading production records...
+                      </TableCell>
+                    </TableRow>
+                  ) : currentProductionSourcesError ? (
+                    <TableRow>
+                      <TableCell colSpan={managerUsdMode ? 8 : 6} className="text-center text-muted-foreground h-16">
+                        <span>{currentProductionSourcesError}</span>{" "}
+                        <Button type="button" variant="ghost" size="sm" onClick={() => setProductionSourceReloadKey((current) => current + 1)}>
+                          Retry
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ) : matchedProductionRecords.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={managerUsdMode ? 8 : 6} className="text-center text-muted-foreground h-16">
+                        No available production records for this beneficiary and payroll period.
                       </TableCell>
                     </TableRow>
                   ) : (
                     matchedProductionRecords.map((record) => (
-                      <TableRow key={record.refNo}>
-                        <TableCell className="font-medium">{record.refNo}</TableCell>
-                        <TableCell>{record.harvestDate}</TableCell>
-                        <TableCell className="text-right">{record.classA}</TableCell>
-                        <TableCell className="text-right">{record.classB}</TableCell>
-                        <TableCell className="text-right">{record.special}</TableCell>
-                        <TableCell className="text-right font-semibold">{record.total}</TableCell>
-                      </TableRow>
+                      (() => {
+                        const pricedSource = pricingPreview?.sources.find((source) => source.source_table === record.sourceTable && source.source_record_id === record.dbId);
+                        return (
+                          <TableRow key={`${record.sourceTable}:${record.dbId}`}>
+                            <TableCell className="font-medium">{record.refNo}</TableCell>
+                            <TableCell>{record.harvestDate}</TableCell>
+                            <TableCell className="text-right">{formatPayrollQuantity(record.classA)}</TableCell>
+                            <TableCell className="text-right">{formatPayrollQuantity(record.classB)}</TableCell>
+                            <TableCell className="text-right">{formatPayrollQuantity(record.special)}</TableCell>
+                            <TableCell className="text-right font-semibold">{formatPayrollQuantity(record.total)}</TableCell>
+                            {managerUsdMode && <TableCell className="max-w-44 break-all text-xs">{pricingPreviewLoading ? "Resolving…" : pricedSource?.applied_rate_version_id ?? "Unavailable"}</TableCell>}
+                            {managerUsdMode && <TableCell className="text-right whitespace-nowrap">{pricedSource ? formatPayrollPricingAmount(pricedSource.usd_to_php_rate, "PHP") : "—"}</TableCell>}
+                          </TableRow>
+                        );
+                      })()
                     ))
                   )}
                 </TableBody>
@@ -1294,15 +2299,26 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                   )}
                 </div>
               )}
+                </>
+              )}
             </CardContent>
           </Card>
 
           {/* Section C: Earnings Computation */}
-          <Card>
+          {!managerUsdMode && (
+          <Card
+            id="payroll-correction-earnings-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-earnings-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
-              <CardTitle className="text-base text-emerald-700">Earnings Computation</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base text-emerald-700">Earnings Computation</CardTitle>
+                {correctionNeedsReviewBadge("payroll-correction-earnings-section")}
+              </div>
             </CardHeader>
             <CardContent className="p-4 pt-2 space-y-3">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-earnings-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
               <div className="w-full overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -1318,73 +2334,82 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                     <TableCell>Class A — Big Hands</TableCell>
                     <TableCell className="text-right">{classABigBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassABigHands} onChange={setPriceClassABigHands} label="Class A Big Hands rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassABigHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassABigHands, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Class A — Small Hands</TableCell>
                     <TableCell className="text-right">{classASmallBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassASmallHands} onChange={setPriceClassASmallHands} label="Class A Small Hands rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassASmallHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassASmallHands, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Class A — CPs</TableCell>
                     <TableCell className="text-right">{classACpBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassACps} onChange={setPriceClassACps} label="Class A CPs rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassACps.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassACps, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="bg-emerald-50/50">
                     <TableCell className="font-semibold">Class A Total</TableCell>
                     <TableCell className="text-right font-semibold">{classABoxes}</TableCell><TableCell />
-                    <TableCell className="text-right font-semibold">&#8369;{subtotalA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right font-semibold">{formatPayrollCurrencyAmount(subtotalA, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Class B — Big Hands</TableCell>
                     <TableCell className="text-right">{classBBigBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassBBigHands} onChange={setPriceClassBBigHands} label="Class B Big Hands rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassBBigHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassBBigHands, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Class B — Small Hands</TableCell>
                     <TableCell className="text-right">{classBSmallBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassBSmallHands} onChange={setPriceClassBSmallHands} label="Class B Small Hands rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassBSmallHands.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassBSmallHands, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Class B — CPs</TableCell>
                     <TableCell className="text-right">{classBCpBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceClassBCps} onChange={setPriceClassBCps} label="Class B CPs rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalClassBCps.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalClassBCps, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="bg-amber-50/50">
                     <TableCell className="font-semibold">Class B Total</TableCell>
                     <TableCell className="text-right font-semibold">{classBBoxes}</TableCell><TableCell />
-                    <TableCell className="text-right font-semibold">&#8369;{subtotalB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right font-semibold">{formatPayrollCurrencyAmount(subtotalB, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow>
                     <TableCell>Special Product</TableCell>
                     <TableCell className="text-right">{specialBoxes}</TableCell>
                     <TableCell className="text-right"><CurrencyInput value={priceSpecial} onChange={setPriceSpecial} label="Special Product rate per box" /></TableCell>
-                    <TableCell className="text-right">&#8369;{subtotalSpecial.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(subtotalSpecial, "PHP")}</TableCell>
                   </TableRow>
                 </TableBody>
                 </Table>
               </div>
               <div className="flex justify-between items-center p-3 bg-emerald-50 rounded-md">
                 <span className="font-semibold text-emerald-700">Gross Income</span>
-                <span className="text-xl font-bold text-emerald-700">&#8369;{grossIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                <span className="text-xl font-bold text-emerald-700">{formatPayrollCurrencyAmount(grossIncome, "PHP")}</span>
               </div>
             </CardContent>
           </Card>
+          )}
 
           {/* Section D: Material Credit Deductions */}
-          <Card>
+          <Card
+            id="payroll-correction-credits-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-credits-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
               <div className="flex items-center justify-between">
-                <CardTitle className="text-base text-amber-700">Credit Materials from Inventory Bookkeeper</CardTitle>
+                <div className="flex flex-wrap items-center gap-2">
+                  <CardTitle className="text-base text-amber-700">{isReturnedCorrection ? "Material Credit Deductions" : "Credit Materials from Inventory Bookkeeper"}</CardTitle>
+                  {correctionNeedsReviewBadge("payroll-correction-credits-section")}
+                </div>
                 <p className="text-xs text-muted-foreground">Read-only</p>
               </div>
             </CardHeader>
             <CardContent className="p-4 pt-2 space-y-3">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-credits-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
               <div className="w-full overflow-x-auto">
                 <Table>
                   <TableHeader>
@@ -1394,14 +2419,14 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                       <TableHead>Material Name</TableHead>
                       <TableHead className="text-right">Quantity</TableHead>
                       <TableHead>Unit</TableHead>
-                      <TableHead className="text-right">Remaining Balance</TableHead>
+                      {!shouldCondenseCreditBalances && <TableHead className="text-right">Remaining Balance</TableHead>}
                       <TableHead className="text-right">Amount Charged</TableHead>
                     </TableRow>
                   </TableHeader>
                 <TableBody>
                   {creditMaterials.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={7} className="text-center text-muted-foreground h-16">
+                      <TableCell colSpan={shouldCondenseCreditBalances ? 6 : 7} className="text-center text-muted-foreground h-16">
                         No credit material deductions found for this beneficiary.
                       </TableCell>
                     </TableRow>
@@ -1411,29 +2436,50 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                         <TableCell className="font-medium">{credit.refNo}</TableCell>
                         <TableCell>{credit.dateIssued}</TableCell>
                         <TableCell>{credit.materialName}</TableCell>
-                        <TableCell className="text-right">{credit.quantity}</TableCell>
+                        <TableCell className="text-right">{formatPayrollQuantity(credit.quantity)}</TableCell>
                         <TableCell>{credit.unit}</TableCell>
-                        <TableCell className="text-right">&#8369;{credit.remaining.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                        <TableCell className="text-right">&#8369;{credit.amountCharged.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                        {!shouldCondenseCreditBalances && <TableCell className="text-right">{formatPayrollCurrencyAmount(credit.remaining, "PHP")}</TableCell>}
+                        <TableCell className="text-right">{formatPayrollCurrencyAmount(credit.amountCharged, "PHP")}</TableCell>
                       </TableRow>
                     ))
                   )}
                 </TableBody>
                 </Table>
               </div>
+              {shouldCondenseCreditBalances && (
+                <details className="text-xs text-muted-foreground">
+                  <summary className="w-fit cursor-pointer select-none hover:text-slate-700">View remaining balance details</summary>
+                  <ul className="mt-2 space-y-1">
+                    {creditMaterials.map((credit) => (
+                      <li key={credit.refNo} className="flex flex-wrap justify-between gap-x-4">
+                        <span className="break-all">{credit.refNo}</span>
+                        <span>Remaining balance: {formatPayrollCurrencyAmount(credit.remaining, "PHP")}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
               <div className="flex justify-between items-center p-3 bg-amber-50 rounded-md">
                 <span className="font-semibold text-amber-700">Total Material Credit Deductions</span>
-                <span className="text-xl font-bold text-amber-700">&#8369;{totalCreditDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                <span className="text-xl font-bold text-amber-700">{displayCreditDeductions}</span>
               </div>
             </CardContent>
           </Card>
 
           {/* Section E: Labor Cost */}
-          <Card>
+          <Card
+            id="payroll-correction-labor-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-labor-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
-              <CardTitle className="text-base">Labor Cost</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base">Labor Cost</CardTitle>
+                {correctionNeedsReviewBadge("payroll-correction-labor-section")}
+              </div>
             </CardHeader>
             <CardContent className="p-4 pt-2">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-labor-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
               <div className="grid grid-cols-1 gap-x-3 gap-y-1.5 lg:grid-cols-[260px_1fr]">
                 <Label htmlFor="labor-cost-amount" className="lg:col-start-1">Labor Cost Amount</Label>
                 <div className="relative lg:col-start-1 lg:row-start-2">
@@ -1451,18 +2497,28 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                     className="h-9 pl-7 text-right"
                   />
                 </div>
-                <div className="flex h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-muted-foreground lg:col-start-2 lg:row-start-2">
-                  Leave this as &#8369;0.00 when no labor charge applies to this payroll.
+                <div className={isReturnedCorrection
+                  ? "flex h-9 items-center text-sm text-muted-foreground lg:col-start-2 lg:row-start-2"
+                  : "flex h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-muted-foreground lg:col-start-2 lg:row-start-2"}
+                >
+                  {isReturnedCorrection ? "Enter ₱0.00 if not applicable." : "Leave this as ₱0.00 when no labor charge applies to this payroll."}
                 </div>
               </div>
             </CardContent>
           </Card>
 
           {/* Section F: Other Authorized Deductions */}
-          <Card>
-            <CardHeader className="p-4 pb-2 flex-col items-start gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <CardTitle className="text-base">Other Authorized Deductions</CardTitle>
-              <div className="flex flex-col gap-2 sm:flex-row">
+          <Card
+            id="payroll-correction-other-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-other-section")}`}
+          >
+            <CardHeader className={isReturnedCorrection ? "flex-col items-start gap-3 p-4 pb-2 sm:flex-row sm:items-center sm:justify-between" : "p-4 pb-2"}>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base">Other Authorized Deductions</CardTitle>
+                {correctionNeedsReviewBadge("payroll-correction-other-section")}
+              </div>
+              <div className={isReturnedCorrection ? "flex flex-wrap gap-2" : "flex flex-col gap-2 sm:flex-row"}>
                 <Button
                   variant="outline"
                   size="sm"
@@ -1476,14 +2532,18 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
               </div>
             </CardHeader>
             <CardContent className="p-4 pt-2">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-other-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
               {otherDeductions.length === 0 ? (
                 <div className="text-center text-muted-foreground py-5 border rounded-md bg-slate-50">
                   No authorized deductions added.
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className={isReturnedCorrection ? "space-y-2" : "space-y-3"}>
                   {otherDeductions.map((deduction, i) => (
-                    <div key={i} className="border rounded-md p-3 bg-slate-50 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_180px_auto] gap-3 items-start">
+                    <div key={i} className={isReturnedCorrection
+                      ? "grid grid-cols-1 items-center gap-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 sm:grid-cols-[minmax(0,1fr)_180px_auto]"
+                      : "grid grid-cols-1 items-start gap-3 rounded-md border bg-slate-50 p-3 lg:grid-cols-[minmax(0,1fr)_180px_auto]"}
+                    >
                       <Select
                         value={deduction.type}
                         onValueChange={(value) => {
@@ -1518,9 +2578,16 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                             }}
                           />
                         </div>
-                        <div className="mt-1 text-right text-[11px] text-muted-foreground">
-                          Minimum: &#8369;{MIN_AUTHORIZED_DEDUCTION_AMOUNT.toLocaleString("en-US", { minimumFractionDigits: 2 })}
-                        </div>
+                        {isReturnedCorrection && (parseFloat(deduction.amount) || 0) < MIN_AUTHORIZED_DEDUCTION_AMOUNT && (
+                          <div className="mt-1 text-right text-[11px] text-red-600">
+                            Minimum {formatPayrollCurrencyAmount(MIN_AUTHORIZED_DEDUCTION_AMOUNT, "PHP")}
+                          </div>
+                        )}
+                        {!isReturnedCorrection && (
+                          <div className="mt-1 text-right text-[11px] text-muted-foreground">
+                            Minimum: {formatPayrollCurrencyAmount(MIN_AUTHORIZED_DEDUCTION_AMOUNT, "PHP")}
+                          </div>
+                        )}
                       </div>
                       <Button
                         variant="ghost"
@@ -1554,52 +2621,106 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
             </DialogContent>
           </Dialog>
 
+          {managerUsdMode && (
+            <div
+              id="payroll-correction-summary-section"
+              tabIndex={-1}
+              className={`scroll-mt-8 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-summary-section")}`}
+            >
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-summary-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
+            <PayrollPricingSummary
+              preview={pricingPreview}
+              summary={managerPricingSummary}
+              loading={pricingPreviewLoading}
+              error={pricingPreviewError}
+              inputError={managerPricingSummaryError}
+              productionLoading={isProductionSourcesLoading}
+              productionError={currentProductionSourcesError}
+              hasProductionContext={hasProductionContext}
+              hasEligibleSources={matchedProductionRecords.length > 0}
+              existingSubmittedPayrollSlipNo={existingSubmittedPayroll?.slipNo}
+              compactCorrectionView={isReturnedCorrection}
+            />
+            </div>
+          )}
+
           {/* Section G: Final Payroll Summary */}
-          <Card className="border-emerald-200 bg-gradient-to-br from-emerald-50 to-white">
+          {!managerUsdMode && (
+          <Card
+            id="payroll-correction-summary-section"
+            tabIndex={-1}
+            className={`scroll-mt-8 border-emerald-200 bg-gradient-to-br from-emerald-50 to-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-summary-section")}`}
+          >
             <CardHeader className="p-4 pb-2">
-              <CardTitle className="text-base text-emerald-700">Final Payroll Summary</CardTitle>
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-base text-emerald-700">{isReturnedCorrection ? "Consolidated Payroll Summary" : "Final Payroll Summary"}</CardTitle>
+                {correctionNeedsReviewBadge("payroll-correction-summary-section")}
+              </div>
             </CardHeader>
-            <CardContent className="p-4 pt-2 space-y-2">
-              <div className="flex justify-between text-sm">
-                <span>Gross Income</span>
-                <span className="font-semibold">&#8369;{grossIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
-              <div className="flex justify-between text-sm text-amber-700">
-                <span>Material Credit Deductions</span>
-                <span className="font-semibold">-&#8369;{totalCreditDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
-              {previousBalance > 0 && (
-                <div className="flex justify-between text-sm text-red-600">
-                  <span>Previous Unpaid Balance</span>
-                  <span className="font-semibold">-&#8369;{previousBalance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+            <CardContent className="space-y-3 p-4 pt-2">
+              <PayrollCorrectionSectionNotice sectionId="payroll-correction-summary-section" discrepancies={correctionDiscrepancies} activeKey={activeCorrectionKey} managerUsdMode={managerUsdMode} />
+              {isReturnedCorrection ? (
+                <>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="rounded-md bg-slate-50 px-3 py-2">
+                      <div className="text-xs text-muted-foreground">Gross Income</div>
+                      <div className="mt-1 font-semibold tabular-nums">{displayGross}</div>
+                    </div>
+                    <div className="rounded-md bg-rose-50/70 px-3 py-2 text-rose-700">
+                      <div className="text-xs">Total Deductions</div>
+                      <div className="mt-1 font-semibold tabular-nums">{displayTotalDeductions}</div>
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-1 rounded-md bg-emerald-50 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
+                    <span className="font-semibold text-emerald-900">Provisional Net Pay</span>
+                    <span className="text-2xl font-bold tabular-nums text-emerald-800">{displayNet}</span>
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex justify-between text-sm">
+                    <span>Gross Income</span>
+                    <span className="font-semibold">{displayGross}</span>
+                  </div>
+                  <div className="flex justify-between text-sm text-amber-700">
+                    <span>Material Credit Deductions</span>
+                    <span className="font-semibold">−{displayCreditDeductions}</span>
+                  </div>
+                  {previousBalance > 0 && (
+                    <div className="flex justify-between text-sm text-red-600">
+                      <span>Previous Unpaid Balance</span>
+                      <span className="font-semibold">−{formatPayrollCurrencyAmount(previousBalance, "PHP")}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-sm text-red-600">
+                    <span>Labor Cost</span>
+                    <span className="font-semibold">−{formatPayrollCurrencyAmount(laborCostAmount, "PHP")}</span>
+                  </div>
+                  <div className="flex justify-between text-sm text-red-600">
+                    <span>Other Authorized Deductions</span>
+                    <span className="font-semibold">−{formatPayrollCurrencyAmount(otherDeductionsTotal, "PHP")}</span>
+                  </div>
+                  {otherDeductions
+                    .filter((deduction) => (parseFloat(deduction.amount) || 0) > 0)
+                    .map((deduction, index) => (
+                      <div key={`${deduction.type}-${index}`} className="flex justify-between pl-4 text-xs text-red-600">
+                        <span>{deduction.type?.trim() || "Other Deduction"}</span>
+                        <span className="font-medium">−{formatPayrollCurrencyAmount(Number(deduction.amount) || 0, "PHP")}</span>
+                      </div>
+                    ))}
+                  <div className="flex justify-between border-t pt-2 text-sm">
+                    <span className="font-semibold">Total Deductions</span>
+                    <span className="font-semibold text-red-600">{displayTotalDeductions}</span>
+                  </div>
+                  <div className="flex items-center justify-between border-t-2 border-emerald-300 pt-3">
+                    <span className="text-lg font-bold text-emerald-700">Net Income</span>
+                    <span className="text-2xl font-bold text-emerald-700">{displayNet}</span>
+                  </div>
                 </div>
               )}
-              <div className="flex justify-between text-sm text-red-600">
-                <span>Labor Cost</span>
-                <span className="font-semibold">-&#8369;{laborCostAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
-              <div className="flex justify-between text-sm text-red-600">
-                <span>Other Authorized Deductions</span>
-                <span className="font-semibold">-&#8369;{otherDeductionsTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
-              {otherDeductions
-                .filter((deduction) => (parseFloat(deduction.amount) || 0) > 0)
-                .map((deduction, index) => (
-                  <div key={`${deduction.type}-${index}`} className="flex justify-between pl-4 text-xs text-red-600">
-                    <span>{deduction.type?.trim() || "Other Deduction"}</span>
-                    <span className="font-medium">-PHP {(parseFloat(deduction.amount) || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-                  </div>
-                ))}
-              <div className="border-t pt-2 flex justify-between text-sm">
-                <span className="font-semibold">Total Deductions</span>
-                <span className="font-semibold text-red-600">&#8369;{totalDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
-              <div className="border-t-2 border-emerald-300 pt-3 flex justify-between items-center">
-                <span className="text-lg font-bold text-emerald-700">Net Income</span>
-                <span className="text-2xl font-bold text-emerald-700">&#8369;{netIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
-              </div>
             </CardContent>
           </Card>
+          )}
 
           {/* Section H: Payroll Tracking */}
           <Card>
@@ -1607,8 +2728,8 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
               <CardTitle className="text-base">Payroll Tracking</CardTitle>
             </CardHeader>
             <CardContent className="p-4 pt-2 space-y-3">
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
-                <div className="space-y-1">
+              <div className={`grid grid-cols-1 gap-3 ${isReturnedCorrection ? "lg:grid-cols-2" : "lg:grid-cols-3"}`}>
+                {!isReturnedCorrection && <div className="space-y-1">
                   <Label>Payroll Slip Number</Label>
                   <Input
                     value={editRecord?.slipNo || nextSlipNo}
@@ -1616,7 +2737,7 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                     disabled
                     className="bg-slate-50"
                   />
-                </div>
+                </div>}
                 <div className="space-y-1">
                   <Label>Validation Status</Label>
                   <div>
@@ -1648,10 +2769,11 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
               </div>
             </CardContent>
           </Card>
+          </div>
         </div>
 
         {/* Sticky Footer with Buttons */}
-        <div className="bg-white border-t border-slate-200 px-4 py-3 sm:px-5">
+        <div className={`border-t border-slate-200 bg-white px-4 py-3 sm:px-5 ${isReturnedCorrection ? "z-10 shrink-0 shadow-[0_-4px_12px_rgba(15,23,42,0.04)]" : ""}`}>
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
             <Button variant="outline" onClick={handleClose} disabled={!!savingAction}>Cancel</Button>
             {editRecord ? (
@@ -1660,7 +2782,7 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                   variant="outline"
                   className="border-emerald-600 text-emerald-700 hover:bg-emerald-50"
                   onClick={() => handleSave("Draft")}
-                  disabled={!!savingAction}
+                  disabled={!!savingAction || isProductionSourcesLoading || !!currentProductionSourcesError || managerPricingUnavailable}
                 >
                   {savingAction === "draft" ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
                   {savingAction === "draft" ? "Updating..." : "Update Draft"}
@@ -1668,7 +2790,7 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                 <Button
                   className="bg-emerald-600 hover:bg-emerald-700"
                   onClick={() => handleSave("Submitted for Validation")}
-                  disabled={!!savingAction}
+                  disabled={!!savingAction || isProductionSourcesLoading || !!currentProductionSourcesError || managerPricingUnavailable}
                 >
                   {savingAction === "submit" ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Send className="h-4 w-4 mr-1" />}
                   {savingAction === "submit"
@@ -1682,7 +2804,7 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                   variant="outline"
                   className="border-emerald-600 text-emerald-700 hover:bg-emerald-50"
                   onClick={() => handleSave("Draft")}
-                  disabled={!!savingAction}
+                  disabled={!!savingAction || isProductionSourcesLoading || !!currentProductionSourcesError || managerPricingUnavailable}
                 >
                   {savingAction === "draft" ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Save className="h-4 w-4 mr-1" />}
                   {savingAction === "draft" ? "Saving..." : "Save as Draft"}
@@ -1690,7 +2812,7 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, beneficiar
                 <Button
                   className="bg-emerald-600 hover:bg-emerald-700"
                   onClick={() => handleSave("Submitted for Validation")}
-                  disabled={!!savingAction}
+                  disabled={!!savingAction || isProductionSourcesLoading || !!currentProductionSourcesError || managerPricingUnavailable}
                 >
                   {savingAction === "submit" ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Send className="h-4 w-4 mr-1" />}
                   {savingAction === "submit" ? "Submitting..." : "Submit for Validation"}
@@ -1768,6 +2890,15 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
     },
     special: sourceTotal((record) => record.special, specialBoxes),
   };
+  const managerPricingSources = mapPayrollPricingSources(
+    slip.pricingSources,
+    sourceProductionRecords.map((record) => ({
+      source_table: record.sourceTable,
+      id: record.dbId,
+      record_no: record.refNo,
+    })),
+  );
+  const isManagerUsdPriced = slip.pricingCalculationRuleId != null;
 
   // Pricing
   const priceClassA = slip.classAPrice ?? 0;
@@ -1851,7 +2982,7 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
 
   const downloadPdf = () => {
     const doc = new jsPDF();
-    const moneyText = (value: number) => `PHP ${value.toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+    const moneyText = (value: number | string) => formatPayrollCurrencyAmount(value, "PHP");
     let y = 18;
 
     doc.setFontSize(16);
@@ -1880,8 +3011,8 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
       ["Legacy Class B", productionData.classB.total, priceClassB, subtotalClassB] as const,
       ["Special Product", productionData.special, priceSpecial, subtotalSpecial] as const,
     ]).forEach(([label, boxes, price, subtotal]) => {
-      doc.text(`${label}: ${boxes} boxes x ${moneyText(Number(price))}`, 18, y);
-      doc.text(moneyText(Number(subtotal)), 150, y, { align: "right" });
+      doc.text(`${label}: ${formatPayrollQuantity(boxes)} boxes x ${moneyText(price)}`, 18, y);
+      doc.text(moneyText(subtotal), 150, y, { align: "right" });
       y += 6;
     });
     doc.text("Gross Income", 18, y);
@@ -1899,12 +3030,12 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
       ["Other Authorized Deductions", otherAuthorizedDeductionsTotal],
     ].forEach(([label, amount]) => {
       doc.text(String(label), 18, y);
-      doc.text(moneyText(Number(amount)), 150, y, { align: "right" });
+      doc.text(moneyText(amount), 150, y, { align: "right" });
       y += 6;
     });
     displayedOtherAuthorizedDeductionItems.forEach((deduction) => {
       doc.text(`  ${deduction.type}`, 22, y);
-      doc.text(moneyText(Number(deduction.amount)), 150, y, { align: "right" });
+      doc.text(moneyText(deduction.amount), 150, y, { align: "right" });
       y += 6;
     });
     doc.text("Total Deductions", 18, y);
@@ -2074,6 +3205,22 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                   </div>
                 </CardHeader>
                 <CardContent className="pt-5 px-6 pb-5 space-y-4">
+                  {isManagerUsdPriced ? (
+                    managerPricingSources.length > 0 ? (
+                      <PayrollPricingSnapshotDetails
+                        sources={managerPricingSources}
+                        exactGross={slip.exactGrossPhp}
+                        roundingAdjustment={slip.grossRoundingAdjustmentPhp}
+                        gross={slip.grossAmountExact}
+                        deductions={slip.totalDeductionsExact}
+                        net={slip.netAmountExact}
+                        ruleId={slip.pricingCalculationRuleId}
+                      />
+                    ) : (
+                      <p className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">Saved per-harvest pricing snapshots are unavailable. Review and submission are blocked until the saved source pricing can be reconciled.</p>
+                    )
+                  ) : (
+                  <>
                   <div className="w-full overflow-x-auto">
                     <div className="border rounded-lg overflow-hidden">
                       <Table>
@@ -2090,23 +3237,23 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                           <TableRow key={item.label} className="hover:bg-emerald-50/50">
                             <TableCell className="font-semibold py-3">{item.label}</TableCell>
                             <TableCell className="text-right py-3">{item.quantity}</TableCell>
-                            <TableCell className="text-right py-3">&#8369;{(item.rate ?? 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                            <TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{item.subtotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                            <TableCell className="text-right py-3">{formatPayrollCurrencyAmount(item.rate ?? 0, "PHP")}</TableCell>
+                            <TableCell className="text-right font-bold text-emerald-700 py-3">{formatPayrollCurrencyAmount(item.subtotal, "PHP")}</TableCell>
                           </TableRow>
                         )) : <>
-                          <TableRow><TableCell className="font-semibold py-3">Legacy Class A</TableCell><TableCell className="text-right py-3">{productionData.classA.total}</TableCell><TableCell className="text-right py-3">&#8369;{priceClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassA.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell></TableRow>
-                          <TableRow><TableCell className="font-semibold py-3">Legacy Class B</TableCell><TableCell className="text-right py-3">{productionData.classB.total}</TableCell><TableCell className="text-right py-3">&#8369;{priceClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalClassB.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell></TableRow>
+                          <TableRow><TableCell className="font-semibold py-3">Legacy Class A</TableCell><TableCell className="text-right py-3">{formatPayrollQuantity(productionData.classA.total)}</TableCell><TableCell className="text-right py-3">{formatPayrollCurrencyAmount(priceClassA, "PHP")}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">{formatPayrollCurrencyAmount(subtotalClassA, "PHP")}</TableCell></TableRow>
+                          <TableRow><TableCell className="font-semibold py-3">Legacy Class B</TableCell><TableCell className="text-right py-3">{formatPayrollQuantity(productionData.classB.total)}</TableCell><TableCell className="text-right py-3">{formatPayrollCurrencyAmount(priceClassB, "PHP")}</TableCell><TableCell className="text-right font-bold text-emerald-700 py-3">{formatPayrollCurrencyAmount(subtotalClassB, "PHP")}</TableCell></TableRow>
                           <TableRow><TableCell colSpan={4} className="text-amber-700">Legacy three-rate record — historical rates are displayed read-only.</TableCell></TableRow>
                         </>}
                         <TableRow className="hover:bg-emerald-50/50">
                           <TableCell className="font-semibold py-3">Special Product</TableCell>
                           <TableCell className="text-right py-3">{productionData.special}</TableCell>
-                          <TableCell className="text-right py-3">&#8369;{priceSpecial.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                          <TableCell className="text-right font-bold text-emerald-700 py-3">&#8369;{subtotalSpecial.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                          <TableCell className="text-right py-3">{formatPayrollCurrencyAmount(priceSpecial, "PHP")}</TableCell>
+                          <TableCell className="text-right font-bold text-emerald-700 py-3">{formatPayrollCurrencyAmount(subtotalSpecial, "PHP")}</TableCell>
                         </TableRow>
                         <TableRow className="border-t-2 border-emerald-400 bg-emerald-50">
                           <TableCell colSpan={3} className="font-bold text-emerald-700 py-4">GROSS INCOME <span className="text-muted-foreground font-normal text-sm ml-2">({totalBoxesProduction} Boxes Total)</span></TableCell>
-                          <TableCell className="text-right font-bold text-emerald-700 text-xl py-4">&#8369;{grossIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                          <TableCell className="text-right font-bold text-emerald-700 text-xl py-4">{formatPayrollCurrencyAmount(grossIncome, "PHP")}</TableCell>
                         </TableRow>
                       </TableBody>
                       </Table>
@@ -2126,7 +3273,7 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 sm:gap-8">
                         <div>
                           <p className="font-bold mb-3 text-emerald-700 border-b-2 border-emerald-300 pb-2">
-                            Class A Boxes ({productionData.classA.total})
+                            Class A Boxes ({formatPayrollQuantity(productionData.classA.total)})
                           </p>
                           <div className="space-y-2">
                             <div className="flex justify-between py-1">
@@ -2145,7 +3292,7 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                         </div>
                         <div>
                           <p className="font-bold mb-3 text-amber-700 border-b-2 border-amber-300 pb-2">
-                            Class B Boxes ({productionData.classB.total})
+                            Class B Boxes ({formatPayrollQuantity(productionData.classB.total)})
                           </p>
                           <div className="space-y-2">
                             <div className="flex justify-between py-1">
@@ -2164,6 +3311,8 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                         </div>
                       </div>
                     </div>
+                  )}
+                  </>
                   )}
                 </CardContent>
               </Card>
@@ -2207,11 +3356,11 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                                 <TableCell className="font-semibold py-3">{material.refNo}</TableCell>
                                 <TableCell className="py-3">{material.dateIssued}</TableCell>
                                 <TableCell className="py-3">{material.materialName}</TableCell>
-                                <TableCell className="text-right py-3">{material.quantity} {material.unit}</TableCell>
-                                <TableCell className="text-right py-3">&#8369;{material.unitPrice.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
-                                <TableCell className="text-right font-bold py-3">&#8369;{material.totalCredit.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                                <TableCell className="text-right py-3">{formatPayrollQuantity(material.quantity)} {material.unit}</TableCell>
+                                <TableCell className="text-right py-3">{formatPayrollCurrencyAmount(material.unitPrice, "PHP")}</TableCell>
+                                <TableCell className="text-right font-bold py-3">{formatPayrollCurrencyAmount(material.totalCredit, "PHP")}</TableCell>
                                 <TableCell className={`text-right font-bold py-3 ${material.deductionApplied > material.totalCredit ? 'text-red-600' : 'text-amber-700'}`}>
-                                  &#8369;{material.deductionApplied.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                                  {formatPayrollCurrencyAmount(material.deductionApplied, "PHP")}
                                   {material.deductionApplied > material.totalCredit && <span className="ml-1"></span>}
                                 </TableCell>
                               </TableRow>
@@ -2231,7 +3380,7 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
 
                   <div className="flex justify-between items-center p-4 bg-gradient-to-r from-amber-50 to-orange-50 rounded-lg border-2 border-amber-300">
                     <span className="font-bold text-amber-700">Total Material Credit Deductions</span>
-                    <span className="font-bold text-amber-700 text-2xl">&#8369;{totalMaterialDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                    <span className="font-bold text-amber-700 text-2xl">{formatPayrollCurrencyAmount(totalMaterialDeductions, "PHP")}</span>
                   </div>
                 </CardContent>
             </Card>
@@ -2261,44 +3410,44 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                 <TableBody>
                   <TableRow className="hover:bg-emerald-50/30">
                     <TableCell className="py-4 font-semibold">Gross Income</TableCell>
-                    <TableCell className="text-right py-4 font-bold text-emerald-700 text-lg whitespace-nowrap">&#8369;{grossIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-bold text-emerald-700 text-lg whitespace-nowrap">{isManagerUsdPriced ? formatExactPricingAmount(slip.grossAmountExact, "PHP") : formatPayrollCurrencyAmount(grossIncome, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="hover:bg-amber-50/30">
                     <TableCell className="py-4 pl-8">Material Credit Deductions</TableCell>
-                    <TableCell className="text-right py-4 font-semibold text-amber-700 whitespace-nowrap">&#8369;{totalMaterialDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-semibold text-amber-700 whitespace-nowrap">{formatPayrollCurrencyAmount(totalMaterialDeductions, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="hover:bg-red-50/30">
                     <TableCell className="py-4 pl-8">Previous Unpaid Balance</TableCell>
-                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">&#8369;{previousUnpaid.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">{formatPayrollCurrencyAmount(previousUnpaid, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="hover:bg-red-50/30">
                     <TableCell className="py-4 pl-8">Labor Cost</TableCell>
-                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">&#8369;{laborCostAmount.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">{formatPayrollCurrencyAmount(laborCostAmount, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="hover:bg-red-50/30">
                     <TableCell className="py-4 pl-8">Other Authorized Deductions</TableCell>
-                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">&#8369;{otherAuthorizedDeductionsTotal.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-semibold text-red-600 whitespace-nowrap">{formatPayrollCurrencyAmount(otherAuthorizedDeductionsTotal, "PHP")}</TableCell>
                   </TableRow>
                   {displayedOtherAuthorizedDeductionItems.map((deduction, index) => (
                       <TableRow key={`${deduction.type}-${index}`} className="hover:bg-red-50/20">
                         <TableCell className="py-2 pl-12 text-sm text-muted-foreground">{deduction.type}</TableCell>
                         <TableCell className="text-right py-2 text-sm font-medium text-red-600 whitespace-nowrap">
-                          &#8369;{deduction.amount.toLocaleString('en-US', { minimumFractionDigits: 2 })}
+                          {formatPayrollCurrencyAmount(deduction.amount, "PHP")}
                         </TableCell>
                       </TableRow>
                   ))}
                   <TableRow className="border-t-2 border-red-300 bg-red-50">
                     <TableCell className="py-4 font-bold">Total Deductions</TableCell>
-                    <TableCell className="text-right py-4 font-bold text-red-600 text-lg whitespace-nowrap">&#8369;{totalDeductions.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-4 font-bold text-red-600 text-lg whitespace-nowrap">{isManagerUsdPriced ? formatExactPricingAmount(slip.totalDeductionsExact, "PHP") : formatPayrollCurrencyAmount(totalDeductions, "PHP")}</TableCell>
                   </TableRow>
                   <TableRow className="border-t-4 border-emerald-400 bg-gradient-to-r from-emerald-100 to-emerald-50">
                     <TableCell className="py-6 font-bold text-emerald-700 text-lg">NET INCOME <span className="text-muted-foreground font-normal text-sm ml-2">(Amount to be released)</span></TableCell>
-                    <TableCell className="text-right py-6 font-bold text-emerald-700 text-2xl whitespace-nowrap sm:text-3xl">&#8369;{netIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</TableCell>
+                    <TableCell className="text-right py-6 font-bold text-emerald-700 text-2xl whitespace-nowrap sm:text-3xl">{isManagerUsdPriced ? formatExactPricingAmount(slip.netAmountExact, "PHP") : formatPayrollCurrencyAmount(netIncome, "PHP")}</TableCell>
                   </TableRow>
                   {Math.abs(netIncome - slip.netIncome) > 0.01 && (
                     <TableRow className="bg-red-50 border-2 border-red-400">
                       <TableCell colSpan={2} className="py-3 text-center">
-                        <span className="text-red-600 font-bold">WARNING: Net income mismatch detected. Expected: &#8369;{slip.netIncome.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span>
+                        <span className="text-red-600 font-bold">WARNING: Net income mismatch detected. Expected: {formatPayrollCurrencyAmount(slip.netIncome, "PHP")}</span>
                       </TableCell>
                     </TableRow>
                   )}

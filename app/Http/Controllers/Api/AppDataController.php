@@ -3,14 +3,20 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Http\RequestSchemaMetadata;
+use App\Services\PayrollDemoApprovalPolicy;
+use App\Services\PayrollSettlementService;
+use App\Services\PerHarvestPricingCalculator;
+use Brick\Math\BigDecimal;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 class AppDataController extends Controller
 {
+    private ?RequestSchemaMetadata $requestSchemaMetadata = null;
+
     public function __invoke(Request $request): JsonResponse
     {
         $role = (string) $request->attributes->get('authenticated_role', '');
@@ -19,14 +25,30 @@ class AppDataController extends Controller
         abort_if($role === '', 403, 'The authenticated role could not be verified.');
         abort_if($requestedRole !== '' && $requestedRole !== $role, 403, 'Requested application data is outside your assigned role.');
 
+        $this->requestSchemaMetadata = RequestSchemaMetadata::forRequest($request);
+
+        try {
+            return $this->buildResponseForRole($role, app(PayrollDemoApprovalPolicy::class));
+        } finally {
+            $this->requestSchemaMetadata = null;
+        }
+    }
+
+    private function buildResponseForRole(string $role, PayrollDemoApprovalPolicy $demoApprovalPolicy): JsonResponse
+    {
         $payload = $this->emptyPayload();
 
         switch ($role) {
             case 'production_clerk':
-                $payload['beneficiaries'] = $this->beneficiaries();
-                $payload['harvesters'] = $this->harvesters();
-                $payload['harvestRecords'] = $this->harvestRecords();
-                $payload['productionRecords'] = $this->productionRecords();
+                $schemaMetadata = [
+                    'tables' => [],
+                    'columns' => [],
+                ];
+
+                $payload['beneficiaries'] = $this->beneficiaries($schemaMetadata);
+                $payload['harvesters'] = $this->activeHarvesterMasterRecords($schemaMetadata);
+                $payload['harvestRecords'] = $this->harvestRecords($schemaMetadata, includeHarvesterId: true);
+                $payload['productionRecords'] = $this->productionRecords($schemaMetadata);
                 break;
 
             case 'inventory_bookkeeper':
@@ -54,6 +76,7 @@ class AppDataController extends Controller
                 break;
 
             case 'manager_admin':
+                $payload['darbcoCapstoneDemoApprovalEnabled'] = $demoApprovalPolicy->isAuthorizedForCurrentConnection();
                 $payload['beneficiaries'] = $this->beneficiaries();
                 $payload['harvesters'] = $this->harvesters();
                 $payload['inventoryItems'] = $this->inventoryItems();
@@ -88,6 +111,11 @@ class AppDataController extends Controller
         return response()->json($payload);
     }
 
+    private function schemaMetadata(): RequestSchemaMetadata
+    {
+        return $this->requestSchemaMetadata ?? throw new \LogicException('Request schema metadata has not been initialized.');
+    }
+
     private function emptyPayload(): array
     {
         return [
@@ -106,31 +134,85 @@ class AppDataController extends Controller
             'users' => [],
             'harvesters' => [],
             'rolePermissions' => [],
+            'darbcoCapstoneDemoApprovalEnabled' => false,
         ];
     }
 
-    private function harvestRecords(): array
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function productionClerkHasTable(string $table, ?array &$schemaMetadata = null): bool
     {
-        if (! Schema::hasTable('harvest_records')) {
+        if ($schemaMetadata === null) {
+            return $this->schemaMetadata()->hasTable($table);
+        }
+
+        $cacheKey = $this->productionClerkSchemaCacheKey($table);
+
+        if (! array_key_exists($cacheKey, $schemaMetadata['tables'])) {
+            $schemaMetadata['tables'][$cacheKey] = $this->schemaMetadata()->hasTable($table);
+        }
+
+        return $schemaMetadata['tables'][$cacheKey];
+    }
+
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function productionClerkHasColumn(string $table, string $column, ?array &$schemaMetadata = null): bool
+    {
+        if ($schemaMetadata === null) {
+            return $this->schemaMetadata()->hasColumn($table, $column);
+        }
+
+        $tableCacheKey = $this->productionClerkSchemaCacheKey($table);
+
+        if (! array_key_exists($tableCacheKey, $schemaMetadata['columns'])) {
+            $columns = array_map('strtolower', $this->schemaMetadata()->getColumnListing($table));
+            $schemaMetadata['columns'][$tableCacheKey] = array_fill_keys($columns, true);
+        }
+
+        return isset($schemaMetadata['columns'][$tableCacheKey][strtolower($column)]);
+    }
+
+    private function productionClerkSchemaCacheKey(string $table): string
+    {
+        return spl_object_id(DB::connection()).':'.strtolower($table);
+    }
+
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function harvestRecords(?array &$schemaMetadata = null, bool $includeHarvesterId = false): array
+    {
+        if (! $this->productionClerkHasTable('harvest_records', $schemaMetadata)) {
             return [];
         }
 
+        $columns = [
+            'id',
+            'harvest_date',
+            'beneficiary_id',
+            'beneficiary_name',
+            'harvester_name',
+            'buligs_11_weeks',
+            'buligs_12_weeks',
+            'buligs_13_weeks',
+            'buligs_14_weeks',
+            'total_buligs',
+            'created_by',
+            'created_at',
+            'updated_at',
+        ];
+
+        if ($includeHarvesterId) {
+            $columns[] = $this->productionClerkHasColumn('harvest_records', 'harvester_id', $schemaMetadata)
+                ? 'harvester_id'
+                : DB::raw('null as harvester_id');
+        }
+
         return DB::table('harvest_records')
-            ->select([
-                'id',
-                'harvest_date',
-                'beneficiary_id',
-                'beneficiary_name',
-                'harvester_name',
-                'buligs_11_weeks',
-                'buligs_12_weeks',
-                'buligs_13_weeks',
-                'buligs_14_weeks',
-                'total_buligs',
-                'created_by',
-                'created_at',
-                'updated_at',
-            ])
+            ->select($columns)
             ->orderByDesc('harvest_date')
             ->orderByDesc('id')
             ->limit(200)
@@ -138,45 +220,72 @@ class AppDataController extends Controller
             ->all();
     }
 
-    private function beneficiaries(): array
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function activeHarvesterMasterRecords(?array &$schemaMetadata = null): array
     {
-        if (! Schema::hasTable('beneficiaries')) {
+        if (! $this->productionClerkHasTable('harvesters', $schemaMetadata)) {
             return [];
         }
 
-        $nameColumn = Schema::hasColumn('beneficiaries', 'full_name') ? 'full_name' : 'name';
-        $codeColumn = Schema::hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
+        return DB::table('harvesters')
+            ->selectRaw('id, code, full_name as name, first_name, middle_name, last_name, is_active as active')
+            ->where('is_active', true)
+            ->orderBy('full_name')
+            ->orderBy('id')
+            ->get()
+            ->all();
+    }
+
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function beneficiaries(?array &$schemaMetadata = null): array
+    {
+        if (! $this->productionClerkHasTable('beneficiaries', $schemaMetadata)) {
+            return [];
+        }
+
+        $nameColumn = $this->productionClerkHasColumn('beneficiaries', 'full_name', $schemaMetadata) ? 'full_name' : 'name';
+        $codeColumn = $this->productionClerkHasColumn('beneficiaries', 'code', $schemaMetadata) ? 'code' : 'beneficiary_code';
         $columns = [
             'id',
             DB::raw("$codeColumn as code"),
             DB::raw("$nameColumn as name"),
         ];
 
-        if (Schema::hasColumn('beneficiaries', 'created_at')) {
+        foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+            $columns[] = $this->productionClerkHasColumn('beneficiaries', $column, $schemaMetadata)
+                ? $column
+                : DB::raw("null as $column");
+        }
+
+        if ($this->productionClerkHasColumn('beneficiaries', 'created_at', $schemaMetadata)) {
             $columns[] = 'created_at';
         } else {
             $columns[] = DB::raw('null as created_at');
         }
 
-        if (Schema::hasColumn('beneficiaries', 'updated_at')) {
+        if ($this->productionClerkHasColumn('beneficiaries', 'updated_at', $schemaMetadata)) {
             $columns[] = 'updated_at';
         } else {
             $columns[] = DB::raw('null as updated_at');
         }
 
-        if (Schema::hasColumn('beneficiaries', 'is_active')) {
+        if ($this->productionClerkHasColumn('beneficiaries', 'is_active', $schemaMetadata)) {
             $columns[] = DB::raw('is_active as active');
-        } elseif (Schema::hasColumn('beneficiaries', 'active')) {
+        } elseif ($this->productionClerkHasColumn('beneficiaries', 'active', $schemaMetadata)) {
             $columns[] = 'active';
         } else {
             $columns[] = DB::raw('1 as active');
         }
 
-        $contactColumn = $this->beneficiaryContactColumn();
+        $contactColumn = $this->beneficiaryContactColumn($schemaMetadata);
         if ($contactColumn) {
             $columns[] = DB::raw("$contactColumn as contact_number");
         }
-        if (Schema::hasColumn('beneficiaries', 'address')) {
+        if ($this->productionClerkHasColumn('beneficiaries', 'address', $schemaMetadata)) {
             $columns[] = 'address';
         }
 
@@ -188,9 +297,12 @@ class AppDataController extends Controller
             ->all();
     }
 
-    private function productionRecords(): array
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function productionRecords(?array &$schemaMetadata = null): array
     {
-        if (Schema::hasTable('production_records')) {
+        if ($this->productionClerkHasTable('production_records', $schemaMetadata)) {
             $records = DB::table('production_records')
                 ->leftJoin('beneficiaries', 'beneficiaries.id', '=', 'production_records.beneficiary_id')
                 ->selectRaw("'production_records' as source_table, production_records.id, production_records.record_no, production_records.beneficiary_id, production_records.harvest_date, production_records.packing_date, beneficiaries.full_name as beneficiary_name, production_records.harvester_name, production_records.buligs_11w, production_records.buligs_12w, production_records.buligs_13w, production_records.buligs_14w, production_records.buligs_total, production_records.class_a_big_hands, production_records.class_a_small_hands, production_records.class_a_cps, production_records.class_b_big_hands, production_records.class_b_small_hands, production_records.class_b_cps, production_records.special_total")
@@ -204,7 +316,7 @@ class AppDataController extends Controller
             }
         }
 
-        if (! Schema::hasTable('production_box_records')) {
+        if (! $this->productionClerkHasTable('production_box_records', $schemaMetadata)) {
             return [];
         }
 
@@ -216,14 +328,17 @@ class AppDataController extends Controller
             ->all();
     }
 
-    private function beneficiaryContactColumn(): ?string
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function beneficiaryContactColumn(?array &$schemaMetadata = null): ?string
     {
-        if (! Schema::hasTable('beneficiaries')) {
+        if (! $this->productionClerkHasTable('beneficiaries', $schemaMetadata)) {
             return null;
         }
 
         foreach (['contact_number', 'contact_no', 'contact', 'phone', 'mobile_number'] as $column) {
-            if (Schema::hasColumn('beneficiaries', $column)) {
+            if ($this->productionClerkHasColumn('beneficiaries', $column, $schemaMetadata)) {
                 return $column;
             }
         }
@@ -240,7 +355,7 @@ class AppDataController extends Controller
 
     private function dailyBoxes(): array
     {
-        if (! Schema::hasTable('daily_boxes')) {
+        if (! $this->schemaMetadata()->hasTable('daily_boxes')) {
             return [];
         }
 
@@ -253,12 +368,12 @@ class AppDataController extends Controller
 
     private function inventoryItems(): array
     {
-        if (! Schema::hasTable('inventory_items')) {
+        if (! $this->schemaMetadata()->hasTable('inventory_items')) {
             return [];
         }
 
-        if (Schema::hasColumn('inventory_items', 'item_name')) {
-            $minimumStockSelect = Schema::hasColumn('inventory_items', 'minimum_stock')
+        if ($this->schemaMetadata()->hasColumn('inventory_items', 'item_name')) {
+            $minimumStockSelect = $this->schemaMetadata()->hasColumn('inventory_items', 'minimum_stock')
                 ? 'inventory_items.minimum_stock'
                 : '0 as minimum_stock';
 
@@ -286,11 +401,11 @@ class AppDataController extends Controller
             'updated_at',
         ];
 
-        if (Schema::hasColumn('inventory_items', 'minimum_stock')) {
+        if ($this->schemaMetadata()->hasColumn('inventory_items', 'minimum_stock')) {
             $columns[] = 'minimum_stock';
         }
 
-        if (Schema::hasColumn('inventory_items', 'supplier')) {
+        if ($this->schemaMetadata()->hasColumn('inventory_items', 'supplier')) {
             $columns[] = 'supplier';
         }
 
@@ -304,28 +419,28 @@ class AppDataController extends Controller
 
     private function stockTransactions(): array
     {
-        if (Schema::hasTable('stock_transactions')) {
-            $itemNameColumn = Schema::hasColumn('inventory_items', 'item_name') ? 'item_name' : 'name';
-            $beneficiaryNameColumn = Schema::hasColumn('beneficiaries', 'full_name') ? 'full_name' : 'name';
+        if ($this->schemaMetadata()->hasTable('stock_transactions')) {
+            $itemNameColumn = $this->schemaMetadata()->hasColumn('inventory_items', 'item_name') ? 'item_name' : 'name';
+            $beneficiaryNameColumn = $this->schemaMetadata()->hasColumn('beneficiaries', 'full_name') ? 'full_name' : 'name';
             $categorySelect = 'null';
-            $receiptNumberSelect = Schema::hasColumn('stock_transactions', 'receipt_no')
+            $receiptNumberSelect = $this->schemaMetadata()->hasColumn('stock_transactions', 'receipt_no')
                 ? 'stock_transactions.receipt_no'
                 : 'null';
 
-            if (Schema::hasTable('inventory_categories') && Schema::hasColumn('inventory_items', 'category_id')) {
+            if ($this->schemaMetadata()->hasTable('inventory_categories') && $this->schemaMetadata()->hasColumn('inventory_items', 'category_id')) {
                 $categorySelect = 'inventory_categories.label';
-            } elseif (Schema::hasColumn('inventory_items', 'category')) {
+            } elseif ($this->schemaMetadata()->hasColumn('inventory_items', 'category')) {
                 $categorySelect = 'inventory_items.category';
             }
 
-            $beneficiarySelect = Schema::hasColumn('stock_transactions', 'beneficiary_name')
+            $beneficiarySelect = $this->schemaMetadata()->hasColumn('stock_transactions', 'beneficiary_name')
                 ? "coalesce(stock_transactions.beneficiary_name, beneficiaries.{$beneficiaryNameColumn})"
                 : "beneficiaries.{$beneficiaryNameColumn}";
 
             return DB::table('stock_transactions')
                 ->leftJoin('inventory_items', 'inventory_items.id', '=', 'stock_transactions.item_id')
                 ->leftJoin('beneficiaries', 'beneficiaries.id', '=', 'stock_transactions.beneficiary_id')
-                ->when(Schema::hasTable('inventory_categories') && Schema::hasColumn('inventory_items', 'category_id'), function ($query) {
+                ->when($this->schemaMetadata()->hasTable('inventory_categories') && $this->schemaMetadata()->hasColumn('inventory_items', 'category_id'), function ($query) {
                     $query->leftJoin('inventory_categories', 'inventory_categories.id', '=', 'inventory_items.category_id');
                 })
                 ->selectRaw("stock_transactions.id, stock_transactions.reference_no, $receiptNumberSelect as receipt_no, stock_transactions.txn_type as type, inventory_items.$itemNameColumn as material, stock_transactions.quantity, stock_transactions.unit_cost, inventory_items.unit, stock_transactions.reason, $beneficiarySelect as beneficiary_name, $categorySelect as category, stock_transactions.txn_at")
@@ -335,7 +450,7 @@ class AppDataController extends Controller
                 ->all();
         }
 
-        if (! Schema::hasTable('inventory_transactions')) {
+        if (! $this->schemaMetadata()->hasTable('inventory_transactions')) {
             return [];
         }
 
@@ -350,12 +465,12 @@ class AppDataController extends Controller
 
     private function salesReceipts(): array
     {
-        if (! Schema::hasTable('sales_receipts') || ! Schema::hasTable('sales_receipt_items')) {
+        if (! $this->schemaMetadata()->hasTable('sales_receipts') || ! $this->schemaMetadata()->hasTable('sales_receipt_items')) {
             return [];
         }
 
-        $userName = Schema::hasColumn('users', 'full_name') ? 'users.full_name' : 'users.name';
-        $beneficiaryCode = Schema::hasColumn('beneficiaries', 'code') ? 'beneficiaries.code' : 'beneficiaries.beneficiary_code';
+        $userName = $this->schemaMetadata()->hasColumn('users', 'full_name') ? 'users.full_name' : 'users.name';
+        $beneficiaryCode = $this->schemaMetadata()->hasColumn('beneficiaries', 'code') ? 'beneficiaries.code' : 'beneficiaries.beneficiary_code';
         $receipts = DB::table('sales_receipts')
             ->leftJoin('users', 'users.id', '=', 'sales_receipts.created_by')
             ->leftJoin('beneficiaries', 'beneficiaries.id', '=', 'sales_receipts.beneficiary_id')
@@ -385,35 +500,35 @@ class AppDataController extends Controller
 
     private function restockRequests(): array
     {
-        if (! Schema::hasTable('restock_requests')) {
+        if (! $this->schemaMetadata()->hasTable('restock_requests')) {
             return [];
         }
 
         $query = DB::table('restock_requests')->select('restock_requests.*');
 
-        if (Schema::hasTable('users')) {
-            $userNameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : 'name';
+        if ($this->schemaMetadata()->hasTable('users')) {
+            $userNameColumn = $this->schemaMetadata()->hasColumn('users', 'full_name') ? 'full_name' : 'name';
 
-            if (Schema::hasColumn('restock_requests', 'requested_by')) {
+            if ($this->schemaMetadata()->hasColumn('restock_requests', 'requested_by')) {
                 $query
                     ->leftJoin('users as requested_user', 'requested_user.id', '=', 'restock_requests.requested_by')
                     ->addSelect(DB::raw("requested_user.$userNameColumn as requested_by_name"));
             }
 
-            if (Schema::hasColumn('restock_requests', 'reviewed_by')) {
+            if ($this->schemaMetadata()->hasColumn('restock_requests', 'reviewed_by')) {
                 $query
                     ->leftJoin('users as reviewed_user', 'reviewed_user.id', '=', 'restock_requests.reviewed_by')
                     ->addSelect(DB::raw("reviewed_user.$userNameColumn as reviewed_by_name"));
             }
         }
 
-        if (Schema::hasTable('inventory_items')) {
-            $itemForeignKey = Schema::hasColumn('restock_requests', 'item_id')
+        if ($this->schemaMetadata()->hasTable('inventory_items')) {
+            $itemForeignKey = $this->schemaMetadata()->hasColumn('restock_requests', 'item_id')
                 ? 'item_id'
-                : (Schema::hasColumn('restock_requests', 'inventory_item_id') ? 'inventory_item_id' : null);
-            $itemNameColumn = Schema::hasColumn('inventory_items', 'item_name')
+                : ($this->schemaMetadata()->hasColumn('restock_requests', 'inventory_item_id') ? 'inventory_item_id' : null);
+            $itemNameColumn = $this->schemaMetadata()->hasColumn('inventory_items', 'item_name')
                 ? 'item_name'
-                : (Schema::hasColumn('inventory_items', 'name') ? 'name' : null);
+                : ($this->schemaMetadata()->hasColumn('inventory_items', 'name') ? 'name' : null);
 
             if ($itemForeignKey) {
                 $query->leftJoin('inventory_items as restock_item', 'restock_item.id', '=', "restock_requests.$itemForeignKey");
@@ -422,11 +537,11 @@ class AppDataController extends Controller
                     $query->addSelect(DB::raw("restock_item.$itemNameColumn as inventory_item_name"));
                 }
 
-                if (Schema::hasColumn('inventory_items', 'on_hand')) {
+                if ($this->schemaMetadata()->hasColumn('inventory_items', 'on_hand')) {
                     $query->addSelect(DB::raw('restock_item.on_hand as inventory_current_quantity'));
                 }
 
-                if (Schema::hasTable('inventory_categories') && Schema::hasColumn('inventory_items', 'category_id') && Schema::hasColumn('inventory_categories', 'label')) {
+                if ($this->schemaMetadata()->hasTable('inventory_categories') && $this->schemaMetadata()->hasColumn('inventory_items', 'category_id') && $this->schemaMetadata()->hasColumn('inventory_categories', 'label')) {
                     $query
                         ->leftJoin('inventory_categories as restock_category', 'restock_category.id', '=', 'restock_item.category_id')
                         ->addSelect(DB::raw('restock_category.label as inventory_category'));
@@ -434,9 +549,9 @@ class AppDataController extends Controller
             }
         }
 
-        $orderColumn = Schema::hasColumn('restock_requests', 'requested_at')
+        $orderColumn = $this->schemaMetadata()->hasColumn('restock_requests', 'requested_at')
             ? 'requested_at'
-            : (Schema::hasColumn('restock_requests', 'created_at') ? 'created_at' : 'id');
+            : ($this->schemaMetadata()->hasColumn('restock_requests', 'created_at') ? 'created_at' : 'id');
 
         return $this->attachRestockDeliveryDetails($query->orderByDesc("restock_requests.$orderColumn")->get()->all());
     }
@@ -463,13 +578,13 @@ class AppDataController extends Controller
             return $requests;
         }
 
-        $table = Schema::hasTable('stock_transactions') ? 'stock_transactions' : (Schema::hasTable('inventory_transactions') ? 'inventory_transactions' : null);
-        if (! $table || ! Schema::hasColumn($table, 'reason') || ! Schema::hasColumn($table, 'reference_no') || ! Schema::hasColumn($table, 'quantity')) {
+        $table = $this->schemaMetadata()->hasTable('stock_transactions') ? 'stock_transactions' : ($this->schemaMetadata()->hasTable('inventory_transactions') ? 'inventory_transactions' : null);
+        if (! $table || ! $this->schemaMetadata()->hasColumn($table, 'reason') || ! $this->schemaMetadata()->hasColumn($table, 'reference_no') || ! $this->schemaMetadata()->hasColumn($table, 'quantity')) {
             return $requests;
         }
 
-        $typeColumn = Schema::hasColumn($table, 'txn_type') ? 'txn_type' : (Schema::hasColumn($table, 'transaction_type') ? 'transaction_type' : null);
-        $dateColumn = Schema::hasColumn($table, 'txn_at') ? 'txn_at' : (Schema::hasColumn($table, 'transaction_at') ? 'transaction_at' : null);
+        $typeColumn = $this->schemaMetadata()->hasColumn($table, 'txn_type') ? 'txn_type' : ($this->schemaMetadata()->hasColumn($table, 'transaction_type') ? 'transaction_type' : null);
+        $dateColumn = $this->schemaMetadata()->hasColumn($table, 'txn_at') ? 'txn_at' : ($this->schemaMetadata()->hasColumn($table, 'transaction_at') ? 'transaction_at' : null);
         $transactionsQuery = DB::table($table)
             ->select(['reference_no', 'quantity', 'reason'])
             ->when($dateColumn, fn ($query) => $query->addSelect($dateColumn.' as delivery_at'))
@@ -518,12 +633,12 @@ class AppDataController extends Controller
 
     private function borrowedMaterials(): array
     {
-        if (! Schema::hasTable('borrowed_materials')) {
+        if (! $this->schemaMetadata()->hasTable('borrowed_materials')) {
             return [];
         }
 
-        $nameColumn = Schema::hasColumn('inventory_items', 'item_name') ? 'item_name' : 'name';
-        $codeColumn = Schema::hasColumn('inventory_items', 'material_id') ? 'material_id' : 'item_code';
+        $nameColumn = $this->schemaMetadata()->hasColumn('inventory_items', 'item_name') ? 'item_name' : 'name';
+        $codeColumn = $this->schemaMetadata()->hasColumn('inventory_items', 'material_id') ? 'material_id' : 'item_code';
 
         return DB::table('borrowed_materials')
             ->leftJoin('inventory_items', 'inventory_items.id', '=', 'borrowed_materials.inventory_item_id')
@@ -536,7 +651,7 @@ class AppDataController extends Controller
 
     private function creditTransactions(bool $forPayroll = false): array
     {
-        if (! Schema::hasTable('credit_transactions')) {
+        if (! $this->schemaMetadata()->hasTable('credit_transactions')) {
             return [];
         }
 
@@ -544,7 +659,7 @@ class AppDataController extends Controller
             ->orderByDesc('credit_date')
             ->orderByDesc('id');
 
-        if ($forPayroll && Schema::hasTable('credit_deductions')) {
+        if ($forPayroll && $this->schemaMetadata()->hasTable('credit_deductions')) {
             $query->where(function (Builder $query): void {
                 $query->where('remaining_balance', '>', 0)
                     ->orWhereExists(function (Builder $deductions): void {
@@ -559,7 +674,7 @@ class AppDataController extends Controller
 
         $credits = $query->get()->all();
 
-        if (! Schema::hasTable('credit_deductions')) {
+        if (! $this->schemaMetadata()->hasTable('credit_deductions')) {
             return $credits;
         }
 
@@ -578,28 +693,28 @@ class AppDataController extends Controller
 
     private function payrollSlips(bool $includeDrafts = true): array
     {
-        if (! Schema::hasTable('payroll_slips')) {
+        if (! $this->schemaMetadata()->hasTable('payroll_slips')) {
             return [];
         }
 
-        $joinedBeneficiaryName = Schema::hasColumn('beneficiaries', 'full_name') ? 'beneficiaries.full_name' : 'beneficiaries.name';
-        $beneficiaryName = Schema::hasColumn('payroll_slips', 'beneficiary_name')
+        $joinedBeneficiaryName = $this->schemaMetadata()->hasColumn('beneficiaries', 'full_name') ? 'beneficiaries.full_name' : 'beneficiaries.name';
+        $beneficiaryName = $this->schemaMetadata()->hasColumn('payroll_slips', 'beneficiary_name')
             ? "COALESCE(NULLIF(payroll_slips.beneficiary_name, ''), $joinedBeneficiaryName)"
             : $joinedBeneficiaryName;
-        $userNameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : 'name';
+        $userNameColumn = $this->schemaMetadata()->hasColumn('users', 'full_name') ? 'full_name' : 'name';
         $preparedName = "prepared_user.$userNameColumn";
         $validatedName = "validated_user.$userNameColumn";
         $approvedName = "approved_user.$userNameColumn";
         $returnedName = 'null';
-        $beneficiaryCode = Schema::hasColumn('payroll_slips', 'beneficiary_code')
+        $beneficiaryCode = $this->schemaMetadata()->hasColumn('payroll_slips', 'beneficiary_code')
             ? 'payroll_slips.beneficiary_code'
-            : (Schema::hasColumn('beneficiaries', 'code') ? 'beneficiaries.code' : 'beneficiaries.beneficiary_code');
-        $beneficiaryContact = Schema::hasColumn('payroll_slips', 'beneficiary_contact_number')
+            : ($this->schemaMetadata()->hasColumn('beneficiaries', 'code') ? 'beneficiaries.code' : 'beneficiaries.beneficiary_code');
+        $beneficiaryContact = $this->schemaMetadata()->hasColumn('payroll_slips', 'beneficiary_contact_number')
             ? 'payroll_slips.beneficiary_contact_number'
             : $this->beneficiaryContactSelect();
-        $beneficiaryAddress = Schema::hasColumn('payroll_slips', 'beneficiary_address')
+        $beneficiaryAddress = $this->schemaMetadata()->hasColumn('payroll_slips', 'beneficiary_address')
             ? 'payroll_slips.beneficiary_address'
-            : (Schema::hasColumn('beneficiaries', 'address') ? 'beneficiaries.address' : 'null');
+            : ($this->schemaMetadata()->hasColumn('beneficiaries', 'address') ? 'beneficiaries.address' : 'null');
 
         $query = DB::table('payroll_slips')
             ->leftJoin('beneficiaries', 'beneficiaries.id', '=', 'payroll_slips.beneficiary_id')
@@ -611,7 +726,7 @@ class AppDataController extends Controller
             $query->where('payroll_slips.validation_status', '<>', 'Draft');
         }
 
-        if (Schema::hasColumn('payroll_slips', 'returned_by')) {
+        if ($this->schemaMetadata()->hasColumn('payroll_slips', 'returned_by')) {
             $query->leftJoin('users as returned_user', 'returned_user.id', '=', 'payroll_slips.returned_by');
             $returnedName = "returned_user.$userNameColumn";
         }
@@ -623,8 +738,40 @@ class AppDataController extends Controller
             ->get()
             ->all();
 
+        $payrollDatesBySlipNo = [];
+        $auditLogSchema = $this->schemaMetadata();
+        if ($auditLogSchema->hasTable('audit_logs')
+            && $auditLogSchema->hasColumn('audit_logs', 'module')
+            && $auditLogSchema->hasColumn('audit_logs', 'action')
+            && $auditLogSchema->hasColumn('audit_logs', 'details')
+            && $auditLogSchema->hasColumn('audit_logs', 'created_at')) {
+            $createdPayrollDetails = array_map(
+                static fn (object $slip): string => "Created payroll slip {$slip->slip_no}",
+                $slips,
+            );
+            if ($createdPayrollDetails !== []) {
+                $creationAudits = DB::table('audit_logs')
+                    ->where('module', 'Payroll')
+                    ->where('action', 'Created')
+                    ->whereIn('details', $createdPayrollDetails)
+                    ->orderBy('id')
+                    ->get(['details', 'created_at']);
+
+                foreach ($creationAudits as $creationAudit) {
+                    $prefix = 'Created payroll slip ';
+                    $slipNo = str_starts_with((string) $creationAudit->details, $prefix)
+                        ? substr((string) $creationAudit->details, strlen($prefix))
+                        : '';
+                    if ($slipNo !== '') {
+                        $payrollDatesBySlipNo[$slipNo] ??= $creationAudit->created_at;
+                    }
+                }
+            }
+        }
+
         foreach ($slips as $slip) {
-            $sources = Schema::hasTable('payroll_slip_production_sources')
+            $slip->payroll_date = $slip->created_at ?? $payrollDatesBySlipNo[$slip->slip_no] ?? null;
+            $sources = $this->schemaMetadata()->hasTable('payroll_slip_production_sources')
                 ? DB::table('payroll_slip_production_sources')
                     ->where('payroll_slip_id', $slip->id)
                     ->orderBy('source_table')
@@ -646,10 +793,12 @@ class AppDataController extends Controller
             }
 
             $slip->production_sources = $sources;
-            $slip->production_reconciliation = $this->payrollProductionReconciliation($slip, $sources);
+            $pricingSources = $this->payrollPricingSnapshots((int) $slip->id);
+            $slip->pricing_sources = $pricingSources;
+            $slip->production_reconciliation = $this->payrollProductionReconciliation($slip, $sources, $pricingSources);
         }
 
-        if (! Schema::hasTable('payroll_deductions')) {
+        if (! $this->schemaMetadata()->hasTable('payroll_deductions')) {
             return $slips;
         }
 
@@ -670,7 +819,7 @@ class AppDataController extends Controller
      * @param  array<int, array{source_table: string, id: int}>  $sources
      * @return array{status: string, message: string, source_quantities: array<string, int>, source_records: array<int, array<string, mixed>>, financial: array<string, mixed>, errors: array<int, string>}
      */
-    private function payrollProductionReconciliation(object $slip, array $sources): array
+    private function payrollProductionReconciliation(object $slip, array $sources, array $pricingSources = []): array
     {
         $quantities = [
             'class_a_big_hands' => 0,
@@ -707,8 +856,8 @@ class AppDataController extends Controller
             $seen[$key] = true;
 
             if (! in_array($table, ['production_records', 'production_box_records'], true)
-                || ! Schema::hasTable($table)
-                || ! Schema::hasColumn($table, 'beneficiary_id')) {
+                || ! $this->schemaMetadata()->hasTable($table)
+                || ! $this->schemaMetadata()->hasColumn($table, 'beneficiary_id')) {
                 $errors[] = 'A referenced production source table is unavailable.';
 
                 continue;
@@ -778,12 +927,16 @@ class AppDataController extends Controller
             $errors[] = 'Production source quantities do not match the payroll slip quantities.';
         }
 
+        if (! empty($slip->pricing_calculation_rule_id)) {
+            return $this->payrollUsdSnapshotReconciliation($slip, $sourceRecords, $pricingSources, $quantities, $errors);
+        }
+
         $financialErrors = [];
         $categoryRateColumns = [
             'class_a_big_hands', 'class_a_small_hands', 'class_a_cps',
             'class_b_big_hands', 'class_b_small_hands', 'class_b_cps',
         ];
-        $hasSevenRates = collect($categoryRateColumns)->every(fn (string $category): bool => Schema::hasColumn('payroll_slips', "{$category}_price")
+        $hasSevenRates = collect($categoryRateColumns)->every(fn (string $category): bool => $this->schemaMetadata()->hasColumn('payroll_slips', "{$category}_price")
                 && $slip->{"{$category}_price"} !== null
         );
         $categorySubtotals = [];
@@ -812,11 +965,11 @@ class AppDataController extends Controller
 
         $creditTransactions = [];
         $creditCents = 0;
-        $beneficiaryCodeColumn = Schema::hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
+        $beneficiaryCodeColumn = $this->schemaMetadata()->hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
         $beneficiaryCode = DB::table('beneficiaries')
             ->where('id', $slip->beneficiary_id)
             ->value($beneficiaryCodeColumn);
-        if (is_string($beneficiaryCode) && trim($beneficiaryCode) !== '' && Schema::hasTable('credit_transactions')) {
+        if (is_string($beneficiaryCode) && trim($beneficiaryCode) !== '' && $this->schemaMetadata()->hasTable('credit_transactions')) {
             $creditTransactions = DB::table('credit_transactions')
                 ->where('beneficiary_account_id', trim($beneficiaryCode))
                 ->where('remaining_balance', '>', 0)
@@ -839,12 +992,12 @@ class AppDataController extends Controller
 
         $savedCreditCents = $this->payrollMoneyToCents($slip->credit_deduction ?? $slip->material_deduction ?? 0);
         if ($creditCents !== $savedCreditCents
-            || (Schema::hasColumn('payroll_slips', 'material_deduction') && $creditCents !== $this->payrollMoneyToCents($slip->material_deduction ?? 0))) {
+            || ($this->schemaMetadata()->hasColumn('payroll_slips', 'material_deduction') && $creditCents !== $this->payrollMoneyToCents($slip->material_deduction ?? 0))) {
             $financialErrors[] = 'The full outstanding material credit balance does not match the saved payroll deduction.';
         }
 
         $otherDeductionsCents = $this->payrollMoneyToCents($slip->other_deductions ?? 0);
-        if (Schema::hasTable('payroll_deductions')) {
+        if ($this->schemaMetadata()->hasTable('payroll_deductions')) {
             $deductionItems = DB::table('payroll_deductions')->where('payroll_slip_id', $slip->id)->get(['amount']);
             if ($deductionItems->isNotEmpty()) {
                 $itemTotalCents = $deductionItems->sum(fn (object $item): int => $this->payrollMoneyToCents($item->amount));
@@ -889,6 +1042,336 @@ class AppDataController extends Controller
         ];
     }
 
+    /** @return array<int, object> */
+    private function payrollPricingSnapshots(int $payrollSlipId): array
+    {
+        foreach (['payroll_slip_production_sources', 'payroll_source_pricing_snapshots', 'payroll_box_rate_versions'] as $table) {
+            if (! $this->schemaMetadata()->hasTable($table)) {
+                return [];
+            }
+        }
+
+        $allocationIds = DB::table('payroll_slip_production_sources')
+            ->where('payroll_slip_id', $payrollSlipId)
+            ->pluck('id');
+        if ($allocationIds->isEmpty()) {
+            return [];
+        }
+
+        $latestRevisions = DB::table('payroll_source_pricing_snapshots')
+            ->select('payroll_slip_production_source_id')
+            ->selectRaw('MAX(revision_number) AS revision_number')
+            ->whereIn('payroll_slip_production_source_id', $allocationIds->all())
+            ->groupBy('payroll_slip_production_source_id');
+
+        return DB::table('payroll_slip_production_sources as allocations')
+            ->joinSub($latestRevisions, 'latest', function ($join): void {
+                $join->on('latest.payroll_slip_production_source_id', '=', 'allocations.id');
+            })
+            ->join('payroll_source_pricing_snapshots as snapshots', function ($join): void {
+                $join->on('snapshots.payroll_slip_production_source_id', '=', 'allocations.id')
+                    ->on('snapshots.revision_number', '=', 'latest.revision_number');
+            })
+            ->join('payroll_box_rate_versions as versions', 'versions.id', '=', 'snapshots.payroll_box_rate_version_id')
+            ->where('allocations.payroll_slip_id', $payrollSlipId)
+            ->orderBy('allocations.source_table')
+            ->orderBy('allocations.source_record_id')
+            ->get([
+                'allocations.source_table',
+                'allocations.source_record_id',
+                'snapshots.*',
+                'versions.version_id',
+                'versions.effective_date',
+                'versions.usd_to_php_rate',
+                'versions.class_a_big_hands_usd_price',
+                'versions.class_a_small_hands_usd_price',
+                'versions.class_a_cps_usd_price',
+                'versions.class_b_big_hands_usd_price',
+                'versions.class_b_small_hands_usd_price',
+                'versions.class_b_cps_usd_price',
+                'versions.special_usd_price',
+            ])
+            ->all();
+    }
+
+    /**
+     * Reconcile Manager-priced payrolls solely from their saved source snapshots.
+     *
+     * @param  array<int, array<string, mixed>>  $sourceRecords
+     * @param  array<int, object>  $pricingSources
+     * @param  array<string, int>  $quantities
+     * @param  array<int, string>  $sourceErrors
+     * @return array<string, mixed>
+     */
+    private function payrollUsdSnapshotReconciliation(
+        object $slip,
+        array $sourceRecords,
+        array $pricingSources,
+        array $quantities,
+        array $sourceErrors,
+    ): array {
+        $errors = $sourceErrors;
+        $financialErrors = [];
+        $snapshotsBySource = [];
+        foreach ($pricingSources as $snapshot) {
+            $key = (string) $snapshot->source_table.':'.(int) $snapshot->source_record_id;
+            if (isset($snapshotsBySource[$key])) {
+                $financialErrors[] = 'A production source has more than one latest pricing snapshot.';
+            }
+            $snapshotsBySource[$key] = $snapshot;
+        }
+
+        $categoryFields = [
+            'class_a_big_hands' => ['class_a_big_hands', 'class_a_big_hands_usd_price_snapshot', 'class_a_big_hands_php_unit_rate_snapshot', 'class_a_big_hands_php_earnings', 'class_a_big_hands_usd_price'],
+            'class_a_small_hands' => ['class_a_small_hands', 'class_a_small_hands_usd_price_snapshot', 'class_a_small_hands_php_unit_rate_snapshot', 'class_a_small_hands_php_earnings', 'class_a_small_hands_usd_price'],
+            'class_a_cps' => ['class_a_cps', 'class_a_cps_usd_price_snapshot', 'class_a_cps_php_unit_rate_snapshot', 'class_a_cps_php_earnings', 'class_a_cps_usd_price'],
+            'class_b_big_hands' => ['class_b_big_hands', 'class_b_big_hands_usd_price_snapshot', 'class_b_big_hands_php_unit_rate_snapshot', 'class_b_big_hands_php_earnings', 'class_b_big_hands_usd_price'],
+            'class_b_small_hands' => ['class_b_small_hands', 'class_b_small_hands_usd_price_snapshot', 'class_b_small_hands_php_unit_rate_snapshot', 'class_b_small_hands_php_earnings', 'class_b_small_hands_usd_price'],
+            'class_b_cps' => ['class_b_cps', 'class_b_cps_usd_price_snapshot', 'class_b_cps_php_unit_rate_snapshot', 'class_b_cps_php_earnings', 'class_b_cps_usd_price'],
+            'special_product' => ['special_product', 'special_usd_price_snapshot', 'special_php_unit_rate_snapshot', 'special_php_earnings', 'special_usd_price'],
+        ];
+        $sourceGrossAmounts = [];
+        $categorySubtotals = array_fill_keys(array_keys($categoryFields), BigDecimal::zero());
+        $usdPricesByCategory = [];
+        $liveSourcesByKey = [];
+        foreach ($sourceRecords as $index => $source) {
+            $key = (string) ($source['source_table'] ?? '').':'.(int) ($source['id'] ?? 0);
+            $liveSourcesByKey[$key] = $index;
+            $snapshot = $snapshotsBySource[$key] ?? null;
+            if ($snapshot === null) {
+                $message = 'This Manager-priced payroll source is missing its immutable pricing snapshot.';
+                $financialErrors[] = $message;
+                $sourceRecords[$index]['matched'] = false;
+                $sourceRecords[$index]['errors'][] = $message;
+
+                continue;
+            }
+
+            $sourceDate = (string) ($source['production_date'] ?? '');
+            if ($sourceDate !== (string) $snapshot->source_production_date) {
+                $message = 'Production date does not match the saved pricing snapshot.';
+                $financialErrors[] = $message;
+                $sourceRecords[$index]['matched'] = false;
+                $sourceRecords[$index]['errors'][] = $message;
+            }
+
+            $prices = [];
+            $snapshotQuantities = [];
+            $displayCategories = [];
+            foreach ($categoryFields as $category => [$liveField, $usdField, $unitField, $earningsField, $versionField]) {
+                $quantityField = $category === 'special_product' ? 'special_quantity' : $liveField.'_quantity';
+                $liveQuantity = $category === 'special_product' ? (int) ($source['special_boxes'] ?? 0) : (int) ($source[$liveField] ?? 0);
+                $quantity = (int) $snapshot->{$quantityField};
+                $usdPrice = (string) $snapshot->{$usdField};
+                $unitRate = (string) $snapshot->{$unitField};
+                $earnings = (string) $snapshot->{$earningsField};
+                $snapshotQuantities[$category] = $quantity;
+                $prices[$category] = $usdPrice;
+                $usdPricesByCategory[$category] = BigDecimal::of($usdPricesByCategory[$category] ?? '0')->plus($usdPrice);
+                $displayCategories[$category] = [
+                    'quantity' => $quantity,
+                    'usd_price' => $usdPrice,
+                    'php_unit_rate_exact' => $unitRate,
+                    'php_earnings_exact' => $earnings,
+                ];
+
+                if ($quantity !== $liveQuantity) {
+                    $message = 'A saved pricing quantity does not match its production source.';
+                    $financialErrors[] = $message;
+                    $sourceRecords[$index]['matched'] = false;
+                    $sourceRecords[$index]['errors'][] = $message;
+                }
+                if (! $this->payrollExactDecimalsMatch($snapshot->{$versionField}, $usdPrice)) {
+                    $financialErrors[] = 'A saved USD price does not match its referenced immutable Box Rate Version.';
+                }
+                $categorySubtotals[$category] = $categorySubtotals[$category]->plus($earnings);
+            }
+
+            if (! $this->payrollExactDecimalsMatch($snapshot->usd_to_php_rate, (string) $snapshot->usd_to_php_rate_snapshot)
+                || (string) $snapshot->version_id === ''
+                || (string) $snapshot->effective_date === '') {
+                $financialErrors[] = 'A pricing snapshot has missing or inconsistent Box Rate Version provenance.';
+            }
+
+            try {
+                $calculation = app(PerHarvestPricingCalculator::class)->calculate(
+                    (string) $snapshot->usd_to_php_rate_snapshot,
+                    $prices,
+                    $snapshotQuantities,
+                );
+                foreach ($categoryFields as $category => [, $usdField, $unitField, $earningsField]) {
+                    if (! $this->payrollExactDecimalsMatch($calculation['categories'][$category]['php_unit_rate_exact'], (string) $snapshot->{$unitField})
+                        || ! $this->payrollExactDecimalsMatch($calculation['categories'][$category]['php_earnings_exact'], (string) $snapshot->{$earningsField})) {
+                        $financialErrors[] = 'A saved category rate or earnings value does not reconcile to the source snapshot.';
+                    }
+                }
+                if (! $this->payrollExactDecimalsMatch($calculation['source_gross_php_exact'], (string) $snapshot->source_gross_php)) {
+                    $financialErrors[] = 'A saved production source gross does not reconcile to its exact category earnings.';
+                }
+                $sourceGrossAmounts[] = $calculation['source_gross_php_exact'];
+            } catch (\Throwable) {
+                $financialErrors[] = 'A saved source pricing snapshot cannot be recalculated within the exact-decimal contract.';
+            }
+
+            $sourceRecords[$index]['pricing'] = [
+                'rate_version_id' => (string) $snapshot->version_id,
+                'rate_effective_date' => (string) $snapshot->effective_date,
+                'usd_to_php_rate' => (string) $snapshot->usd_to_php_rate_snapshot,
+                'categories' => $displayCategories,
+                'source_gross_php_exact' => (string) $snapshot->source_gross_php,
+            ];
+        }
+
+        foreach ($snapshotsBySource as $key => $_snapshot) {
+            if (! isset($liveSourcesByKey[$key])) {
+                $financialErrors[] = 'A saved pricing snapshot references a source outside this payroll slip.';
+            }
+        }
+
+        $creditTransactions = [];
+        $creditAmounts = [];
+        $beneficiaryCodeColumn = $this->schemaMetadata()->hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
+        $beneficiaryCode = DB::table('beneficiaries')->where('id', $slip->beneficiary_id)->value($beneficiaryCodeColumn);
+        $isApproved = (string) ($slip->approval_status ?? '') === 'Approved';
+        $hasPayrollCreditHistory = $this->schemaMetadata()->hasTable('credit_deductions')
+            && $this->schemaMetadata()->hasColumn('credit_deductions', 'payroll_slip_id');
+
+        if ($isApproved && $hasPayrollCreditHistory && $this->schemaMetadata()->hasTable('credit_transactions')) {
+            $creditRows = DB::table('credit_deductions as deductions')
+                ->join('credit_transactions as credits', 'credits.id', '=', 'deductions.credit_transaction_id')
+                ->where('deductions.payroll_slip_id', $slip->id)
+                ->orderBy('credits.id')
+                ->get([
+                    'credits.id',
+                    'credits.credit_no',
+                    'credits.credit_date',
+                    'credits.material_name',
+                    'credits.quantity',
+                    'credits.unit',
+                    'credits.unit_cost',
+                    'credits.remaining_balance',
+                    'credits.status',
+                    'deductions.amount as payroll_deduction_amount',
+                ]);
+            $creditAmounts = $creditRows->pluck('payroll_deduction_amount')->all();
+            $creditTransactions = $creditRows->map(static fn (object $credit): array => [
+                'id' => (int) $credit->id,
+                'credit_no' => (string) ($credit->credit_no ?? $credit->id),
+                'credit_date' => $credit->credit_date,
+                'material_name' => (string) ($credit->material_name ?? 'Material credit'),
+                'quantity' => (float) ($credit->quantity ?? 0),
+                'unit' => (string) ($credit->unit ?? ''),
+                'unit_cost' => (float) ($credit->unit_cost ?? 0),
+                'remaining_balance' => (float) ($credit->remaining_balance ?? 0),
+                'payroll_deduction_amount' => (string) $credit->payroll_deduction_amount,
+                'status' => (string) ($credit->status ?? 'Pending'),
+            ])->all();
+        } elseif ($isApproved && ! $hasPayrollCreditHistory) {
+            $financialErrors[] = 'Posted material credit deductions cannot be linked to this approved payroll in the current schema.';
+        } elseif (is_string($beneficiaryCode) && trim($beneficiaryCode) !== '' && $this->schemaMetadata()->hasTable('credit_transactions')) {
+            $creditRows = DB::table('credit_transactions')
+                ->where('beneficiary_account_id', trim($beneficiaryCode))
+                ->where('remaining_balance', '>', 0)
+                ->orderBy('id')
+                ->get(['id', 'credit_no', 'credit_date', 'material_name', 'quantity', 'unit', 'unit_cost', 'remaining_balance', 'status']);
+            $creditAmounts = $creditRows->pluck('remaining_balance')->all();
+            $creditTransactions = $creditRows->map(static fn (object $credit): array => [
+                'id' => (int) $credit->id,
+                'credit_no' => (string) ($credit->credit_no ?? $credit->id),
+                'credit_date' => $credit->credit_date,
+                'material_name' => (string) ($credit->material_name ?? 'Material credit'),
+                'quantity' => (float) ($credit->quantity ?? 0),
+                'unit' => (string) ($credit->unit ?? ''),
+                'unit_cost' => (float) ($credit->unit_cost ?? 0),
+                'remaining_balance' => (float) ($credit->remaining_balance ?? 0),
+                'status' => (string) ($credit->status ?? 'Pending'),
+            ])->all();
+        }
+
+        $deductionRows = $this->schemaMetadata()->hasTable('payroll_deductions')
+            ? DB::table('payroll_deductions')->where('payroll_slip_id', $slip->id)->pluck('amount')->all()
+            : [];
+        $otherDeductions = $deductionRows !== [] ? $deductionRows : [(string) ($slip->other_deductions ?? '0.00')];
+        try {
+            if ($sourceGrossAmounts === []) {
+                throw new \InvalidArgumentException('No source pricing snapshots are available for settlement reconciliation.');
+            }
+            $settlement = app(PayrollSettlementService::class)->settle(
+                $sourceGrossAmounts,
+                app(PayrollSettlementService::class)->sumMoneyAmounts($creditAmounts, 'Material credit deduction'),
+                (string) ($slip->previous_balance ?? '0.00'),
+                (string) ($slip->labor_cost ?? '0.00'),
+                app(PayrollSettlementService::class)->sumMoneyAmounts($otherDeductions, 'Other deductions'),
+            );
+            foreach ([
+                'pricing_calculation_rule_id' => $settlement['calculation_rule_id'],
+                'exact_gross_php' => $settlement['exact_gross_php'],
+                'gross_rounding_adjustment_php' => $settlement['gross_rounding_adjustment_php'],
+                'gross_amount' => $settlement['gross_php'],
+                'gross_income' => $settlement['gross_php'],
+                'credit_deduction' => $settlement['credit_deduction_php'],
+                'material_deduction' => $settlement['credit_deduction_php'],
+                'total_deductions' => $settlement['total_deductions_php'],
+                'net_amount' => $settlement['net_php'],
+                'net_income' => $settlement['net_php'],
+            ] as $field => $expected) {
+                $matches = $field === 'pricing_calculation_rule_id'
+                    ? (string) ($slip->{$field} ?? '') === (string) $expected
+                    : $this->payrollExactDecimalsMatch($slip->{$field} ?? null, $expected);
+
+                if ($this->schemaMetadata()->hasColumn('payroll_slips', $field) && ! $matches) {
+                    $financialErrors[] = "Saved payroll field {$field} does not reconcile with source snapshots and deductions.";
+                    break;
+                }
+            }
+        } catch (\Throwable $exception) {
+            $financialErrors[] = $exception->getMessage();
+            $settlement = null;
+        }
+
+        array_push($errors, ...$financialErrors);
+        $formattedCategorySubtotals = [];
+        foreach ($categorySubtotals as $category => $amount) {
+            $formattedCategorySubtotals[$category] = $amount->toScale(14)->toString();
+        }
+
+        return [
+            'status' => $errors === [] ? 'matched' : 'mismatch',
+            'message' => $errors === [] ? 'Production source snapshots and saved payroll totals reconcile.' : implode(' ', array_unique($errors)),
+            'source_quantities' => $quantities,
+            'source_records' => $sourceRecords,
+            'financial' => [
+                'status' => $financialErrors === [] ? 'matched' : 'mismatch',
+                'message' => $financialErrors === [] ? 'Saved per-harvest pricing snapshots reconcile with payroll deductions and totals.' : implode(' ', array_unique($financialErrors)),
+                'calculated_gross_amount' => $settlement['gross_php'] ?? null,
+                'exact_gross_php' => $settlement['exact_gross_php'] ?? null,
+                'gross_rounding_adjustment_php' => $settlement['gross_rounding_adjustment_php'] ?? null,
+                'outstanding_credit_balance' => $settlement['credit_deduction_php'] ?? null,
+                'calculated_total_deductions' => $settlement['total_deductions_php'] ?? null,
+                'calculated_net_amount' => $settlement['net_php'] ?? null,
+                'pricing_mode' => 'manager_usd',
+                'calculation_rule_id' => $settlement['calculation_rule_id'] ?? $slip->pricing_calculation_rule_id,
+                'category_subtotals' => $formattedCategorySubtotals,
+                'credit_transactions' => $creditTransactions,
+                'errors' => array_values(array_unique($financialErrors)),
+            ],
+            'errors' => array_values(array_unique($errors)),
+        ];
+    }
+
+    private function payrollExactDecimalsMatch(mixed $left, mixed $right): bool
+    {
+        if ((! is_string($left) && ! is_int($left)) || (! is_string($right) && ! is_int($right))) {
+            return false;
+        }
+
+        try {
+            return BigDecimal::of((string) $left)->isEqualTo((string) $right);
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
     private function payrollMoneyToCents(mixed $amount): int
     {
         return (int) round((float) ($amount ?? 0) * 100);
@@ -903,7 +1386,7 @@ class AppDataController extends Controller
     private function payrollProductionQuantity(string $table, object $record, array $candidateColumns): int
     {
         foreach ($candidateColumns as $column) {
-            if (Schema::hasColumn($table, $column)) {
+            if ($this->schemaMetadata()->hasColumn($table, $column)) {
                 return max(0, (int) ($record->{$column} ?? 0));
             }
         }
@@ -944,16 +1427,16 @@ class AppDataController extends Controller
     {
         $keys = [];
         foreach (['production_records', 'production_box_records'] as $table) {
-            if (! Schema::hasTable($table) || ! Schema::hasColumn($table, 'beneficiary_id')) {
+            if (! $this->schemaMetadata()->hasTable($table) || ! $this->schemaMetadata()->hasColumn($table, 'beneficiary_id')) {
                 continue;
             }
 
             $query = DB::table($table)->where('beneficiary_id', $beneficiaryId);
-            if ($table === 'production_box_records' && Schema::hasColumn($table, 'production_date')) {
+            if ($table === 'production_box_records' && $this->schemaMetadata()->hasColumn($table, 'production_date')) {
                 $query->whereBetween('production_date', [$period['start'], $period['end']]);
             } else {
-                $hasHarvestDate = Schema::hasColumn($table, 'harvest_date');
-                $hasPackingDate = Schema::hasColumn($table, 'packing_date');
+                $hasHarvestDate = $this->schemaMetadata()->hasColumn($table, 'harvest_date');
+                $hasPackingDate = $this->schemaMetadata()->hasColumn($table, 'packing_date');
                 if ($hasHarvestDate && $hasPackingDate) {
                     $query->where(function ($dateQuery) use ($period): void {
                         $dateQuery->whereBetween('harvest_date', [$period['start'], $period['end']])
@@ -994,19 +1477,19 @@ class AppDataController extends Controller
 
     private function auditLogs(): array
     {
-        if (! Schema::hasTable('audit_logs')) {
+        if (! $this->schemaMetadata()->hasTable('audit_logs')) {
             return [];
         }
 
-        if (Schema::hasColumn('audit_logs', 'details')) {
-            $userName = Schema::hasColumn('users', 'full_name') ? 'users.full_name' : 'users.name';
-            $roleSelect = Schema::hasTable('roles') && Schema::hasColumn('users', 'role_id')
+        if ($this->schemaMetadata()->hasColumn('audit_logs', 'details')) {
+            $userName = $this->schemaMetadata()->hasColumn('users', 'full_name') ? 'users.full_name' : 'users.name';
+            $roleSelect = $this->schemaMetadata()->hasTable('roles') && $this->schemaMetadata()->hasColumn('users', 'role_id')
                 ? 'roles.code'
-                : (Schema::hasColumn('users', 'role') ? 'users.role' : "''");
+                : ($this->schemaMetadata()->hasColumn('users', 'role') ? 'users.role' : "''");
 
             return DB::table('audit_logs')
                 ->leftJoin('users', 'users.id', '=', 'audit_logs.user_id')
-                ->when(Schema::hasTable('roles') && Schema::hasColumn('users', 'role_id'), function ($query) {
+                ->when($this->schemaMetadata()->hasTable('roles') && $this->schemaMetadata()->hasColumn('users', 'role_id'), function ($query) {
                     $query->leftJoin('roles', 'roles.id', '=', 'users.role_id');
                 })
                 ->selectRaw("audit_logs.id, audit_logs.module, audit_logs.action, audit_logs.details, audit_logs.created_at, $userName as user_name, $roleSelect as role")
@@ -1026,11 +1509,11 @@ class AppDataController extends Controller
 
     private function users(): array
     {
-        if (! Schema::hasTable('users')) {
+        if (! $this->schemaMetadata()->hasTable('users')) {
             return [];
         }
 
-        if (Schema::hasColumn('users', 'full_name')) {
+        if ($this->schemaMetadata()->hasColumn('users', 'full_name')) {
             $columns = [
                 'users.id',
                 DB::raw('users.full_name as name'),
@@ -1043,12 +1526,18 @@ class AppDataController extends Controller
                 'users.updated_at',
             ];
 
-            if (Schema::hasColumn('users', 'contact_information')) {
+            if ($this->schemaMetadata()->hasColumn('users', 'contact_information')) {
                 $columns[] = 'users.contact_information';
             }
 
-            if (Schema::hasColumn('users', 'remarks')) {
+            if ($this->schemaMetadata()->hasColumn('users', 'remarks')) {
                 $columns[] = 'users.remarks';
+            }
+
+            foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+                $columns[] = $this->schemaMetadata()->hasColumn('users', $column)
+                    ? "users.$column"
+                    : DB::raw("null as $column");
             }
 
             return DB::table('users')
@@ -1072,12 +1561,18 @@ class AppDataController extends Controller
             'updated_at',
         ];
 
-        if (Schema::hasColumn('users', 'contact_information')) {
+        if ($this->schemaMetadata()->hasColumn('users', 'contact_information')) {
             $columns[] = 'contact_information';
         }
 
-        if (Schema::hasColumn('users', 'remarks')) {
+        if ($this->schemaMetadata()->hasColumn('users', 'remarks')) {
             $columns[] = 'remarks';
+        }
+
+        foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+            $columns[] = $this->schemaMetadata()->hasColumn('users', $column)
+                ? $column
+                : DB::raw("null as $column");
         }
 
         return DB::table('users')
@@ -1088,17 +1583,27 @@ class AppDataController extends Controller
             ->all();
     }
 
-    private function harvesters(): array
+    /**
+     * @param  array{tables: array<string, bool>, columns: array<string, array<string, true>>}|null  $schemaMetadata
+     */
+    private function harvesters(?array &$schemaMetadata = null): array
     {
         $harvesters = collect();
 
-        if (Schema::hasTable('users')) {
-            $nameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : (Schema::hasColumn('users', 'name') ? 'name' : null);
-            $activeColumn = Schema::hasColumn('users', 'is_active') ? 'is_active' : (Schema::hasColumn('users', 'active') ? 'active' : null);
+        if ($this->productionClerkHasTable('users', $schemaMetadata)) {
+            $nameColumn = $this->productionClerkHasColumn('users', 'full_name', $schemaMetadata) ? 'full_name' : ($this->productionClerkHasColumn('users', 'name', $schemaMetadata) ? 'name' : null);
+            $activeColumn = $this->productionClerkHasColumn('users', 'is_active', $schemaMetadata) ? 'is_active' : ($this->productionClerkHasColumn('users', 'active', $schemaMetadata) ? 'active' : null);
 
-            if ($nameColumn && Schema::hasColumn('users', 'role')) {
+            if ($nameColumn && $this->productionClerkHasColumn('users', 'role', $schemaMetadata)) {
+                $structuredNameColumns = [];
+                foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+                    $structuredNameColumns[] = $this->productionClerkHasColumn('users', $column, $schemaMetadata)
+                        ? $column
+                        : "null as $column";
+                }
+
                 $query = DB::table('users')
-                    ->selectRaw("id, $nameColumn as name, email, role")
+                    ->selectRaw('id, '.$nameColumn.' as name, email, role, '.implode(', ', $structuredNameColumns))
                     ->where('role', 'harvester');
 
                 if ($activeColumn) {
@@ -1106,10 +1611,17 @@ class AppDataController extends Controller
                 }
 
                 $harvesters = $harvesters->merge($query->orderBy($nameColumn)->get());
-            } elseif ($nameColumn && Schema::hasColumn('users', 'role_id') && Schema::hasTable('roles')) {
+            } elseif ($nameColumn && $this->productionClerkHasColumn('users', 'role_id', $schemaMetadata) && $this->productionClerkHasTable('roles', $schemaMetadata)) {
+                $structuredNameColumns = [];
+                foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+                    $structuredNameColumns[] = $this->productionClerkHasColumn('users', $column, $schemaMetadata)
+                        ? "users.$column"
+                        : "null as $column";
+                }
+
                 $query = DB::table('users')
                     ->leftJoin('roles', 'roles.id', '=', 'users.role_id')
-                    ->selectRaw("users.id, users.$nameColumn as name, users.email, roles.code as role")
+                    ->selectRaw('users.id, users.'.$nameColumn.' as name, users.email, roles.code as role, '.implode(', ', $structuredNameColumns))
                     ->where('roles.code', 'harvester');
 
                 if ($activeColumn) {
@@ -1120,7 +1632,7 @@ class AppDataController extends Controller
             }
         }
 
-        if (Schema::hasTable('harvest_records') && Schema::hasColumn('harvest_records', 'harvester_name')) {
+        if ($this->productionClerkHasTable('harvest_records', $schemaMetadata) && $this->productionClerkHasColumn('harvest_records', 'harvester_name', $schemaMetadata)) {
             $existingNames = DB::table('harvest_records')
                 ->select('harvester_name')
                 ->whereNotNull('harvester_name')
@@ -1131,6 +1643,9 @@ class AppDataController extends Controller
                 ->map(fn ($row) => (object) [
                     'id' => null,
                     'name' => $row->harvester_name,
+                    'first_name' => null,
+                    'middle_name' => null,
+                    'last_name' => null,
                     'email' => null,
                     'role' => 'harvester',
                 ]);
@@ -1147,7 +1662,7 @@ class AppDataController extends Controller
 
     private function rolePermissions(): array
     {
-        if (! Schema::hasTable('role_permissions')) {
+        if (! $this->schemaMetadata()->hasTable('role_permissions')) {
             return [];
         }
 

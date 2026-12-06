@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    'darbco_capstone_demo_approval' => [
+        'enabled' => filter_var(env('DARBCO_CAPSTONE_DEMO_APPROVAL_ENABLED', false), FILTER_VALIDATE_BOOL),
+        'database_project_ref' => env('DARBCO_CAPSTONE_DEMO_DATABASE_PROJECT_REF', ''),
+    ],
+
 ];

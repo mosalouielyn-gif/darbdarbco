@@ -7,12 +7,12 @@ import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../ui/dialog";
-import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "../ui/accordion";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Textarea } from "../ui/textarea";
 import { DateInput } from "../ui/date-input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import {
-  LayoutDashboard, ClipboardCheck, ClipboardList, Undo2, History, FileBarChart2,
+  LayoutDashboard, ClipboardCheck, ClipboardList, Undo2, History, FileBarChart2, AlertTriangle,
   Search, CheckCircle2, AlertCircle, Eye, Printer, ChevronLeft, ChevronRight, ShieldCheck, Loader2, Plus,
 } from "lucide-react";
 import { jsPDF } from "jspdf";
@@ -21,18 +21,49 @@ import { User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
 import { preservePayrollReadDetails } from "../../lib/finance-payroll-read-details";
-import { returnPayrollSlipForCorrection, validatePayrollSlip } from "../../lib/api";
+import { PayrollPricingSnapshotDetails } from "../payroll-pricing-snapshot-details";
+import { FinanceProductionRecordsSection } from "../finance-production-records";
+import { mapPayrollPricingSources, type PayrollPricingSourceSnapshot } from "../../lib/payroll-pricing-snapshots";
+import { formatPayrollCurrencyAmount, formatPayrollPricingAmount, formatPayrollQuantity } from "../../lib/payroll-pricing-display";
+import { getFinanceProductionDateSummary } from "../../lib/finance-production-date-summary";
+import {
+  getFinanceProductionCheckLabel,
+  getFinanceProductionTotal,
+  mapFinanceProductionSourceDetails,
+  type FinanceProductionSourceDetail,
+} from "../../lib/finance-production-details";
+import { mapProductionRecordReference } from "../../lib/finance-production-reference";
+import { fetchAppData, returnPayrollSlipForCorrection, validatePayrollSlip, type AppNotification } from "../../lib/api";
 import { currentPayrollPeriodLabel, currentSystemDateTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, formatSystemDateTime } from "../../lib/date-time";
 import { usePersistentState } from "../../lib/use-persistent-state";
+import { filterFinancePayrollRecords, getFinancePayrollStatusLabel } from "../../lib/finance-payroll-filters";
+import {
+  buildFinanceAssessmentPayload,
+  confirmFinanceMatchedDecisionChange,
+  FINANCE_ASSESSMENT_AREAS,
+  FINANCE_REVIEW_SECTIONS,
+  getFinanceAssessmentIssue,
+  requestFinanceAssessmentDecisionChange,
+  type FinanceAssessmentDecision,
+  type FinanceAssessmentPayload,
+  type FinanceAssessmentKey,
+  type FinanceProductionSourceTarget,
+  type FinanceDiscrepancyDraft,
+  type FinanceReviewSectionId,
+} from "../../lib/finance-assessment";
+import {
+  getFinanceNavigationTarget,
+  getFinancePayrollTab,
+  getFinanceSidebarActiveId,
+  isFinancePayrollPageId,
+} from "../../lib/finance-officer-navigation";
+import { getPayrollManagerReturnSlipId } from "../../lib/payroll-manager-return-notification";
 
 interface Props { user: User; onLogout: () => void }
 
 const NAV = [
   { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { id: "pending", label: "Pending Validation", icon: <ClipboardList className="h-4 w-4" /> },
-  { id: "validated", label: "Validated Payrolls", icon: <ClipboardCheck className="h-4 w-4" /> },
-  { id: "returned", label: "Returned Payrolls", icon: <Undo2 className="h-4 w-4" /> },
-  { id: "history", label: "Payroll History", icon: <History className="h-4 w-4" /> },
+  { id: "payroll-management", label: "Payroll Management", icon: <ClipboardList className="h-4 w-4" /> },
   { id: "reports", label: "Reports", icon: <FileBarChart2 className="h-4 w-4" /> },
 ];
 
@@ -48,20 +79,6 @@ interface ProductionSource {
   categories: Record<string, number>;
 }
 
-interface ProductionSourceDetail {
-  sourceTable: string;
-  id: number;
-  recordNo: string;
-  beneficiaryId: number;
-  productionDate: string;
-  classA: number;
-  classB: number;
-  categories: Record<string, number>;
-  special: number;
-  matched: boolean;
-  errors: string[];
-}
-
 interface FinancialReconciliation {
   status: "matched" | "mismatch";
   message: string;
@@ -69,6 +86,12 @@ interface FinancialReconciliation {
   outstandingCreditBalance: number;
   calculatedTotalDeductions: number;
   calculatedNetAmount: number;
+  exactGrossAmount: string | null;
+  grossRoundingAdjustment: string | null;
+  calculatedGrossAmountExact: string | null;
+  outstandingCreditBalanceExact: string | null;
+  calculatedTotalDeductionsExact: string | null;
+  calculatedNetAmountExact: string | null;
   pricingMode: "seven_rate" | "legacy_three_rate";
   categorySubtotals: Record<string, number>;
   errors: string[];
@@ -80,24 +103,37 @@ interface FoSlip {
   productionRecordId: string;
   beneficiaryId: string;
   beneficiaryName: string;
+  beneficiaryCode: string | null;
   payrollPeriod: string;
   harvestDate: string;
   preparedBy: string;
   dateSubmitted: string;
   status: FoStatus;
   // Payroll record values
+  grossAmount: number | null;
+  totalDeductions: number | null;
+  netAmount: number | null;
+  grossAmountExact: string | null;
+  totalDeductionsExact: string | null;
+  netAmountExact: string | null;
+  pricingCalculationRuleId: string | null;
+  pricingSources: PayrollPricingSourceSnapshot[];
   classA: number; classB: number; special: number;
   classAPrice?: number; classBPrice?: number; specialPrice?: number;
   categoryQuantities: Record<string, number>;
   categoryRates: Record<string, number | null>;
   materialCredits: MaterialCredit[];
   creditDeduction: number;
+  creditDeductionExact: string | null;
   laborDescription: string; laborAmount: number; laborRemarks: string; laborEncodedBy: string; laborDateEncoded: string;
   prevBalance: number;
+  previousBalanceExact: string | null;
+  laborAmountExact: string | null;
+  otherDeductionsExact: string | null;
   otherDeductions: OtherDeduction[];
   // Source-of-truth from Production Clerk (for verification)
   productionSource: ProductionSource;
-  productionSourceDetails: ProductionSourceDetail[];
+  productionSourceDetails: FinanceProductionSourceDetail[];
   productionReconciliationStatus: "matched" | "mismatch";
   productionReconciliationMessage: string;
   financialReconciliation: FinancialReconciliation;
@@ -150,16 +186,23 @@ function mapPayrollSlip(row: any): FoSlip | null {
   return {
     dbId: Number(row.id) || undefined,
     slipNo: String(row.slip_no ?? row.id),
-    productionRecordId: Array.isArray(row.production_sources) && row.production_sources.length > 0
-      ? row.production_sources.map((source: any) => `${source.source_table} #${source.id}`).join(", ")
-      : String(row.production_record_id ?? row.production_box_record_id ?? "N/A"),
+    productionRecordId: mapProductionRecordReference(row),
     beneficiaryId: String(row.beneficiary_id ?? ""),
     beneficiaryName: row.beneficiary_name ?? "",
+    beneficiaryCode: String(row.beneficiary_code ?? "").trim() || null,
     payrollPeriod: row.payroll_period ?? "",
     harvestDate: String(row.harvest_date ?? "").slice(0, 10),
     preparedBy: row.prepared_by_name ?? String(row.prepared_by ?? ""),
     dateSubmitted: formatDatabaseDateTime(row.submitted_at ?? row.created_at),
     status,
+    grossAmount: row.gross_amount == null && row.gross_income == null ? null : Number(row.gross_amount ?? row.gross_income),
+    totalDeductions: row.total_deductions == null ? null : Number(row.total_deductions),
+    netAmount: row.net_amount == null && row.net_income == null ? null : Number(row.net_amount ?? row.net_income),
+    grossAmountExact: row.gross_amount == null && row.gross_income == null ? null : String(row.gross_amount ?? row.gross_income),
+    totalDeductionsExact: row.total_deductions == null ? null : String(row.total_deductions),
+    netAmountExact: row.net_amount == null && row.net_income == null ? null : String(row.net_amount ?? row.net_income),
+    pricingCalculationRuleId: row.pricing_calculation_rule_id == null ? null : String(row.pricing_calculation_rule_id),
+    pricingSources: mapPayrollPricingSources(row.pricing_sources, sourceReconciliation.source_records),
     classA,
     classB,
     special,
@@ -185,12 +228,16 @@ function mapPayrollSlip(row: any): FoSlip | null {
       status: String(credit.status ?? "Pending"),
     })),
     creditDeduction,
+    creditDeductionExact: row.credit_deduction == null && row.material_deduction == null ? null : String(row.credit_deduction ?? row.material_deduction),
     laborDescription: laborAmount > 0 ? "Payroll labor cost" : "No labor cost recorded",
     laborAmount,
     laborRemarks: "",
     laborEncodedBy: row.prepared_by_name ?? String(row.prepared_by ?? ""),
     laborDateEncoded: databaseDateKey(row.submitted_at ?? row.created_at),
     prevBalance: previousBalance,
+    previousBalanceExact: row.previous_balance == null ? null : String(row.previous_balance),
+    laborAmountExact: row.labor_cost == null ? null : String(row.labor_cost),
+    otherDeductionsExact: row.other_deductions == null ? null : String(row.other_deductions),
     otherDeductions: savedOtherDeductions.length > 0
       ? savedOtherDeductions
       : otherDeductionAmount > 0
@@ -205,22 +252,7 @@ function mapPayrollSlip(row: any): FoSlip | null {
         "class_b_big_hands", "class_b_small_hands", "class_b_cps",
       ].map((key) => [key, Number(sourceQuantities[key] ?? 0)])),
     },
-    productionSourceDetails: (Array.isArray(sourceReconciliation.source_records) ? sourceReconciliation.source_records : []).map((source: any) => ({
-      sourceTable: String(source.source_table ?? ""),
-      id: Number(source.id),
-      recordNo: String(source.record_no ?? source.id),
-      beneficiaryId: Number(source.beneficiary_id ?? 0),
-      productionDate: String(source.production_date ?? "N/A"),
-      classA: Number(source.class_a_boxes ?? 0),
-      classB: Number(source.class_b_boxes ?? 0),
-      categories: Object.fromEntries([
-        "class_a_big_hands", "class_a_small_hands", "class_a_cps",
-        "class_b_big_hands", "class_b_small_hands", "class_b_cps",
-      ].map((key) => [key, Number(source[key] ?? 0)])),
-      special: Number(source.special_boxes ?? 0),
-      matched: Boolean(source.matched),
-      errors: Array.isArray(source.errors) ? source.errors.map(String) : [],
-    })),
+    productionSourceDetails: mapFinanceProductionSourceDetails(sourceReconciliation.source_records),
     productionReconciliationStatus: sourceReconciliation.status === "matched" ? "matched" : "mismatch",
     productionReconciliationMessage: String(sourceReconciliation.message ?? "Independent production source details are unavailable."),
     financialReconciliation: {
@@ -230,6 +262,12 @@ function mapPayrollSlip(row: any): FoSlip | null {
       outstandingCreditBalance: Number(financial.outstanding_credit_balance ?? 0),
       calculatedTotalDeductions: Number(financial.calculated_total_deductions ?? 0),
       calculatedNetAmount: Number(financial.calculated_net_amount ?? 0),
+      exactGrossAmount: financial.exact_gross_php == null ? null : String(financial.exact_gross_php),
+      grossRoundingAdjustment: financial.gross_rounding_adjustment_php == null ? null : String(financial.gross_rounding_adjustment_php),
+      calculatedGrossAmountExact: financial.calculated_gross_amount == null ? null : String(financial.calculated_gross_amount),
+      outstandingCreditBalanceExact: financial.outstanding_credit_balance == null ? null : String(financial.outstanding_credit_balance),
+      calculatedTotalDeductionsExact: financial.calculated_total_deductions == null ? null : String(financial.calculated_total_deductions),
+      calculatedNetAmountExact: financial.calculated_net_amount == null ? null : String(financial.calculated_net_amount),
       pricingMode: financial.pricing_mode === "seven_rate" ? "seven_rate" : "legacy_three_rate",
       categorySubtotals: Object.fromEntries(Object.entries(financial.category_subtotals ?? {}).map(([key, value]) => [key, Number(value)])),
       errors: Array.isArray(financial.errors) ? financial.errors.map(String) : [],
@@ -280,14 +318,18 @@ function compute(s: FoSlip) {
   const gross = subA + subB + subSpecial;
   const matTotal = s.creditDeduction;
   const otherTotal = s.otherDeductions.reduce((sum, d) => sum + d.amount, 0);
-  const totalDed = matTotal + s.laborAmount + s.prevBalance + otherTotal;
-  const net = gross - totalDed;
-  return { priceA, priceB, priceSpecial, subA, subB, subSpecial, gross, matTotal, otherTotal, totalDed, net, hasSevenRates, categorySubtotals };
+  const isManagerPriced = s.pricingCalculationRuleId !== null;
+  const totalDed = isManagerPriced
+    ? Number(s.totalDeductionsExact ?? s.totalDeductions ?? 0)
+    : matTotal + s.laborAmount + s.prevBalance + otherTotal;
+  const savedGross = isManagerPriced ? Number(s.grossAmountExact ?? s.grossAmount ?? 0) : gross;
+  const net = isManagerPriced ? Number(s.netAmountExact ?? s.netAmount ?? 0) : savedGross - totalDed;
+  return { priceA, priceB, priceSpecial, subA, subB, subSpecial, gross: savedGross, matTotal, otherTotal, totalDed, net, hasSevenRates, categorySubtotals };
 }
 
 function statusClass(s: FoStatus): string {
   switch (s) {
-    case "Submitted to Finance": return "bg-violet-100 text-violet-800";
+    case "Submitted to Finance": return "bg-slate-100 text-slate-700";
     case "Returned for Correction": return "bg-red-100 text-red-800";
     case "Validated by Finance": return "bg-amber-100 text-amber-800";
     case "Pending Manager Approval": return "bg-sky-100 text-sky-800";
@@ -295,7 +337,7 @@ function statusClass(s: FoStatus): string {
   }
 }
 function StatusBadge({ s }: { s: FoStatus }) {
-  return <Badge className={statusClass(s)}>{s}</Badge>;
+  return <Badge className={statusClass(s)}>{getFinancePayrollStatusLabel(s)}</Badge>;
 }
 
 function isFinanceValidated(status: FoStatus) {
@@ -306,40 +348,10 @@ function canFinanceAct(status: FoStatus) {
   return status === "Submitted to Finance";
 }
 
-const ERROR_CATEGORIES = [
-  "Incorrect beneficiary information",
-  "Incorrect number of boxes",
-  "Missing production record",
-  "Incorrect price per box",
-  "Missing material credit deduction",
-  "Incorrect material credit amount",
-  "Cash purchase incorrectly included",
-  "Missing labor cost",
-  "Incorrect labor cost amount",
-  "Incomplete deduction details",
-  "Incorrect gross income",
-  "Incorrect net income",
-  "Other issue",
-];
-
-const MANUAL_ASSESSMENT_ITEMS = [
-  { id: "beneficiary", area: "Beneficiary Information", detail: "Beneficiary name and ID" },
-  { id: "production", area: "Production Record", detail: "Harvest date and production record" },
-  { id: "classification", area: "Product Classification", detail: "Class A, Class B, and Special Product quantities" },
-  { id: "prices", area: "Price Computation", detail: "Price applied per classification" },
-  { id: "gross", area: "Gross Income", detail: "Earnings computation" },
-  { id: "credits", area: "Material Credit Deductions", detail: "Inventory credit deductions" },
-  { id: "labor", area: "Labor Cost", detail: "Labor cost entry" },
-  { id: "other", area: "Other Deductions", detail: "Other authorized deductions" },
-  { id: "deductions", area: "Total Deductions", detail: "Deduction total" },
-  { id: "net", area: "Net Income", detail: "Final net income" },
-];
-
-type ManualAssessmentValue = "Matched" | "Not Matched";
-
 export function FinanceOfficerDashboard({ user, onLogout }: Props) {
   const { data } = useAppData();
   const [active, setActive] = usePersistentState("darbco.financeOfficer.active", "dashboard");
+  const payrollManagementActive = isFinancePayrollPageId(active);
   const [slips, setSlips] = useState<FoSlip[]>(mapFinancePayrollSlips(data?.payrollSlips ?? []));
   const [reviewSlip, setReviewSlip] = useState<FoSlip | null>(null);
   const [reviewReadOnly, setReviewReadOnly] = useState(false);
@@ -354,17 +366,42 @@ export function FinanceOfficerDashboard({ user, onLogout }: Props) {
     setReviewReadOnly(readOnly);
     setReviewSlip(slip);
   };
+  const openNotificationDestination = async (notification: AppNotification): Promise<boolean> => {
+    const isManagerReturn = notification.type.endsWith("PayrollReturnedByManager");
+    let payrollSlipId: number | null = null;
+
+    if (isManagerReturn) {
+      payrollSlipId = getPayrollManagerReturnSlipId(notification);
+    } else if (notification.type.endsWith("PayrollSubmittedForValidation")
+      && notification.data.status === "Submitted for Validation") {
+      const submittedSlipId = Number(notification.data.payroll_slip_id);
+      payrollSlipId = Number.isSafeInteger(submittedSlipId) && submittedSlipId > 0 ? submittedSlipId : null;
+    }
+
+    if (payrollSlipId === null) return false;
+
+    const latestData = await fetchAppData("finance_officer");
+    const latestSlips = mapFinancePayrollSlips(latestData.payrollSlips ?? []);
+    const pendingSlip = latestSlips.find((slip) => slip.dbId === payrollSlipId && slip.status === "Submitted to Finance");
+    if (!pendingSlip) return false;
+
+    setSlips(latestSlips);
+    setActive("pending");
+    openReview(pendingSlip);
+
+    return true;
+  };
   const closeReview = () => {
     setReviewSlip(null);
     setReviewReadOnly(false);
   };
 
-  const validate = async (slipNo: string, manualAssessments: Array<{ key: string; result: ManualAssessmentValue }>) => {
+  const validate = async (slipNo: string, assessment: Extract<FinanceAssessmentPayload, { overall_result: "Matched" }>) => {
     const slip = slips.find((item) => item.slipNo === slipNo);
     if (!slip) return;
     try {
       const saved = await validatePayrollSlip(slip.dbId ?? slip.slipNo, {
-        manual_assessments: manualAssessments,
+        ...assessment,
         remarks: "Payroll validated and forwarded to Manager approval.",
       });
       const mapped = mapPayrollSlip(saved);
@@ -391,25 +428,15 @@ export function FinanceOfficerDashboard({ user, onLogout }: Props) {
     }
   };
 
-  const returnSlip = async (slipNo: string, payload: {
-    category: string;
-    reason: string;
-    remarks?: string;
-    manual_assessments: Array<{ key: string; result: ManualAssessmentValue }>;
-  }) => {
+  const returnSlip = async (slipNo: string, payload: FinanceAssessmentPayload) => {
+    if (payload.overall_result !== "Not Matched") return;
     const slip = slips.find((item) => item.slipNo === slipNo);
     if (!slip) return;
     try {
-      const saved = await returnPayrollSlipForCorrection(slip.dbId ?? slip.slipNo, {
-        ...payload,
-      });
+      const saved = await returnPayrollSlipForCorrection(slip.dbId ?? slip.slipNo, payload);
       const mappedSlip = mapPayrollSlip(saved);
       if (!mappedSlip) throw new Error("The payroll slip was saved with an unsupported validation status.");
-      const mapped = {
-        ...mappedSlip,
-        returnReason: { ...payload, returnedBy: user.name, dateReturned: currentSystemDateTime() },
-      };
-      setSlips((cur) => cur.map((s) => s.slipNo === slipNo ? mapped : s));
+      setSlips((cur) => cur.map((s) => s.slipNo === slipNo ? preservePayrollReadDetails(mappedSlip, slip) : s));
       setValidationActivities((current) => [
         {
           id: Date.now(),
@@ -419,24 +446,52 @@ export function FinanceOfficerDashboard({ user, onLogout }: Props) {
           action: "Returned",
           account: user.name,
           timestamp: formatSystemDateTime(),
-          remarks: `${payload.category}: ${payload.reason}`,
+          remarks: mappedSlip.returnReason?.reason ?? payload.discrepancies
+            .map(({ key, reason }) => `${FINANCE_ASSESSMENT_AREAS.find((area) => area.key === key)?.label ?? key}: ${reason}`)
+            .join("; "),
         },
         ...current,
       ]);
       toast.success(`${slipNo} returned to Payroll Personnel`);
       closeReview();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Unable to return payroll slip.");
+      throw error;
     }
   };
 
   return (
-    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive}>
+    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={getFinanceSidebarActiveId(active)} onChange={(navItemId) => setActive(getFinanceNavigationTarget(navItemId))} onNotificationNavigate={openNotificationDestination}>
       {active === "dashboard" && <Dashboard slips={slips} activities={validationActivities} goTo={setActive} onReview={(slip) => openReview(slip)} />}
-      {active === "pending" && <SlipList title="Pending Validation" slips={slips} filter={(s) => s.status === "Submitted to Finance"} onReview={(slip) => openReview(slip)} />}
-      {active === "validated" && <SlipList title="Validated Payrolls" slips={slips} filter={(s) => s.status === "Validated by Finance" || s.status === "Pending Manager Approval"} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="Validated payrolls forwarded for manager action." />}
-      {active === "returned" && <SlipList title="Returned Payrolls" slips={slips} filter={(s) => s.status === "Returned for Correction"} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="Payroll slips returned to Payroll Personnel for correction and resubmission." />}
-      {active === "history" && <SlipList title="Payroll History" slips={slips} filter={() => true} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="View payroll records for history and reference." />}
+      {payrollManagementActive && (
+        <div className="space-y-4">
+          <div>
+            <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+            <p className="text-muted-foreground">Validate submitted payrolls, review completed validations, and access payroll history.</p>
+          </div>
+          <Tabs value={getFinancePayrollTab(active)} onValueChange={setActive}>
+            <div className="overflow-x-auto pb-1">
+              <TabsList aria-label="Finance Officer payroll sections" className="grid w-full min-w-[720px] max-w-none grid-cols-4 items-stretch gap-2 rounded-none bg-transparent p-0">
+                <TabsTrigger value="pending" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Pending Validation</TabsTrigger>
+                <TabsTrigger value="validated" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Validated Payrolls</TabsTrigger>
+                <TabsTrigger value="returned" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Returned Payrolls</TabsTrigger>
+                <TabsTrigger value="history" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Payroll History</TabsTrigger>
+              </TabsList>
+            </div>
+            <TabsContent value="pending">
+              <SlipList title="Pending Validation" slips={slips} filter={(slip) => slip.status === "Submitted to Finance"} onReview={(slip) => openReview(slip)} showPageHeader={false} />
+            </TabsContent>
+            <TabsContent value="validated">
+              <SlipList title="Validated Payrolls" slips={slips} filter={(slip) => slip.status === "Validated by Finance" || slip.status === "Pending Manager Approval"} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="Validated payrolls forwarded for manager action." showPageHeader={false} />
+            </TabsContent>
+            <TabsContent value="returned">
+              <SlipList title="Returned Payrolls" slips={slips} filter={(slip) => slip.status === "Returned for Correction"} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="Payroll slips returned to Payroll Personnel for correction and resubmission." showPageHeader={false} />
+            </TabsContent>
+            <TabsContent value="history">
+              <SlipList title="Payroll History" slips={slips} filter={() => true} onReview={(slip) => openReview(slip, true)} actionLabel="View Payroll" description="View payroll records for history and reference." showPageHeader={false} />
+            </TabsContent>
+          </Tabs>
+        </div>
+      )}
       {active === "reports" && <Reports user={user} slips={slips} activities={validationActivities} />}
 
       <ValidationDetailsDialog
@@ -498,7 +553,7 @@ function Dashboard({ slips, activities, goTo, onReview }: { slips: FoSlip[]; act
             </Select>
           </CardHeader>
           <CardContent>
-            <div className="break-words text-2xl font-bold text-emerald-700 sm:text-3xl">PHP {validatedAmount.toLocaleString()}</div>
+            <div className="break-words text-2xl font-bold text-emerald-700 sm:text-3xl">{formatPayrollCurrencyAmount(validatedAmount, "PHP")}</div>
             <div className="mt-1 text-sm text-muted-foreground">
               {validatedForPeriod.length} validated payroll{validatedForPeriod.length === 1 ? "" : "s"} included
             </div>
@@ -572,48 +627,41 @@ function Kpi({ color, label, value, sub, onClick }: { color: string; label: stri
   );
 }
 
-function SlipList({ title, slips, filter, onReview, actionLabel = "Review Payroll", description = "Review beneficiary payroll slips submitted by the Payroll Personnel." }: {
+function SlipList({ title, slips, filter, onReview, actionLabel = "Review Payroll", description = "Review beneficiary payroll slips submitted by the Payroll Personnel.", showPageHeader = true }: {
   title: string;
   slips: FoSlip[];
   filter: (s: FoSlip) => boolean;
   onReview: (s: FoSlip) => void;
   actionLabel?: string;
   description?: string;
+  showPageHeader?: boolean;
 }) {
-  const [searchName, setSearchName] = useState("");
-  const [slipNo, setSlipNo] = useState("");
-  const [harvestDate, setHarvestDate] = useState("");
+  const [search, setSearch] = useState("");
   const [period, setPeriod] = useState("all");
   const [status, setStatus] = useState("all");
   const periodOptions = Array.from(new Set([currentPayrollPeriodLabel(), ...slips.map((slip) => slip.payrollPeriod).filter(Boolean)]));
 
-  const filtered = slips.filter(filter).filter((s) => {
-    if (searchName && !s.beneficiaryName.toLowerCase().includes(searchName.toLowerCase())) return false;
-    if (slipNo && !s.slipNo.toLowerCase().includes(slipNo.toLowerCase())) return false;
-    if (harvestDate && s.harvestDate !== harvestDate) return false;
-    if (period !== "all" && s.payrollPeriod !== period) return false;
-    if (status !== "all" && s.status !== status) return false;
-    return true;
-  });
+  const scopedSlips = slips.filter(filter);
+  const filtered = filterFinancePayrollRecords(scopedSlips, { search, payrollPeriod: period, status });
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><ClipboardList className="h-6 w-6 text-emerald-700" />{title}</h1>
-        <p className="text-muted-foreground">{description}</p>
-      </div>
+      {showPageHeader && (
+        <div>
+          <h1 className="flex items-center gap-2"><ClipboardList className="h-6 w-6 text-emerald-700" />{title}</h1>
+          <p className="text-muted-foreground">{description}</p>
+        </div>
+      )}
 
       <Card>
         <CardContent className="p-4 space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-            <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
-              <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-              <Input placeholder="Search beneficiary name..." className="pl-8 h-9" value={searchName} onChange={(e) => setSearchName(e.target.value)} />
+          <div className="grid grid-cols-1 gap-2 lg:grid-cols-[minmax(0,1fr)_14rem_13rem]">
+            <div className="relative min-w-0">
+              <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+              <Input placeholder="Search beneficiary or payroll slip..." className="h-9 w-full pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
             </div>
-            <Input placeholder="Payroll slip number" className="h-9 w-full sm:w-48" value={slipNo} onChange={(e) => setSlipNo(e.target.value)} />
-            <DateInput className="w-full sm:w-44" value={harvestDate} onChange={(e) => setHarvestDate(e.target.value)} />
             <Select value={period} onValueChange={setPeriod}>
-              <SelectTrigger className="h-9 w-full sm:w-56"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Payroll Periods</SelectItem>
                 {periodOptions.map((option) => (
@@ -622,10 +670,10 @@ function SlipList({ title, slips, filter, onReview, actionLabel = "Review Payrol
               </SelectContent>
             </Select>
             <Select value={status} onValueChange={setStatus}>
-              <SelectTrigger className="h-9 w-full sm:w-52"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Statuses</SelectItem>
-                <SelectItem value="Submitted to Finance">Submitted to Finance</SelectItem>
+                <SelectItem value="Submitted to Finance">Pending</SelectItem>
                 <SelectItem value="Returned for Correction">Returned for Correction</SelectItem>
                 <SelectItem value="Validated by Finance">Validated by Finance</SelectItem>
                 <SelectItem value="Pending Manager Approval">Pending Manager Approval</SelectItem>
@@ -673,9 +721,9 @@ function SlipTable({ slips, onReview, actionLabel = "Review Payroll" }: { slips:
               <TableCell>{s.beneficiaryId} — {s.beneficiaryName}</TableCell>
               <TableCell>{s.harvestDate}</TableCell>
               <TableCell className="text-xs">{s.payrollPeriod}</TableCell>
-              <TableCell>₱{c.gross.toLocaleString()}</TableCell>
-              <TableCell className="text-red-600">−₱{c.totalDed.toLocaleString()}</TableCell>
-              <TableCell><strong>₱{c.net.toLocaleString()}</strong></TableCell>
+              <TableCell>{formatPayrollCurrencyAmount(c.gross, "PHP")}</TableCell>
+              <TableCell className="text-red-600">−{formatPayrollCurrencyAmount(c.totalDed, "PHP")}</TableCell>
+              <TableCell><strong>{formatPayrollCurrencyAmount(c.net, "PHP")}</strong></TableCell>
               <TableCell><StatusBadge s={s.status} /></TableCell>
               <TableCell>
                 <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 h-8" onClick={() => onReview(s)}>
@@ -694,247 +742,305 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   slip: FoSlip | null;
   readOnly?: boolean;
   onClose: () => void;
-  onValidate: (slipNo: string, manualAssessments: Array<{ key: string; result: ManualAssessmentValue }>) => void | Promise<void>;
-  onReturn: (slipNo: string, payload: {
-    category: string;
-    reason: string;
-    remarks?: string;
-    manual_assessments: Array<{ key: string; result: ManualAssessmentValue }>;
-  }) => void | Promise<void>;
+  onValidate: (slipNo: string, assessment: Extract<FinanceAssessmentPayload, { overall_result: "Matched" }>) => void | Promise<void>;
+  onReturn: (slipNo: string, assessment: Extract<FinanceAssessmentPayload, { overall_result: "Not Matched" }>) => void | Promise<void>;
 }) {
   const [showReturn, setShowReturn] = useState(false);
-  const [retCategory, setRetCategory] = useState("");
-  const [retReason, setRetReason] = useState("");
+  const [showDiscardCorrections, setShowDiscardCorrections] = useState(false);
   const [retRemarks, setRetRemarks] = useState("");
   const [returning, setReturning] = useState(false);
   const [validating, setValidating] = useState(false);
-  const [assessments, setAssessments] = useState<Record<string, ManualAssessmentValue | "">>({});
-  const [assessmentRemarks, setAssessmentRemarks] = useState<Record<string, string>>({});
-  const [openSections, setOpenSections] = useState<string[]>(["section-a"]);
-  const [errorCategories, setErrorCategories] = useState(ERROR_CATEGORIES);
-  const [showAddCategory, setShowAddCategory] = useState(false);
-  const [newCategory, setNewCategory] = useState("");
-
+  const [activeSection, setActiveSection] = useState<FinanceReviewSectionId>("beneficiary");
+  const [decision, setDecision] = useState<FinanceAssessmentDecision>("");
+  const [discrepancies, setDiscrepancies] = useState<FinanceDiscrepancyDraft[]>([]);
+  const [showAssessmentErrors, setShowAssessmentErrors] = useState(false);
   const c = useMemo(() => slip ? compute(slip) : null, [slip]);
 
-
-  const allManuallyMatched = MANUAL_ASSESSMENT_ITEMS.every((item) => assessments[item.id] === "Matched");
-  const hasIncompleteAssessment = MANUAL_ASSESSMENT_ITEMS.some((item) => !assessments[item.id]);
-  const hasMismatchAssessment = MANUAL_ASSESSMENT_ITEMS.some((item) => assessments[item.id] === "Not Matched");
-  const reviewedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => Boolean(assessments[item.id])).length;
-  const matchedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => assessments[item.id] === "Matched").length;
-  const mismatchedAssessmentCount = MANUAL_ASSESSMENT_ITEMS.filter((item) => assessments[item.id] === "Not Matched").length;
-  const hasMissingMismatchRemarks = MANUAL_ASSESSMENT_ITEMS.some((item) => (
-    assessments[item.id] === "Not Matched" && !assessmentRemarks[item.id]?.trim()
-  ));
-
-  const sectionAssessmentStatus = (keys: string[]): string => {
-    if (readOnly) return "View Only";
-    const sectionItems = MANUAL_ASSESSMENT_ITEMS.filter((item) => keys.includes(item.id));
-    const reviewed = sectionItems.filter((item) => Boolean(assessments[item.id])).length;
-    if (reviewed === 0) return "Not Reviewed";
-    if (sectionItems.every((item) => assessments[item.id] === "Matched")) return "All Matched";
-    if (sectionItems.some((item) => assessments[item.id] === "Not Matched")) return "Mismatch Selected";
-    return `${reviewed}/${sectionItems.length} Reviewed`;
-  };
-
   useEffect(() => {
-    setAssessments({});
-    setAssessmentRemarks({});
-    setOpenSections(["section-a"]);
+    setActiveSection("beneficiary");
+    setDecision("");
+    setDiscrepancies([]);
+    setShowAssessmentErrors(false);
     setShowReturn(false);
-    setRetCategory("");
-    setRetReason("");
+    setShowDiscardCorrections(false);
     setRetRemarks("");
   }, [slip?.slipNo]);
 
   if (!slip || !c) return null;
   const financeCanAct = !readOnly && canFinanceAct(slip.status);
+  const productionDateSummary = getFinanceProductionDateSummary(
+    slip.productionSourceDetails.map(({ productionDate }) => productionDate),
+    slip.harvestDate,
+  );
+  const productionDateValue = productionDateSummary.startDate
+    ? `${formatSystemDate(productionDateSummary.startDate)}${productionDateSummary.endDate ? ` – ${formatSystemDate(productionDateSummary.endDate)}` : ""}`
+    : "—";
   const independentChecksMatched = slip.productionReconciliationStatus === "matched"
     && slip.financialReconciliation.status === "matched";
+  const assessmentIssue = getFinanceAssessmentIssue(decision, discrepancies);
+  const resetAssessment = () => {
+    setDecision("");
+    setDiscrepancies([]);
+    setShowAssessmentErrors(false);
+    setShowReturn(false);
+    setShowDiscardCorrections(false);
+    setRetRemarks("");
+  };
+
+  const applyAssessmentState = (nextState: {
+    decision: FinanceAssessmentDecision;
+    discrepancies: FinanceDiscrepancyDraft[];
+    showErrors: boolean;
+  }) => {
+    setDecision(nextState.decision);
+    setDiscrepancies(nextState.discrepancies);
+    setShowAssessmentErrors(nextState.showErrors);
+  };
+
+  const selectAssessmentDecision = (nextDecision: FinanceAssessmentDecision) => {
+    const transition = requestFinanceAssessmentDecisionChange({
+      decision,
+      discrepancies,
+      showErrors: showAssessmentErrors,
+    }, nextDecision);
+    if (transition.requiresConfirmation) {
+      setShowDiscardCorrections(true);
+      return;
+    }
+
+    applyAssessmentState(transition.state);
+  };
+
+  const confirmMatchedAssessment = () => {
+    applyAssessmentState(confirmFinanceMatchedDecisionChange());
+    setShowDiscardCorrections(false);
+    setShowReturn(false);
+    setRetRemarks("");
+  };
 
   const closeAndReset = () => {
     if (returning || validating) return;
-    setAssessments({});
-    setAssessmentRemarks({});
-    setShowReturn(false); setRetCategory(""); setRetReason(""); setRetRemarks("");
+    resetAssessment();
     onClose();
   };
 
+  const handleSectionKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") nextIndex = (currentIndex + 1) % FINANCE_REVIEW_SECTIONS.length;
+    if (event.key === "ArrowUp" || event.key === "ArrowLeft") nextIndex = (currentIndex - 1 + FINANCE_REVIEW_SECTIONS.length) % FINANCE_REVIEW_SECTIONS.length;
+    if (event.key === "Home") nextIndex = 0;
+    if (event.key === "End") nextIndex = FINANCE_REVIEW_SECTIONS.length - 1;
+    if (nextIndex === null) return;
+
+    event.preventDefault();
+    const nextSection = FINANCE_REVIEW_SECTIONS[nextIndex];
+    setActiveSection(nextSection.id);
+    document.getElementById(`finance-review-tab-${nextSection.id}`)?.focus();
+  };
+
+  const addDiscrepancy = () => {
+    setDiscrepancies((current) => current.length >= FINANCE_ASSESSMENT_AREAS.length
+      ? current
+      : [...current, { key: "", reason: "" }]);
+    setShowAssessmentErrors(true);
+  };
+
+  const updateDiscrepancyArea = (index: number, key: FinanceAssessmentKey) => {
+    setDiscrepancies((current) => current.map((item, itemIndex) => itemIndex === index
+      ? { key, reason: "", ...(key === "production" ? { sourceRecords: [] } : {}) }
+      : item));
+  };
+
+  const updateDiscrepancyReason = (index: number, reason: string) => {
+    setDiscrepancies((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, reason } : item));
+  };
+
+  const updateDiscrepancySources = (index: number, target: FinanceProductionSourceTarget, selected: boolean) => {
+    setDiscrepancies((current) => current.map((item, itemIndex) => {
+      if (itemIndex !== index) return item;
+      const sourceRecords = item.sourceRecords ?? [];
+      const identity = `${target.source_table}:${target.source_record_id}`;
+      return {
+        ...item,
+        sourceRecords: selected
+          ? [...sourceRecords.filter((source) => `${source.source_table}:${source.source_record_id}` !== identity), target]
+          : sourceRecords.filter((source) => `${source.source_table}:${source.source_record_id}` !== identity),
+      };
+    }));
+  };
+
+  const removeDiscrepancy = (index: number) => {
+    setDiscrepancies((current) => {
+      const remaining = current.filter((_, itemIndex) => itemIndex !== index);
+      return remaining.length > 0 ? remaining : [{ key: "", reason: "" }];
+    });
+    setShowAssessmentErrors(true);
+  };
+
   const submitValidation = async () => {
-    if (!slip || validating || returning) return;
-    if (hasIncompleteAssessment) {
-      toast.error("Complete the manual assessment before validating payroll.");
+    if (!slip || validating || returning || !financeCanAct) return;
+    setShowAssessmentErrors(true);
+    const payload = buildFinanceAssessmentPayload(decision, discrepancies);
+    if (!payload || payload.overall_result !== "Matched") {
+      toast.error(assessmentIssue ?? "Select Matched before validating payroll.");
       return;
     }
-    if (!allManuallyMatched) {
-      toast.error("Only payrolls manually assessed as matched can be validated.");
+    if (!independentChecksMatched) {
+      toast.error("Independent production and financial checks must match before validation.");
       return;
     }
+
     setValidating(true);
     try {
-      await onValidate(slip.slipNo, MANUAL_ASSESSMENT_ITEMS.map((item) => ({ key: item.id, result: "Matched" })));
+      await onValidate(slip.slipNo, payload);
     } finally {
       setValidating(false);
     }
   };
 
+  const openReturnConfirmation = () => {
+    if (!financeCanAct || validating || returning || decision !== "Not Matched") return;
+    setShowAssessmentErrors(true);
+    const payload = buildFinanceAssessmentPayload(decision, discrepancies);
+    if (!payload || payload.overall_result !== "Not Matched") {
+      toast.error(assessmentIssue ?? "Complete the correction details before returning payroll.");
+      return;
+    }
+    setShowReturn(true);
+  };
+
   const submitReturn = async () => {
-    if (hasIncompleteAssessment) {
-      toast.error("Complete every manual assessment item before returning payroll.");
+    if (!slip || !financeCanAct || returning || validating) return;
+    const payload = buildFinanceAssessmentPayload(decision, discrepancies);
+    if (!payload || payload.overall_result !== "Not Matched") {
+      setShowAssessmentErrors(true);
+      toast.error(assessmentIssue ?? "Complete the correction details before returning payroll.");
       return;
     }
-    if (!hasMismatchAssessment) {
-      toast.error("Mark at least one manual assessment item as Not Matched before returning payroll.");
-      return;
-    }
-    if (hasMissingMismatchRemarks) {
-      toast.error("Add remarks for each assessment marked Not Matched.");
-      return;
-    }
-    if (!retCategory) { toast.error("Error category is required"); return; }
-    if (!retReason.trim()) { toast.error("Reason for return is required"); return; }
+
     setReturning(true);
     try {
-      const manualAssessments = MANUAL_ASSESSMENT_ITEMS.map((item) => ({
-        key: item.id,
-        result: assessments[item.id] as ManualAssessmentValue,
-      }));
-      const assessmentNotes = MANUAL_ASSESSMENT_ITEMS
-        .filter((item) => assessments[item.id] === "Not Matched")
-        .map((item) => `${item.area}: ${assessmentRemarks[item.id].trim()}`);
-      const remarks = [retRemarks.trim(), ...assessmentNotes].filter(Boolean).join("\n\n");
-      await onReturn(slip.slipNo, { category: retCategory, reason: retReason, remarks, manual_assessments: manualAssessments });
-      setShowReturn(false); setRetCategory(""); setRetReason(""); setRetRemarks("");
+      await onReturn(slip.slipNo, { ...payload, ...(retRemarks.trim() ? { remarks: retRemarks.trim() } : {}) });
+      setShowReturn(false);
+      setRetRemarks("");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to return payroll slip.");
     } finally {
       setReturning(false);
     }
   };
 
-  const addErrorCategory = () => {
-    const cleaned = newCategory.trim();
-    if (!cleaned) {
-      toast.error("Category name is required");
-      return;
-    }
-    if (errorCategories.some((category) => category.toLowerCase() === cleaned.toLowerCase())) {
-      toast.error("Category already exists");
-      return;
-    }
-    setErrorCategories((current) => [...current, cleaned]);
-    setRetCategory(cleaned);
-    setNewCategory("");
-    setShowAddCategory(false);
-    toast.success("Category added");
-  };
+  const formatAmount = (amount: number | null) => formatPayrollCurrencyAmount(amount, "PHP");
+  const isManagerPriced = slip.pricingCalculationRuleId !== null;
+  const formatPayrollAmount = (exact: string | null, fallback: number | null) => isManagerPriced
+    ? formatPayrollPricingAmount(exact, "PHP")
+    : formatAmount(fallback);
+  const productionTotal = getFinanceProductionTotal(slip.productionSourceDetails);
+  const productionCheckLabel = getFinanceProductionCheckLabel(
+    slip.productionReconciliationStatus,
+    slip.productionSourceDetails.length > 0,
+  );
+  const productionCheckClass = productionCheckLabel === "System Check: Passed"
+    ? "bg-emerald-100 text-emerald-800"
+    : productionCheckLabel === "System Check: Mismatch"
+      ? "bg-red-100 text-red-800"
+      : "bg-amber-100 text-amber-800";
 
   return (
-    <Dialog open={!!slip} onOpenChange={(o) => !o && closeAndReset()}>
-      <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[1200px] max-h-[92dvh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>Payroll Validation Details — {slip.slipNo}</DialogTitle>
+    <Dialog open={!!slip} onOpenChange={(open) => !open && closeAndReset()}>
+      <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[1320px] h-[92dvh] max-h-[calc(100dvh-2rem)] xl:h-[90dvh] overflow-hidden flex flex-col gap-3">
+        <DialogHeader className="shrink-0 space-y-3 border-b pb-4 text-left">
+          <div className="flex flex-col gap-3 xl:flex-row xl:items-start xl:justify-between">
+            <div className="min-w-0 space-y-1">
+              <DialogTitle>{readOnly ? "Payroll Details" : "Payroll Validation"}</DialogTitle>
+              <p className="break-words text-sm text-muted-foreground">{slip.slipNo} · {slip.beneficiaryName}</p>
+              <StatusBadge s={slip.status} />
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 xl:min-w-[600px]">
+              <SummaryAmount label="Gross Income" value={formatPayrollAmount(slip.grossAmountExact, slip.grossAmount)} />
+              <SummaryAmount label="Total Deductions" value={formatPayrollAmount(slip.totalDeductionsExact, slip.totalDeductions)} />
+              <SummaryAmount label="Net Income" value={formatPayrollAmount(slip.netAmountExact, slip.netAmount)} />
+            </div>
+          </div>
         </DialogHeader>
 
-        <div className="space-y-5">
-          {!readOnly && (
-            <div className="rounded-lg border border-violet-200 bg-violet-50/60 p-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-semibold text-violet-900">Manual review progress</div>
-                <div className="flex flex-wrap gap-2 text-xs">
-                  <Badge variant="outline">Reviewed {reviewedAssessmentCount}/10</Badge>
-                  <Badge className="bg-emerald-100 text-emerald-800">Matched {matchedAssessmentCount}</Badge>
-                  <Badge className="bg-red-100 text-red-800">Not Matched {mismatchedAssessmentCount}</Badge>
-                </div>
-              </div>
-              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-white">
-                <div className="h-full rounded-full bg-violet-500 transition-all" style={{ width: `${reviewedAssessmentCount * 10}%` }} />
-              </div>
-              <div className="mt-1 text-xs text-muted-foreground">System checks are informational and do not count as manual assessments.</div>
+        <div className="grid min-h-0 min-w-0 flex-1 grid-rows-[auto_minmax(0,1fr)] gap-3 overflow-hidden lg:grid-cols-[230px_minmax(0,1fr)] lg:grid-rows-1">
+          <nav aria-label="Payroll review sections" className="min-w-0 lg:min-h-0 lg:max-h-full lg:overflow-y-auto">
+            <div className="flex gap-2 overflow-x-auto pb-1 lg:flex-col lg:overflow-visible lg:pb-0">
+              {FINANCE_REVIEW_SECTIONS.map((section, index) => {
+                const selected = section.id === activeSection;
+                const areaCount = decision === "Not Matched"
+                  ? FINANCE_ASSESSMENT_AREAS.filter((area) => area.sectionId === section.id && discrepancies.some((item) => item.key === area.key)).length
+                  : 0;
+                return (
+                  <button
+                    key={section.id}
+                    id={`finance-review-tab-${section.id}`}
+                    type="button"
+                    aria-current={selected ? "step" : undefined}
+                    onClick={() => setActiveSection(section.id)}
+                    onKeyDown={(event) => handleSectionKeyDown(event, index)}
+                    className={`flex min-h-10 shrink-0 items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors lg:w-full ${selected ? "border-emerald-200 bg-emerald-50 font-medium text-emerald-900" : "border-transparent bg-white text-slate-700 hover:bg-slate-50"}`}
+                  >
+                    <span>{String.fromCharCode(65 + index)}. {section.label}</span>
+                    {areaCount > 0 && <Badge className="h-5 min-w-5 justify-center bg-red-100 px-1 text-red-800">{areaCount}</Badge>}
+                  </button>
+                );
+              })}
             </div>
+          </nav>
+
+          <main id="finance-review-panel" aria-label="Payroll details" className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+            <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pb-3 pr-1">
+              {/* Section A */}
+          {activeSection === "beneficiary" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="A. Payroll Overview">
+              <h2 className="text-base font-semibold text-slate-900">Payroll Overview</h2>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                <Field label="Beneficiary Name" value={slip.beneficiaryName || "—"} />
+                <Field label="Beneficiary ID" value={slip.beneficiaryCode || slip.beneficiaryId || "—"} />
+                <Field label="Payroll Period" value={slip.payrollPeriod || "—"} />
+                <Field label={productionDateSummary.label} value={productionDateValue} />
+                <Field label="Prepared By" value={slip.preparedBy || "—"} />
+                <Field label="Date Submitted" value={slip.dateSubmitted || "—"} />
+              </div>
+            </section>
           )}
 
-          <Accordion type="multiple" value={openSections} onValueChange={setOpenSections} className="space-y-3">
-          {/* Section A */}
-          <SectionCard value="section-a" title="Section A — Beneficiary and Payroll Information" tone="emerald" assessmentStatus={sectionAssessmentStatus(["beneficiary"])}>
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-              <Field label="Payroll Slip No." value={slip.slipNo} />
-              <Field label="Beneficiary ID" value={slip.beneficiaryId} />
-              <Field label="Beneficiary Name" value={slip.beneficiaryName} />
-              <Field label="Production Record ID" value={slip.productionRecordId} />
-              <Field label="Harvest Date" value={slip.harvestDate} />
-              <Field label="Payroll Period" value={slip.payrollPeriod} />
-              <Field label="Prepared By" value={slip.preparedBy} />
-              <Field label="Date Submitted" value={slip.dateSubmitted} />
-              <div className="space-y-1"><div className="text-xs text-muted-foreground">Current Status</div><StatusBadge s={slip.status} /></div>
-            </div>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[0]} value={assessments.beneficiary ?? ""} remarks={assessmentRemarks.beneficiary ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, beneficiary: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, beneficiary: value }))} />}
-          </SectionCard>
-
           {/* Section B */}
-          <SectionCard value="section-b" title="Section B — Production Records Verification" tone="amber" assessmentStatus={sectionAssessmentStatus(["production", "classification"])}>
-            <div className={`rounded-md border p-3 text-sm ${slip.productionReconciliationStatus === "matched" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-800"}`}>
-              <div className="font-semibold">System Check: {slip.productionReconciliationStatus === "matched" ? "Matched" : "Mismatch Detected"}</div>
-              <div>{slip.productionReconciliationMessage}</div>
-            </div>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[1]} value={assessments.production ?? ""} remarks={assessmentRemarks.production ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, production: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, production: value }))} />}
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Product Classification</TableHead>
-                  <TableHead className="text-right">Production Clerk Record</TableHead>
-                  <TableHead className="text-right">Payroll Record</TableHead>
-                  <TableHead>Assessment Source</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {([
-                  ["class_a_big_hands", "Class A — Big Hands"],
-                  ["class_a_small_hands", "Class A — Small Hands"],
-                  ["class_a_cps", "Class A — CPs"],
-                  ["class_b_big_hands", "Class B — Big Hands"],
-                  ["class_b_small_hands", "Class B — Small Hands"],
-                  ["class_b_cps", "Class B — CPs"],
-                  ["special", "Special Product"],
-                ] as const).map(([k, label]) => {
-                  const src = k === "special" ? slip.productionSource.special : slip.productionSource.categories[k];
-                  const pay = k === "special"
-                    ? slip.special
-                    : `Included in saved ${k.startsWith("class_a") ? "Class A" : "Class B"} total (${k.startsWith("class_a") ? slip.classA : slip.classB})`;
-                  return (
-                    <TableRow key={k}>
-                      <TableCell>{label}</TableCell>
-                      <TableCell className="text-right">{src}</TableCell>
-                      <TableCell className="text-right">{pay}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">Linked source quantity; reconciled to saved class total</TableCell>
-                    </TableRow>
-                  );
-                })}
-                <TableRow className="bg-slate-50 font-medium"><TableCell>Class A Total</TableCell><TableCell className="text-right">{slip.productionSource.classA}</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell>{slip.productionSource.classA === slip.classA ? "Matched" : "Mismatch"}</TableCell></TableRow>
-                <TableRow className="bg-slate-50 font-medium"><TableCell>Class B Total</TableCell><TableCell className="text-right">{slip.productionSource.classB}</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell>{slip.productionSource.classB === slip.classB ? "Matched" : "Mismatch"}</TableCell></TableRow>
-              </TableBody>
-            </Table>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[2]} value={assessments.classification ?? ""} remarks={assessmentRemarks.classification ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, classification: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, classification: value }))} />}
-            {slip.productionSourceDetails.length > 0 && (
-              <div className="space-y-2">
-                <div className="text-sm font-semibold">Linked Production Clerk Source Records</div>
-                {slip.productionSourceDetails.map((source) => (
-                  <div key={`${source.sourceTable}-${source.id}`} className="rounded-md border p-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-medium">{source.sourceTable} #{source.id}{source.recordNo ? ` (${source.recordNo})` : ""}</span>
-                      <span>Beneficiary ID {source.beneficiaryId} · Production date {source.productionDate || "N/A"}</span>
-                      <Badge className={source.matched ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}>{source.matched ? "Matched" : "Mismatch"}</Badge>
-                    </div>
-                    <div className="mt-1 text-muted-foreground">A Big: {source.categories.class_a_big_hands} · A Small: {source.categories.class_a_small_hands} · A CPs: {source.categories.class_a_cps} · B Big: {source.categories.class_b_big_hands} · B Small: {source.categories.class_b_small_hands} · B CPs: {source.categories.class_b_cps} · Special: {source.special}</div>
-                    {source.errors.length > 0 && <div className="mt-1 text-red-700">{source.errors.join("; ")}</div>}
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="text-xs text-muted-foreground">Production figures are read-only. If a mismatch exists, return the slip for correction.</div>
-          </SectionCard>
-
+          {activeSection === "production" && (
+            <FinanceProductionRecordsSection
+              sourceRecords={slip.productionSourceDetails}
+              classATotal={slip.productionSource.classA}
+              classBTotal={slip.productionSource.classB}
+              specialProductTotal={slip.productionSource.special}
+              totalProduction={productionTotal}
+              productionCheckLabel={productionCheckLabel}
+              productionCheckClass={productionCheckClass}
+              reconciliationStatus={slip.productionReconciliationStatus}
+              reconciliationMessage={slip.productionReconciliationMessage}
+              hasLinkedProductionReference={slip.productionRecordId !== "N/A"}
+            />
+          )}
           {/* Section C */}
-          <SectionCard value="section-c" title="Section C — Earnings Verification" tone="emerald" assessmentStatus={sectionAssessmentStatus(["prices", "gross"])}>
+          {activeSection === "earnings" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="C. Earnings Computation">
+              <h2 className="text-base font-semibold text-slate-900">Section C — Earnings Verification</h2>
+              <div className="space-y-3">
+            {isManagerPriced ? (
+              slip.pricingSources.length > 0 ? (
+                <PayrollPricingSnapshotDetails
+                  sources={slip.pricingSources}
+                  exactGross={slip.financialReconciliation.exactGrossAmount}
+                  roundingAdjustment={slip.financialReconciliation.grossRoundingAdjustment}
+                  gross={slip.grossAmountExact}
+                  ruleId={slip.pricingCalculationRuleId}
+                  presentation="finance"
+                />
+              ) : (
+                <p className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">Saved per-harvest pricing snapshots are unavailable. Finance validation is blocked until the saved source data can be reconciled.</p>
+              )
+            ) : (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -949,25 +1055,29 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                   ["class_a_big_hands", "Class A — Big Hands"], ["class_a_small_hands", "Class A — Small Hands"], ["class_a_cps", "Class A — CPs"],
                   ["class_b_big_hands", "Class B — Big Hands"], ["class_b_small_hands", "Class B — Small Hands"], ["class_b_cps", "Class B — CPs"],
                 ] as const).map(([key, label]) => (
-                  <TableRow key={key}><TableCell>{label}</TableCell><TableCell className="text-right">{slip.categoryQuantities[key]}</TableCell><TableCell className="text-right">₱{(slip.categoryRates[key] ?? 0).toLocaleString()}</TableCell><TableCell className="text-right">₱{c.categorySubtotals[key].toLocaleString()}</TableCell></TableRow>
+                  <TableRow key={key}><TableCell>{label}</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.categoryQuantities[key])}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, slip.categoryRates[key] ?? 0)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.categorySubtotals[key])}</TableCell></TableRow>
                 )) : <TableRow><TableCell colSpan={4} className="text-amber-700">Legacy three-rate record — rates shown from saved historical fields; correct and resubmit before validation.</TableCell></TableRow>}
-                {c.hasSevenRates && <TableRow><TableCell>Class A Total</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell /><TableCell className="text-right">₱{c.subA.toLocaleString()}</TableCell></TableRow>}
-                {c.hasSevenRates && <TableRow><TableCell>Class B Total</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell /><TableCell className="text-right">₱{c.subB.toLocaleString()}</TableCell></TableRow>}
-                {!c.hasSevenRates && <><TableRow><TableCell>Class A</TableCell><TableCell className="text-right">{slip.classA}</TableCell><TableCell className="text-right">₱{c.priceA.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subA.toLocaleString()}</TableCell></TableRow><TableRow><TableCell>Class B</TableCell><TableCell className="text-right">{slip.classB}</TableCell><TableCell className="text-right">₱{c.priceB.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subB.toLocaleString()}</TableCell></TableRow></>}
-                <TableRow><TableCell>Special Product</TableCell><TableCell className="text-right">{slip.special}</TableCell><TableCell className="text-right">₱{c.priceSpecial.toLocaleString()}</TableCell><TableCell className="text-right">₱{c.subSpecial.toLocaleString()}</TableCell></TableRow>
+                {c.hasSevenRates && <TableRow><TableCell>Class A Total</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.classA)}</TableCell><TableCell /><TableCell className="text-right">{formatPayrollAmount(null, c.subA)}</TableCell></TableRow>}
+                {c.hasSevenRates && <TableRow><TableCell>Class B Total</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.classB)}</TableCell><TableCell /><TableCell className="text-right">{formatPayrollAmount(null, c.subB)}</TableCell></TableRow>}
+                {!c.hasSevenRates && <><TableRow><TableCell>Class A</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.classA)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.priceA)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.subA)}</TableCell></TableRow><TableRow><TableCell>Class B</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.classB)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.priceB)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.subB)}</TableCell></TableRow></>}
+                <TableRow><TableCell>Special Product</TableCell><TableCell className="text-right">{formatPayrollQuantity(slip.special)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.priceSpecial)}</TableCell><TableCell className="text-right">{formatPayrollAmount(null, c.subSpecial)}</TableCell></TableRow>
                 <TableRow className="border-t-2">
                   <TableCell colSpan={3}><strong>Gross Income</strong></TableCell>
-                  <TableCell className="text-right"><strong className="text-emerald-700">₱{c.gross.toLocaleString()}</strong></TableCell>
+                  <TableCell className="text-right"><strong className="text-emerald-700">{formatPayrollAmount(null, c.gross)}</strong></TableCell>
                   
                 </TableRow>
               </TableBody>
             </Table>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[3]} value={assessments.prices ?? ""} remarks={assessmentRemarks.prices ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, prices: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, prices: value }))} />}
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[4]} value={assessments.gross ?? ""} remarks={assessmentRemarks.gross ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, gross: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, gross: value }))} />}
-          </SectionCard>
+            )}
+                        </div>
+            </section>
+          )}
 
           {/* Section D */}
-          <SectionCard value="section-d" title="Section D — Material Credit Deductions Verification" tone="amber" assessmentStatus={sectionAssessmentStatus(["credits"])}>
+          {activeSection === "credits" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="D. Material Credit Deductions">
+              <h2 className="text-base font-semibold text-slate-900">Section D — Material Credit Deductions Verification</h2>
+              <div className="space-y-3">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -984,37 +1094,44 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                   <TableRow key={i}>
                     <TableCell>{m.date}</TableCell>
                     <TableCell>{m.material}</TableCell>
-                    <TableCell className="text-right">{m.qty} {m.unit}</TableCell>
-                    <TableCell className="text-right">₱{m.unitPrice.toLocaleString()}</TableCell>
-                    <TableCell className="text-right text-red-600">−₱{(m.qty * m.unitPrice).toLocaleString()}</TableCell>
+                    <TableCell className="text-right">{formatPayrollQuantity(m.qty)} {m.unit}</TableCell>
+                    <TableCell className="text-right">{formatPayrollCurrencyAmount(m.unitPrice, "PHP")}</TableCell>
+                    <TableCell className="text-right text-red-600">−{formatPayrollCurrencyAmount(m.qty * m.unitPrice, "PHP")}</TableCell>
                     <TableCell><Badge className="bg-amber-100 text-amber-800">{m.status}</Badge></TableCell>
                   </TableRow>
                 ))}
                 <TableRow className="border-t-2">
                   <TableCell colSpan={4}><strong>Material Credit Subtotal</strong></TableCell>
-                  <TableCell className="text-right"><strong className="text-red-600">−₱{c.matTotal.toLocaleString()}</strong></TableCell>
+                  <TableCell className="text-right"><strong className="text-red-600">−{formatPayrollCurrencyAmount(c.matTotal, "PHP")}</strong></TableCell>
                   <TableCell />
                 </TableRow>
               </TableBody>
             </Table>
-            <div className="text-xs text-muted-foreground">Cash purchases are excluded — they are paid at the time of the material transaction.</div>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[5]} value={assessments.credits ?? ""} remarks={assessmentRemarks.credits ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, credits: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, credits: value }))} />}
-          </SectionCard>
+                        </div>
+            </section>
+          )}
 
           {/* Section E */}
-          <SectionCard value="section-e" title="Section E — Labor Cost Verification" tone="sky" assessmentStatus={sectionAssessmentStatus(["labor"])}>
+          {activeSection === "labor" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="E. Labor Cost">
+              <h2 className="text-base font-semibold text-slate-900">Section E — Labor Cost Verification</h2>
+              <div className="space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               <Field label="Labor Cost Description" value={slip.laborDescription} />
-              <Field label="Labor Cost Amount" value={`₱${slip.laborAmount.toLocaleString()}`} />
+              <Field label="Labor Cost Amount" value={formatPayrollCurrencyAmount(slip.laborAmount, "PHP")} />
               <Field label="Remarks" value={slip.laborRemarks || "—"} />
               <Field label="Encoded By" value={slip.laborEncodedBy} />
               <Field label="Date Encoded" value={slip.laborDateEncoded} />
             </div>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[6]} value={assessments.labor ?? ""} remarks={assessmentRemarks.labor ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, labor: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, labor: value }))} />}
-          </SectionCard>
+                        </div>
+            </section>
+          )}
 
           {/* Section F */}
-          <SectionCard value="section-f" title="Section F — Other Authorized Deductions" tone="slate" assessmentStatus={sectionAssessmentStatus(["other"])}>
+          {activeSection === "other-deductions" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="F. Other Authorized Deductions">
+              <h2 className="text-base font-semibold text-slate-900">Section F — Other Authorized Deductions</h2>
+              <div className="space-y-3">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -1029,18 +1146,22 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 {slip.otherDeductions.map((d, i) => (
                   <TableRow key={i}>
                     <TableCell>{d.type}</TableCell>
-                    <TableCell className="text-right text-red-600">−₱{d.amount.toLocaleString()}</TableCell>
+                    <TableCell className="text-right text-red-600">−{formatPayrollCurrencyAmount(d.amount, "PHP")}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[7]} value={assessments.other ?? ""} remarks={assessmentRemarks.other ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, other: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, other: value }))} />}
-          </SectionCard>
+                        </div>
+            </section>
+          )}
 
           {/* Section G */}
-          <SectionCard value="section-g" title="Section G — Payroll Summary" tone="emerald" assessmentStatus={sectionAssessmentStatus(["deductions", "net"])}>
-            <div className={`mb-3 rounded-md border p-3 text-sm ${slip.financialReconciliation.status === "matched" ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-800"}`}>
-              <div className="font-semibold">System Check: {slip.financialReconciliation.status === "matched" ? "Matched" : "Mismatch Detected"} — Financial Reconciliation</div>
+          {activeSection === "summary" && (
+            <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="G. Payroll Summary">
+              <h2 className="text-base font-semibold text-slate-900">Section G — Payroll Summary</h2>
+              <div className="space-y-3">
+            <div className="mb-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+              <div className={`font-semibold ${slip.financialReconciliation.status === "matched" ? "text-emerald-700" : "text-red-700"}`}>System Check: {slip.financialReconciliation.status === "matched" ? "Matched" : "Mismatch Detected"} — Financial Reconciliation</div>
               <div>{slip.financialReconciliation.message}</div>
               {slip.financialReconciliation.errors.length > 0 && (
                 <ul className="mt-1 list-disc pl-5">{slip.financialReconciliation.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
@@ -1048,119 +1169,228 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
             </div>
             <Table>
               <TableBody>
-                <TableRow><TableCell>Gross Income</TableCell><TableCell className="text-right">₱{c.gross.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Independently Recalculated Gross</TableCell><TableCell className="text-right">₱{slip.financialReconciliation.calculatedGrossAmount.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Material Credit Deductions</TableCell><TableCell className="text-right text-red-600">−₱{c.matTotal.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Current Outstanding Credit Balance</TableCell><TableCell className="text-right">₱{slip.financialReconciliation.outstandingCreditBalance.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Labor Cost</TableCell><TableCell className="text-right text-red-600">−₱{slip.laborAmount.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Previous Unpaid Balance</TableCell><TableCell className="text-right text-red-600">−₱{slip.prevBalance.toLocaleString()}</TableCell></TableRow>
-                <TableRow><TableCell>Other Authorized Deductions</TableCell><TableCell className="text-right text-red-600">−₱{c.otherTotal.toLocaleString()}</TableCell></TableRow>
+                <TableRow><TableCell>Gross Income</TableCell><TableCell className="text-right">{formatPayrollAmount(slip.grossAmountExact, c.gross)}</TableCell></TableRow>
+                <TableRow><TableCell>Independently Recalculated Gross</TableCell><TableCell className="text-right">{formatPayrollAmount(slip.financialReconciliation.calculatedGrossAmountExact, slip.financialReconciliation.calculatedGrossAmount)}</TableCell></TableRow>
+                <TableRow><TableCell>Material Credit Deductions</TableCell><TableCell className="text-right text-red-600">−{formatPayrollAmount(slip.creditDeductionExact, c.matTotal)}</TableCell></TableRow>
+                <TableRow><TableCell>Current Outstanding Credit Balance</TableCell><TableCell className="text-right">{formatPayrollAmount(slip.financialReconciliation.outstandingCreditBalanceExact, slip.financialReconciliation.outstandingCreditBalance)}</TableCell></TableRow>
+                <TableRow><TableCell>Labor Cost</TableCell><TableCell className="text-right text-red-600">−{formatPayrollAmount(slip.laborAmountExact, slip.laborAmount)}</TableCell></TableRow>
+                <TableRow><TableCell>Previous Unpaid Balance</TableCell><TableCell className="text-right text-red-600">−{formatPayrollAmount(slip.previousBalanceExact, slip.prevBalance)}</TableCell></TableRow>
+                <TableRow><TableCell>Other Authorized Deductions</TableCell><TableCell className="text-right text-red-600">−{formatPayrollAmount(slip.otherDeductionsExact, c.otherTotal)}</TableCell></TableRow>
                 {slip.otherDeductions.map((d, i) => (
                   <TableRow key={`${d.type}-${i}`} className="text-sm">
                     <TableCell className="pl-8 text-muted-foreground">{d.type}</TableCell>
-                    <TableCell className="text-right text-red-600">−₱{d.amount.toLocaleString()}</TableCell>
+                    <TableCell className="text-right text-red-600">−{formatPayrollCurrencyAmount(d.amount, "PHP")}</TableCell>
                   </TableRow>
                 ))}
-                <TableRow className="border-t-2"><TableCell><strong>Total Deductions</strong></TableCell><TableCell className="text-right"><strong className="text-red-600">−₱{c.totalDed.toLocaleString()}</strong></TableCell></TableRow>
-                <TableRow><TableCell>Independently Recalculated Deductions</TableCell><TableCell className="text-right">−₱{slip.financialReconciliation.calculatedTotalDeductions.toLocaleString()}</TableCell></TableRow>
-                <TableRow className="bg-emerald-50"><TableCell><strong>Net Income</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">₱{c.net.toLocaleString()}</strong></TableCell></TableRow>
-                <TableRow><TableCell>Independently Recalculated Net Income</TableCell><TableCell className="text-right">₱{slip.financialReconciliation.calculatedNetAmount.toLocaleString()}</TableCell></TableRow>
+                <TableRow className="border-t-2"><TableCell><strong>Total Deductions</strong></TableCell><TableCell className="text-right"><strong className="text-red-600">−{formatPayrollAmount(slip.totalDeductionsExact, c.totalDed)}</strong></TableCell></TableRow>
+                <TableRow><TableCell>Independently Recalculated Deductions</TableCell><TableCell className="text-right">−{formatPayrollAmount(slip.financialReconciliation.calculatedTotalDeductionsExact, slip.financialReconciliation.calculatedTotalDeductions)}</TableCell></TableRow>
+                <TableRow className="bg-emerald-50"><TableCell><strong>Net Income</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">{formatPayrollAmount(slip.netAmountExact, c.net)}</strong></TableCell></TableRow>
+                <TableRow><TableCell>Independently Recalculated Net Income</TableCell><TableCell className="text-right">{formatPayrollAmount(slip.financialReconciliation.calculatedNetAmountExact, slip.financialReconciliation.calculatedNetAmount)}</TableCell></TableRow>
               </TableBody>
             </Table>
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[8]} value={assessments.deductions ?? ""} remarks={assessmentRemarks.deductions ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, deductions: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, deductions: value }))} />}
-            {!readOnly && <AssessmentControl item={MANUAL_ASSESSMENT_ITEMS[9]} value={assessments.net ?? ""} remarks={assessmentRemarks.net ?? ""} disabled={!financeCanAct || returning || validating} onChange={(value) => setAssessments((current) => ({ ...current, net: value }))} onRemarksChange={(value) => setAssessmentRemarks((current) => ({ ...current, net: value }))} />}
-          </SectionCard>
-          </Accordion>
-
-          {slip.status === "Returned for Correction" && slip.returnReason && (
-            <div className="p-3 border border-red-200 bg-red-50 rounded-md text-red-800 text-sm">
-              <div><strong>Returned for Correction</strong> — {slip.returnReason.category}</div>
-              <div className="text-xs">{slip.returnReason.reason}</div>
-              {slip.returnReason.remarks && <div className="text-xs mt-1">Remarks: {slip.returnReason.remarks}</div>}
-              <div className="text-xs text-muted-foreground mt-1">Returned by {slip.returnReason.returnedBy} on {slip.returnReason.dateReturned}</div>
-            </div>
+                        </div>
+            </section>
           )}
 
-          {/* Actions */}
-          {readOnly ? (
-            <div className="flex justify-end gap-2 pt-2 border-t">
-              <Button variant="outline" onClick={closeAndReset}>Close</Button>
-            </div>
-          ) : (
-            <div className="sticky bottom-0 z-10 flex flex-col gap-3 border-t bg-white/95 py-3 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
-              <div className="text-xs text-muted-foreground">
-                Reviewed {reviewedAssessmentCount}/10 · Matched {matchedAssessmentCount} · Not Matched {mismatchedAssessmentCount}
+            {slip.returnReason && (slip.status === "Returned for Correction" || (slip.status === "Submitted to Finance" && slip.returnReason.category === "Manager Review")) && (
+              <div className={`rounded-md border p-3 text-sm ${slip.returnReason.category === "Manager Review" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-red-200 bg-red-50 text-red-800"}`}>
+                <div><strong>{slip.returnReason.category === "Manager Review" ? "Returned by Manager for Finance Review" : "Returned for Correction"}</strong>{slip.returnReason.category === "Manager Review" ? null : ` — ${slip.returnReason.category}`}</div>
+                <div className="text-xs">{slip.returnReason.reason}</div>
+                {slip.returnReason.remarks && <div className="mt-1 text-xs">Remarks: {slip.returnReason.remarks}</div>}
+                <div className="mt-1 text-xs text-muted-foreground">Returned by {slip.returnReason.returnedBy} on {slip.returnReason.dateReturned}</div>
               </div>
-              <div className="flex flex-wrap justify-end gap-2">
-                <Button variant="outline" onClick={() => toast.success("Slip sent to printer")}><Printer className="h-4 w-4 mr-1" />Print</Button>
-                <Button variant="outline" className="border-red-300 text-red-700 hover:bg-red-50"
-                  disabled={!financeCanAct || hasIncompleteAssessment || !hasMismatchAssessment || hasMissingMismatchRemarks || returning || validating}
-                  onClick={() => setShowReturn(true)}>
-                  {returning ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Undo2 className="h-4 w-4 mr-1" />}Return for Correction
-                </Button>
-                <Button className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50"
-                  disabled={!allManuallyMatched || !independentChecksMatched || !financeCanAct || validating || returning}
-                  onClick={submitValidation}>
-                  {validating ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <CheckCircle2 className="h-4 w-4 mr-1" />}Validate Payroll
-                </Button>
-                <Button variant="outline" disabled={returning || validating} onClick={closeAndReset}>Cancel</Button>
-              </div>
+            )}
+            {!readOnly && (
+              <section aria-labelledby="finance-overall-assessment-title" className="mx-auto w-full max-w-4xl space-y-4 rounded-lg border border-slate-200 bg-white p-4 sm:p-5">
+                <div>
+                  <h2 id="finance-overall-assessment-title" className="font-semibold text-slate-900">Final Validation Assessment</h2>
+                  <p className="text-sm text-muted-foreground">Choose one overall result after reviewing the payroll sections.</p>
+                </div>
+                <div role="radiogroup" aria-label="Overall payroll assessment" className="grid gap-2 sm:grid-cols-2">
+                  <label className={`flex cursor-pointer items-start gap-3 rounded-md border p-3 ${decision === "Matched" ? "border-emerald-500 bg-emerald-50" : "border-slate-200"} ${!financeCanAct ? "cursor-not-allowed opacity-60" : ""}`}>
+                    <input type="radio" name="finance-overall-result" value="Matched" checked={decision === "Matched"} disabled={!financeCanAct || returning || validating} onChange={() => selectAssessmentDecision("Matched")} className="mt-1 accent-emerald-600" />
+                    <span><span className="block font-medium text-slate-900">Matched</span><span className="block text-sm text-muted-foreground">Payroll details verified.</span></span>
+                  </label>
+                  <label className={`flex cursor-pointer items-start gap-3 rounded-md border p-3 ${decision === "Not Matched" ? "border-red-300 bg-red-50" : "border-slate-200"} ${!financeCanAct ? "cursor-not-allowed opacity-60" : ""}`}>
+                    <input type="radio" name="finance-overall-result" value="Not Matched" checked={decision === "Not Matched"} disabled={!financeCanAct || returning || validating} onChange={() => selectAssessmentDecision("Not Matched")} className="mt-1 accent-red-600" />
+                    <span><span className="block font-medium text-slate-900">Not Matched</span><span className="block text-sm text-muted-foreground">List the correction areas and explain what needs to be corrected.</span></span>
+                  </label>
+                </div>
+
+                {decision === "Not Matched" && (
+                  <div className="space-y-3 border-t pt-3">
+                    <div>
+                      <h3 className="text-sm font-semibold">Correction Areas</h3>
+                      <p className="text-xs text-muted-foreground">Identify each area that needs correction and explain the issue.</p>
+                    </div>
+                    <div className="space-y-4">
+                      {discrepancies.map((discrepancy, index) => {
+                        const area = FINANCE_ASSESSMENT_AREAS.find((item) => item.key === discrepancy.key);
+                        const areaFieldId = `finance-discrepancy-area-${index}`;
+                        const reasonFieldId = `finance-discrepancy-reason-${index}`;
+                        const areaMissing = showAssessmentErrors && !area;
+                        const reasonMissing = showAssessmentErrors && !!area && !discrepancy.reason.trim();
+                        const productionSources = slip.productionSourceDetails.filter((source): source is FinanceProductionSourceDetail & { sourceTable: FinanceProductionSourceTarget["source_table"]; id: number } => (
+                          (source.sourceTable === "production_records" || source.sourceTable === "production_box_records")
+                          && typeof source.id === "number"
+                          && Number.isSafeInteger(source.id)
+                          && (source.id ?? 0) > 0
+                        ));
+                        const selectedSourceIds = new Set((discrepancy.sourceRecords ?? []).map((source) => `${source.source_table}:${source.source_record_id}`));
+                        const sourceMissing = showAssessmentErrors && discrepancy.key === "production" && (discrepancy.sourceRecords?.length ?? 0) === 0;
+                        const availableAreas = FINANCE_ASSESSMENT_AREAS.filter((option) => (
+                          option.key === discrepancy.key
+                          || !discrepancies.some((selected, selectedIndex) => selectedIndex !== index && selected.key === option.key)
+                        ));
+                        return (
+                          <div key={index} className="space-y-4 rounded-md border border-slate-200 bg-white p-4" aria-labelledby={`finance-discrepancy-heading-${index}`}>
+                            <h4 id={`finance-discrepancy-heading-${index}`} className="text-sm font-semibold text-slate-900">Correction Details {index + 1}</h4>
+                            <div className="max-w-3xl space-y-4">
+                              <div className="space-y-2">
+                                <Label htmlFor={areaFieldId}>Correction Area <span className="text-red-600">*</span></Label>
+                                <Select value={discrepancy.key} onValueChange={(value) => updateDiscrepancyArea(index, value as FinanceAssessmentKey)} disabled={!financeCanAct || returning || validating}>
+                                  <SelectTrigger id={areaFieldId} className="w-full" aria-invalid={areaMissing}>
+                                    <SelectValue placeholder="Select an area to correct" />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    {availableAreas.map((option) => <SelectItem key={option.key} value={option.key}>{option.label}</SelectItem>)}
+                                  </SelectContent>
+                                </Select>
+                                {areaMissing && <p className="text-xs text-red-700">Select an area to correct.</p>}
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor={reasonFieldId}>Correction Remarks <span className="text-red-600">*</span></Label>
+                                <Textarea id={reasonFieldId} rows={5} className="min-h-32 resize-y" value={discrepancy.reason} disabled={!financeCanAct || !area || returning || validating} aria-invalid={reasonMissing} onChange={(event) => updateDiscrepancyReason(index, event.target.value)} placeholder="Describe what is incorrect and what Payroll Personnel needs to correct." />
+                                {reasonMissing && <p className="text-xs text-red-700">Enter correction remarks for this area.</p>}
+                              </div>
+                              {discrepancy.key === "production" && (
+                                <fieldset className="space-y-2" disabled={!financeCanAct || returning || validating}>
+                                  <legend className="text-sm font-medium">Production records to correct <span className="text-red-600">*</span></legend>
+                                  {productionSources.length === 0 ? (
+                                    <p className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">No allocated production records are available to target.</p>
+                                  ) : (
+                                    <div className="max-h-48 space-y-2 overflow-y-auto rounded-md border border-slate-200 p-3">
+                                      {productionSources.map((source) => {
+                                        const target: FinanceProductionSourceTarget = {
+                                          source_table: source.sourceTable,
+                                          source_record_id: source.id,
+                                        };
+                                        const identity = `${target.source_table}:${target.source_record_id}`;
+                                        return (
+                                          <label key={identity} className="flex cursor-pointer items-start gap-2 text-sm">
+                                            <input
+                                              type="checkbox"
+                                              className="mt-1 accent-emerald-600"
+                                              checked={selectedSourceIds.has(identity)}
+                                              onChange={(event) => updateDiscrepancySources(index, target, event.target.checked)}
+                                            />
+                                            <span>
+                                              <span className="block font-medium">{source.recordNo || `${source.sourceTable} #${source.id}`}</span>
+                                              <span className="block text-xs text-muted-foreground">{source.productionDate || "Production date unavailable"}</span>
+                                            </span>
+                                          </label>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                  {sourceMissing && <p className="text-xs text-red-700">Select at least one production record to correct.</p>}
+                                </fieldset>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap justify-end gap-2">
+                              <Button type="button" variant="outline" size="sm" disabled={!area || returning || validating} onClick={() => area && setActiveSection(area.sectionId)}>Review section</Button>
+                              <Button type="button" variant="ghost" size="sm" disabled={!financeCanAct || returning || validating} onClick={() => removeDiscrepancy(index)}>Remove correction</Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <Button type="button" variant="outline" size="sm" disabled={!financeCanAct || returning || validating || discrepancies.length >= FINANCE_ASSESSMENT_AREAS.length} onClick={addDiscrepancy}>
+                      <Plus className="mr-1 h-4 w-4" />Add Correction
+                    </Button>
+
+                    <div className="rounded-md bg-slate-50 p-3">
+                      <div className="text-sm font-medium">Required Corrections</div>
+                      {discrepancies.length === 0 ? <p className="mt-1 text-sm text-muted-foreground">No correction areas selected.</p> : (
+                        <ul className="mt-1 space-y-1 text-sm">
+                          {discrepancies.map((discrepancy, index) => {
+                            const area = FINANCE_ASSESSMENT_AREAS.find((item) => item.key === discrepancy.key);
+                            return <li key={index}><span className="font-medium">{area?.label ?? "Choose a correction area"}:</span> {discrepancy.reason.trim() || "Remarks required"}</li>;
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {showAssessmentErrors && assessmentIssue && decision !== "Not Matched" && <p role="alert" className="text-sm text-red-700">{assessmentIssue}</p>}
+                {financeCanAct && !independentChecksMatched && <p className="text-sm text-red-700">Independent production and financial checks must match before this payroll can be validated. Return it for correction if source data is incomplete or inconsistent.</p>}
+              </section>
+            )}
             </div>
-          )}
-          {!readOnly && financeCanAct && !independentChecksMatched && (
-            <div className="text-sm text-red-700">Independent production and financial checks must match before this payroll can be validated. Return it for correction if source data is incomplete or inconsistent.</div>
-          )}
+          </main>
         </div>
 
-        {/* Return for Correction Modal */}
-        {!readOnly && <Dialog open={showReturn} onOpenChange={(o) => !o && !returning && setShowReturn(false)}>
+        {readOnly ? (
+          <div className="z-10 flex shrink-0 justify-end border-t bg-white/95 py-3 backdrop-blur">
+            <Button variant="outline" onClick={closeAndReset}>Close</Button>
+          </div>
+        ) : (
+          <div className="z-10 flex shrink-0 flex-col gap-3 border-t bg-white/95 py-3 backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+            <div className="text-xs text-muted-foreground">{decision ? `${decision} assessment` : "Assessment required"}{decision === "Not Matched" ? ` · ${discrepancies.length} correction area${discrepancies.length === 1 ? "" : "s"}` : ""}</div>
+            <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" disabled={returning || validating} onClick={() => toast.success("Slip sent to printer")}><Printer className="mr-1 h-4 w-4" />Print</Button>
+              <Button variant="outline" className="border-red-300 text-red-700 hover:bg-red-50" disabled={!financeCanAct || decision !== "Not Matched" || discrepancies.length === 0 || assessmentIssue !== null || returning || validating} onClick={openReturnConfirmation}>
+                {returning ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Undo2 className="mr-1 h-4 w-4" />}Return for Correction
+              </Button>
+              <Button className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50" disabled={!financeCanAct || decision !== "Matched" || discrepancies.length > 0 || assessmentIssue !== null || !independentChecksMatched || validating || returning} onClick={submitValidation}>
+                {validating ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-1 h-4 w-4" />}Validate Payroll
+              </Button>
+              <Button variant="outline" disabled={returning || validating} onClick={closeAndReset}>Cancel</Button>
+            </div>
+          </div>
+        )}
+
+        {!readOnly && <Dialog open={showReturn} onOpenChange={(open) => !open && !returning && setShowReturn(false)}>
           <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
-            <DialogHeader><DialogTitle>Return for Correction — {slip.slipNo}</DialogTitle></DialogHeader>
+            <DialogHeader><DialogTitle>Confirm Return for Correction — {slip.slipNo}</DialogTitle></DialogHeader>
             <div className="space-y-3">
+              <p className="text-sm text-muted-foreground">The payroll will be returned with these correction details:</p>
+              <ul className="space-y-2 rounded-md bg-slate-50 p-3 text-sm">
+                {discrepancies.map((discrepancy) => {
+                  const area = FINANCE_ASSESSMENT_AREAS.find((item) => item.key === discrepancy.key);
+                  return <li key={discrepancy.key}><span className="font-medium">{area?.label ?? discrepancy.key}:</span> {discrepancy.reason.trim()}</li>;
+                })}
+              </ul>
               <div className="space-y-1">
-                <Label>Error Category <span className="text-red-500">*</span></Label>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <Select value={retCategory} onValueChange={setRetCategory}>
-                    <SelectTrigger className="flex-1"><SelectValue placeholder="Select an error category" /></SelectTrigger>
-                    <SelectContent>
-                      {errorCategories.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
-                    </SelectContent>
-                  </Select>
-                  <Button type="button" variant="outline" onClick={() => setShowAddCategory(true)}>
-                    <Plus className="h-4 w-4 mr-1" />Add Category
-                  </Button>
-                </div>
+                <Label htmlFor="finance-return-remarks">Additional instructions (optional)</Label>
+                <Textarea id="finance-return-remarks" value={retRemarks} disabled={returning} onChange={(event) => setRetRemarks(event.target.value)} placeholder="Optional additional instructions." />
               </div>
-              <div className="space-y-1">
-                <Label>Reason for Return <span className="text-red-500">*</span></Label>
-                <Textarea value={retReason} onChange={(e) => setRetReason(e.target.value)} placeholder="Explain the issue clearly so the Payroll Personnel can correct it." />
-              </div>
-              <div className="space-y-1">
-                <Label>Remarks</Label>
-                <Textarea value={retRemarks} onChange={(e) => setRetRemarks(e.target.value)} placeholder="Optional additional instructions." />
-              </div>
-              <div className="flex flex-col-reverse gap-2 pt-2 border-t sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+              <div className="flex flex-col-reverse gap-2 border-t pt-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
                 <Button variant="outline" disabled={returning} onClick={() => setShowReturn(false)}>Cancel</Button>
-                <Button className="bg-red-600 hover:bg-red-700" disabled={returning} onClick={submitReturn}>
-                  {returning ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Undo2 className="h-4 w-4 mr-1" />}Confirm Return
+                <Button className="bg-red-600 hover:bg-red-700" disabled={returning || validating} onClick={submitReturn}>
+                  {returning ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Undo2 className="mr-1 h-4 w-4" />}Confirm Return
                 </Button>
               </div>
             </div>
           </DialogContent>
         </Dialog>}
 
-        {!readOnly && <Dialog open={showAddCategory} onOpenChange={setShowAddCategory}>
-          <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[420px]">
-            <DialogHeader><DialogTitle>Add Finance Category</DialogTitle></DialogHeader>
-            <div className="space-y-3">
-              <div className="space-y-1">
-                <Label>Category Name</Label>
-                <Input value={newCategory} onChange={(event) => setNewCategory(event.target.value)} placeholder="Enter category name" />
-              </div>
-              <div className="flex justify-end gap-2 pt-2 border-t">
-                <Button variant="outline" onClick={() => { setShowAddCategory(false); setNewCategory(""); }}>Cancel</Button>
-                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={addErrorCategory}>Save Category</Button>
-              </div>
+        {!readOnly && <Dialog open={showDiscardCorrections} onOpenChange={(open) => !open && setShowDiscardCorrections(false)}>
+          <DialogContent className="p-5 sm:max-w-lg sm:p-6">
+            <DialogHeader className="space-y-2">
+              <DialogTitle className="flex items-center gap-2">
+                <AlertTriangle aria-hidden="true" className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>Discard correction details?</span>
+              </DialogTitle>
+              <DialogDescription>
+                Switching to Matched will clear the unsaved correction areas, remarks, and selected production records for this review.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-col-reverse gap-2 border-t pt-4 sm:flex-row sm:justify-end">
+              <Button variant="outline" className="h-10 w-full whitespace-nowrap sm:w-auto" onClick={() => setShowDiscardCorrections(false)}>Keep Corrections</Button>
+              <Button className="h-10 w-full whitespace-nowrap bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={confirmMatchedAssessment}>Discard &amp; Confirm</Button>
             </div>
           </DialogContent>
         </Dialog>}
@@ -1169,64 +1399,15 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   );
 }
 
-function SectionCard({ value, title, tone, assessmentStatus, children }: { value: string; title: string; tone: "emerald" | "amber" | "sky" | "slate"; assessmentStatus: string; children: React.ReactNode }) {
-  const map = {
-    emerald: "border-emerald-200 bg-emerald-50/30",
-    amber: "border-amber-200 bg-amber-50/30",
-    sky: "border-sky-200 bg-sky-50/30",
-    slate: "border-slate-200 bg-slate-50/30",
-  };
+function SummaryAmount({ label, value }: { label: string; value: string }) {
   return (
-    <AccordionItem value={value} className={`overflow-hidden rounded-lg border data-[state=open]:ring-1 data-[state=open]:ring-emerald-200 ${map[tone]}`}>
-      <AccordionTrigger className="px-4 py-3 hover:no-underline">
-        <span className="flex w-full flex-wrap items-center justify-between gap-2 pr-2">
-          <span className="font-semibold">{title}</span>
-          <Badge variant="outline" className="shrink-0 bg-white/80">{assessmentStatus}</Badge>
-        </span>
-      </AccordionTrigger>
-      <AccordionContent className="px-4">
-        <div className="space-y-3 pb-4">{children}</div>
-      </AccordionContent>
-    </AccordionItem>
-  );
-}
-
-function AssessmentControl({ item, value, remarks, disabled, onChange, onRemarksChange }: {
-  item: { id: string; area: string; detail: string };
-  value: ManualAssessmentValue | "";
-  remarks: string;
-  disabled: boolean;
-  onChange: (value: ManualAssessmentValue) => void;
-  onRemarksChange: (value: string) => void;
-}) {
-  return (
-    <div className="rounded-md border border-violet-200 bg-white p-3">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="space-y-0.5">
-          <div className="text-sm font-medium">{item.area}</div>
-          <div className="text-xs text-muted-foreground">{item.detail}</div>
-        </div>
-        <div className="flex shrink-0 gap-2">
-          <Button type="button" size="sm" variant="outline" aria-pressed={value === "Matched"} disabled={disabled}
-            className={value === "Matched" ? "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700 hover:text-white" : "border-emerald-200 text-emerald-800 hover:bg-emerald-50"}
-            onClick={() => onChange("Matched")}>Matched</Button>
-          <Button type="button" size="sm" variant="outline" aria-pressed={value === "Not Matched"} disabled={disabled}
-            className={value === "Not Matched" ? "border-red-600 bg-red-600 text-white hover:bg-red-700 hover:text-white" : "border-red-200 text-red-800 hover:bg-red-50"}
-            onClick={() => onChange("Not Matched")}>Not Matched</Button>
-          <Badge variant="outline" className="self-center whitespace-nowrap">{value || "Not Reviewed"}</Badge>
-        </div>
-      </div>
-      {value === "Not Matched" && (
-        <div className="mt-3 space-y-1">
-          <Label htmlFor={`assessment-remarks-${item.id}`}>Required remarks for {item.area}</Label>
-          <Textarea id={`assessment-remarks-${item.id}`} value={remarks} disabled={disabled} required
-            aria-required="true" onChange={(event) => onRemarksChange(event.target.value)}
-            placeholder="Explain what did not match." />
-        </div>
-      )}
+    <div className="min-w-0 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="truncate text-sm font-semibold text-slate-900" title={value}>{value}</div>
     </div>
   );
 }
+
 
 function Field({ label, value }: { label: string; value: string }) {
   return (
@@ -1262,7 +1443,7 @@ function Reports({ user, slips, activities }: { user: User; slips: FoSlip[]; act
       type: "Validated Payroll",
       date: latestFinanceDate(slips.filter((slip) => isFinanceValidated(slip.status)), ["dateSubmitted", "harvestDate"]),
       desc: `${validatedCount} payroll slips validated by Finance.`,
-      metric: `PHP ${validatedAmount.toLocaleString()}`,
+      metric: formatPayrollCurrencyAmount(validatedAmount, "PHP"),
       columns: ["Slip No.", "Beneficiary", "Period", "Net Income", "Status"],
       rows: slips.filter((slip) => isFinanceValidated(slip.status)).map((slip) => [slip.slipNo, slip.beneficiaryName, slip.payrollPeriod, money(compute(slip).net), slip.status]),
     },
@@ -1289,7 +1470,7 @@ function Reports({ user, slips, activities }: { user: User; slips: FoSlip[]; act
       type: "Material Credit",
       date: latestFinanceDate(slips, ["dateSubmitted", "harvestDate"]),
       desc: "Material credits charged in validated payrolls.",
-      metric: `PHP ${materialCreditTotal.toLocaleString()}`,
+      metric: formatPayrollCurrencyAmount(materialCreditTotal, "PHP"),
       columns: ["Slip No.", "Beneficiary", "Material", "Amount", "Status"],
       rows: slips.flatMap((slip) => {
         const c = compute(slip);
@@ -1304,7 +1485,7 @@ function Reports({ user, slips, activities }: { user: User; slips: FoSlip[]; act
       type: "Labor Cost",
       date: latestFinanceDate(slips.filter((slip) => slip.laborAmount > 0), ["laborDateEncoded", "dateSubmitted", "harvestDate"]),
       desc: "Labor cost amounts across validated payrolls.",
-      metric: `PHP ${laborCostTotal.toLocaleString()}`,
+      metric: formatPayrollCurrencyAmount(laborCostTotal, "PHP"),
       columns: ["Slip No.", "Beneficiary", "Description", "Amount", "Encoded By"],
       rows: slips.filter((slip) => slip.laborAmount > 0).map((slip) => [slip.slipNo, slip.beneficiaryName, slip.laborDescription, money(slip.laborAmount), slip.laborEncodedBy || "-"]),
     },
@@ -1509,7 +1690,7 @@ function GeneratedReportDialog({ report, canGenerate, onClose }: { report: Repor
 }
 
 function money(value: number) {
-  return `PHP ${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return formatPayrollCurrencyAmount(value, "PHP");
 }
 
 function FinanceReportPdfPreview({ report }: { report: ReportDefinition }) {

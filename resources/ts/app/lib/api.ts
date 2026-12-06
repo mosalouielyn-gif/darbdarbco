@@ -1,4 +1,6 @@
-import { User } from "../components/types";
+import type { User } from "../components/types";
+import type { FinanceAssessmentPayload } from "./finance-assessment";
+import { fetchAllPayrollProductionSources as loadAllPayrollProductionSources } from "./payroll-production-source-loader";
 
 export interface AppData {
   beneficiaries: any[];
@@ -16,12 +18,173 @@ export interface AppData {
   users: any[];
   harvesters: any[];
   rolePermissions: any[];
+  darbcoCapstoneDemoApprovalEnabled: boolean;
+}
+
+export interface HarvesterMasterRecordData {
+  id: number | string;
+  code: string;
+  full_name: string;
+  first_name: string | null;
+  middle_name: string | null;
+  last_name: string | null;
+  contact_number: string | null;
+  address: string | null;
+  is_active: boolean | number | string;
+  created_at: string | null;
+  updated_at: string | null;
 }
 
 export interface PayrollSlipStatistics {
   pending: number;
   for_validation: number;
   approved: number;
+}
+
+export interface PayrollProductionAvailabilitySlip {
+  id: number;
+  slip_no: string;
+  validation_status: string;
+  approval_status: string;
+}
+
+export interface PayrollProductionAvailabilityRow {
+  beneficiary_id: number;
+  beneficiary_name: string;
+  beneficiary_code: string;
+  available_record_count: number;
+  latest_production_date: string | null;
+  requires_review: boolean;
+  existing_slips: PayrollProductionAvailabilitySlip[];
+}
+
+export interface PayrollProductionAvailability {
+  payroll_period: string;
+  data: PayrollProductionAvailabilityRow[];
+}
+
+export interface PayrollPricingPreviewCategory {
+  usd_price: string;
+  quantity: number;
+  php_unit_rate_exact: string;
+  php_earnings_exact: string;
+}
+
+export interface PayrollPricingPreviewSource {
+  source_table: string;
+  source_record_id: number;
+  source_reference: string;
+  production_date: string;
+  applied_rate_version_id: string;
+  rate_version_record_id: number;
+  rate_effective_date: string;
+  usd_to_php_rate: string;
+  categories: Record<string, PayrollPricingPreviewCategory>;
+  source_gross_php_exact: string;
+  is_final_payable: false;
+}
+
+export interface PayrollPricingPreviewCredit {
+  id: number;
+  credit_no: string;
+  credit_date: string | null;
+  beneficiary_name: string;
+  beneficiary_account_id: string;
+  material_name: string;
+  quantity: string;
+  unit: string;
+  unit_cost: string;
+  amount: string;
+  remaining_balance: string;
+  status: string;
+  receipt_no: string;
+}
+
+export interface PayrollPricingPreview {
+  pricing_mode: "manager_usd";
+  sources: PayrollPricingPreviewSource[];
+  credit_transactions: PayrollPricingPreviewCredit[];
+  eligibility_fingerprint: string;
+  settlement: {
+    calculation_rule_id: string;
+    exact_gross_php: string;
+    gross_rounding_adjustment_php: string;
+    gross_php: string;
+    credit_deduction_php: string;
+    previous_balance_php: string;
+    labor_cost_php: string;
+    other_deductions_php: string;
+    total_deductions_php: string;
+    net_php: string;
+  };
+  is_final_payable: false;
+}
+
+export interface PayrollBoxRateVersion {
+  version_id: string;
+  usd_to_php_rate: string;
+  class_a_big_hands_usd_price: string;
+  class_a_small_hands_usd_price: string;
+  class_a_cps_usd_price: string;
+  class_b_big_hands_usd_price: string;
+  class_b_small_hands_usd_price: string;
+  class_b_cps_usd_price: string;
+  special_usd_price: string;
+  effective_date: string;
+  created_by: number;
+  created_by_name: string;
+  change_reason: string | null;
+  created_at: string;
+  correction_state: "active" | "superseded" | "unresolved" | "unavailable";
+  can_correct: boolean;
+  supersedes_version_ids: string[];
+  superseded_by_version_ids: string[];
+}
+
+export interface PayrollBoxRateHistory {
+  versions: PayrollBoxRateVersion[];
+  correction_workflow_ready: boolean;
+}
+
+export interface CreatePayrollBoxRateVersionInput {
+  usd_to_php_rate: string;
+  class_a_big_hands_usd_price: string;
+  class_a_small_hands_usd_price: string;
+  class_a_cps_usd_price: string;
+  class_b_big_hands_usd_price: string;
+  class_b_small_hands_usd_price: string;
+  class_b_cps_usd_price: string;
+  special_usd_price: string;
+  effective_date: string;
+  change_reason?: string;
+}
+
+export type CorrectPayrollBoxRateVersionInput = Omit<CreatePayrollBoxRateVersionInput, "effective_date"> & {
+  change_reason: string;
+};
+
+export class PayrollBoxRateApiError extends Error {
+  public readonly status: number;
+  public readonly validationErrors: Record<string, string[]>;
+
+  constructor(
+    message: string,
+    status: number,
+    validationErrors: Record<string, string[]> = {},
+  ) {
+    super(message);
+    this.name = "PayrollBoxRateApiError";
+    this.status = status;
+    this.validationErrors = validationErrors;
+  }
+}
+
+export interface AppNotification {
+  id: string;
+  type: string;
+  data: Record<string, unknown>;
+  read_at: string | null;
+  created_at: string | null;
 }
 
 export interface RestockDecisionNotification {
@@ -50,10 +213,9 @@ export interface MaintenanceTable {
 }
 
 export interface HarvestRecordInput {
-  harvest_date: string;
   beneficiary_id: number;
   beneficiary_name: string;
-  harvester_name: string;
+  harvester_id: number | null;
   buligs_11_weeks: number;
   buligs_12_weeks: number;
   buligs_13_weeks: number;
@@ -64,7 +226,7 @@ export interface HarvestRecordInput {
 }
 
 export interface ProductionBoxRecordInput {
-  production_date: string;
+  production_date?: string;
   beneficiary_id: number;
   beneficiary_name: string;
   class_a_big_hands: number;
@@ -79,8 +241,47 @@ export interface ProductionBoxRecordInput {
   edit_reason?: string;
 }
 
+export interface PayrollSourceCorrectionInput {
+  quantities: {
+    class_a_big_hands: number;
+    class_a_small_hands: number;
+    class_a_cps: number;
+    class_b_big_hands: number;
+    class_b_small_hands: number;
+    class_b_cps: number;
+    special_product: number;
+  };
+  reason: string;
+}
+
+export interface PossibleProductionDuplicateRecord {
+  id: number;
+  record_no?: string | null;
+  production_date: string;
+  beneficiary_id: number;
+  beneficiary_name: string;
+  class_a_big_hands: number;
+  class_a_small_hands: number;
+  class_a_cps: number;
+  class_b_big_hands: number;
+  class_b_small_hands: number;
+  class_b_cps: number;
+  special_product: number;
+}
+
+export class DuplicateProductionRecordError extends Error {
+  constructor(public readonly possibleDuplicates: PossibleProductionDuplicateRecord[]) {
+    super("A Production Boxes record already exists for this beneficiary on this date. Please edit the existing record instead of creating another.");
+    this.name = "DuplicateProductionRecordError";
+  }
+}
+
 export interface UserAccountInput {
   name: string;
+  first_name?: string;
+  middle_name?: string | null;
+  last_name?: string;
+  name_review_confirmed?: boolean;
   email: string;
   username: string;
   role: string;
@@ -95,12 +296,55 @@ export interface UserAccountInput {
 export interface BeneficiaryInput {
   code?: string;
   name: string;
+  first_name?: string;
+  middle_name?: string | null;
+  last_name?: string;
+  name_review_confirmed?: boolean;
   contact_number?: string;
   address?: string;
   active: boolean;
   admin_id?: number;
   admin_name?: string;
   remarks?: string;
+}
+
+export interface MasterRecordBatchEntryInput {
+  code: string;
+  first_name: string;
+  middle_name: string | null;
+  last_name: string;
+  contact_number: string;
+  address: string;
+  active: boolean;
+}
+
+export interface BeneficiaryBatchRecordData {
+  id: number | string;
+  code: string;
+  name: string;
+  first_name: string | null;
+  middle_name: string | null;
+  last_name: string | null;
+  contact_number?: string | null;
+  address?: string | null;
+  active: boolean | number | string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface MasterRecordBatchResponse<T> {
+  created_count: number;
+  records: T[];
+}
+
+export class BatchRegistrationApiError extends Error {
+  public readonly validationErrors: Record<string, string[]>;
+
+  constructor(message: string, validationErrors: Record<string, string[]>) {
+    super(message);
+    this.name = "BatchRegistrationApiError";
+    this.validationErrors = validationErrors;
+  }
 }
 
 export interface InventoryItemInput {
@@ -250,6 +494,191 @@ export async function fetchAppData(role?: string): Promise<AppData> {
   return response.json();
 }
 
+export async function fetchAllPayrollProductionSources(
+  beneficiaryId: number,
+  payrollPeriod: string,
+  signal?: AbortSignal,
+  currentPayrollSlipId?: number,
+): Promise<any[]> {
+  return loadAllPayrollProductionSources(beneficiaryId, payrollPeriod, (url, requestSignal) => apiFetch(url, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+    signal: requestSignal,
+  }), signal, currentPayrollSlipId);
+}
+
+export async function fetchPayrollProductionAvailability(
+  payrollPeriod: string,
+  signal?: AbortSignal,
+): Promise<PayrollProductionAvailability> {
+  const query = new URLSearchParams({ payroll_period: payrollPeriod, _: String(Date.now()) });
+  const response = await apiFetch(`/api/payroll-production-availability?${query.toString()}`, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to load available production records.");
+  return data as PayrollProductionAvailability;
+}
+
+export async function fetchPayrollPricingPreview(
+  payload: {
+    beneficiary_id: number;
+    payroll_period: string;
+    production_sources: Array<{ source_table: string; id: number }>;
+    current_payroll_slip_id?: number;
+    previous_balance?: string;
+    labor_cost?: string;
+    other_deduction_items?: Array<{ type: string; amount: string }>;
+  },
+  signal?: AbortSignal,
+): Promise<PayrollPricingPreview> {
+  const response = await apiFetch("/api/payroll-pricing-preview", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to calculate authoritative payroll pricing.");
+  return data as PayrollPricingPreview;
+}
+
+const PAYROLL_BOX_RATE_VERSIONS_URL = "/api/payroll-box-rate-versions";
+
+async function readPayrollBoxRateResponse(response: Response): Promise<{ data: unknown; correctionWorkflowReady: boolean }> {
+  const payload = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const validationErrors = Object.fromEntries(
+      Object.entries(payload?.errors ?? {}).filter((entry): entry is [string, string[]] =>
+        Array.isArray(entry[1]) && entry[1].every((message) => typeof message === "string"),
+      ),
+    );
+    const message = typeof payload?.message === "string"
+      ? payload.message
+      : response.status >= 500
+        ? "The box rate service could not confirm this request."
+        : "The box rate request could not be completed.";
+
+    throw new PayrollBoxRateApiError(message, response.status, validationErrors);
+  }
+
+  return {
+    data: payload?.data,
+    correctionWorkflowReady: payload?.meta?.correction_workflow_ready === true,
+  };
+}
+
+function isPayrollBoxRateVersion(value: unknown): value is PayrollBoxRateVersion {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+
+  const version = value as PayrollBoxRateVersion;
+  const decimalFields: (keyof PayrollBoxRateVersion)[] = [
+    "usd_to_php_rate",
+    "class_a_big_hands_usd_price",
+    "class_a_small_hands_usd_price",
+    "class_a_cps_usd_price",
+    "class_b_big_hands_usd_price",
+    "class_b_small_hands_usd_price",
+    "class_b_cps_usd_price",
+    "special_usd_price",
+  ];
+
+  return typeof version.version_id === "string"
+    && decimalFields.every((field) => typeof version[field] === "string")
+    && typeof version.effective_date === "string"
+    && typeof version.created_by === "number"
+    && typeof version.created_by_name === "string"
+    && (version.change_reason === null || typeof version.change_reason === "string")
+    && typeof version.created_at === "string"
+    && ["active", "superseded", "unresolved", "unavailable"].includes(version.correction_state)
+    && typeof version.can_correct === "boolean"
+    && Array.isArray(version.supersedes_version_ids)
+    && version.supersedes_version_ids.every((id) => typeof id === "string")
+    && Array.isArray(version.superseded_by_version_ids)
+    && version.superseded_by_version_ids.every((id) => typeof id === "string");
+}
+
+export async function fetchPayrollBoxRateVersions(signal?: AbortSignal): Promise<PayrollBoxRateHistory> {
+  const response = await apiFetch(`${PAYROLL_BOX_RATE_VERSIONS_URL}?_=${Date.now()}`, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const result = await readPayrollBoxRateResponse(response);
+  const data = result.data;
+
+  if (!Array.isArray(data) || !data.every(isPayrollBoxRateVersion)) {
+    throw new PayrollBoxRateApiError("The box rate history response was incomplete or invalid.", response.status);
+  }
+
+  return { versions: data, correction_workflow_ready: result.correctionWorkflowReady };
+}
+
+export async function fetchPayrollBoxRateVersion(versionId: string, signal?: AbortSignal): Promise<PayrollBoxRateVersion> {
+  const response = await apiFetch(`${PAYROLL_BOX_RATE_VERSIONS_URL}/${encodeURIComponent(versionId)}?_=${Date.now()}`, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  const { data } = await readPayrollBoxRateResponse(response);
+
+  if (!isPayrollBoxRateVersion(data)) {
+    throw new PayrollBoxRateApiError("The box rate version response was incomplete or invalid.", response.status);
+  }
+
+  return data;
+}
+
+export async function createPayrollBoxRateVersion(
+  input: CreatePayrollBoxRateVersionInput,
+): Promise<PayrollBoxRateVersion> {
+  const response = await apiFetch(PAYROLL_BOX_RATE_VERSIONS_URL, {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify(input),
+  });
+  const { data } = await readPayrollBoxRateResponse(response);
+
+  if (!isPayrollBoxRateVersion(data)) {
+    throw new PayrollBoxRateApiError("The server did not return the saved box rate version.", response.status);
+  }
+
+  return data;
+}
+
+export async function correctPayrollBoxRateVersion(
+  versionId: string,
+  input: CorrectPayrollBoxRateVersionInput,
+): Promise<PayrollBoxRateVersion> {
+  const response = await apiFetch(`${PAYROLL_BOX_RATE_VERSIONS_URL}/${encodeURIComponent(versionId)}/correct`, {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify(input),
+  });
+  const { data } = await readPayrollBoxRateResponse(response);
+
+  if (!isPayrollBoxRateVersion(data)) {
+    throw new PayrollBoxRateApiError("The server did not return the corrected box rate version.", response.status);
+  }
+
+  return data;
+}
+
+export async function fetchPayrollSlip(id: string | number): Promise<any> {
+  const response = await apiFetch(`/api/payroll-slips/${id}?_=${Date.now()}`, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to load the saved payroll slip.");
+  return data;
+}
+
 export async function fetchPayrollSlipStatistics(): Promise<PayrollSlipStatistics> {
   const response = await apiFetch(`/api/payroll-slips/statistics?_=${Date.now()}`, {
     headers: { "Accept": "application/json" },
@@ -385,6 +814,10 @@ export async function createProductionBoxRecord(record: ProductionBoxRecordInput
   const payload = await response.json().catch(() => ({}));
 
   if (!response.ok) {
+    if (response.status === 409 && payload?.code === "production_record_already_exists") {
+      throw new DuplicateProductionRecordError(Array.isArray(payload.possible_duplicates) ? payload.possible_duplicates : []);
+    }
+
     throw new Error(payload?.message || "Unable to save production box record.");
   }
 
@@ -401,9 +834,33 @@ export async function updateProductionBoxRecord(id: number, record: ProductionBo
   const payload = await response.json().catch(() => ({}));
 
   if (!response.ok) {
+    if (response.status === 409 && payload?.code === "production_record_already_exists") {
+      throw new DuplicateProductionRecordError(Array.isArray(payload.possible_duplicates) ? payload.possible_duplicates : []);
+    }
+
     throw new Error(payload?.message || "Unable to update production box record.");
   }
 
+  return payload;
+}
+
+export async function fetchPayrollSourceCorrectionRequest(id: number): Promise<any> {
+  const response = await apiFetch(`/api/payroll-source-correction-requests/${encodeURIComponent(id)}`, {
+    headers: { Accept: "application/json" },
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload?.message || "Unable to load the flagged production record.");
+  return payload;
+}
+
+export async function correctPayrollSourceRecord(id: number, input: PayrollSourceCorrectionInput): Promise<any> {
+  const response = await apiFetch(`/api/payroll-source-correction-requests/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: jsonHeaders,
+    body: JSON.stringify(input),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload?.message || "Unable to correct the flagged production record.");
   return payload;
 }
 
@@ -473,7 +930,17 @@ export async function updateUserAccountStatus(
 
 export async function updateHarvester(
   id: string | number,
-  payload: { name: string; contact: string; address: string; active: boolean },
+  payload: {
+    username?: string;
+    name: string;
+    first_name?: string;
+    middle_name?: string | null;
+    last_name?: string;
+    name_review_confirmed?: boolean;
+    contact: string;
+    address: string;
+    active: boolean;
+  },
 ): Promise<any> {
   const response = await apiFetch(`/api/harvesters/${id}`, {
     method: "PUT",
@@ -485,6 +952,48 @@ export async function updateHarvester(
 
   if (!response.ok) {
     throw new Error(data?.message || "Unable to update harvester.");
+  }
+
+  return data;
+}
+
+export async function fetchHarvesterMasterRecords(): Promise<HarvesterMasterRecordData[]> {
+  const response = await apiFetch("/api/harvester-master-records", {
+    method: "GET",
+    headers: jsonHeaders,
+  });
+  const data = await response.json().catch(() => []);
+
+  if (!response.ok) {
+    throw new Error(data?.message || "Unable to load Harvester master records.");
+  }
+
+  return Array.isArray(data) ? data : [];
+}
+
+export async function updateHarvesterMasterRecord(
+  id: string | number,
+  payload: {
+    code: string;
+    name: string;
+    first_name?: string;
+    middle_name?: string | null;
+    last_name?: string;
+    name_review_confirmed?: boolean;
+    contact: string;
+    address: string;
+    active: boolean;
+  },
+): Promise<HarvesterMasterRecordData> {
+  const response = await apiFetch(`/api/harvester-master-records/${id}`, {
+    method: "PUT",
+    headers: jsonHeaders,
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(data?.message || "Unable to update Harvester master record.");
   }
 
   return data;
@@ -504,6 +1013,48 @@ export async function createBeneficiary(beneficiary: BeneficiaryInput): Promise<
   }
 
   return payload;
+}
+
+async function createMasterRecordBatch<T>(
+  endpoint: string,
+  entries: MasterRecordBatchEntryInput[],
+  fallbackMessage: string,
+): Promise<MasterRecordBatchResponse<T>> {
+  const response = await apiFetch(endpoint, {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ entries }),
+  });
+  const payload = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const validationErrors = payload?.errors && typeof payload.errors === "object"
+      ? payload.errors as Record<string, string[]>
+      : {};
+    throw new BatchRegistrationApiError(payload?.message || fallbackMessage, validationErrors);
+  }
+
+  return payload as MasterRecordBatchResponse<T>;
+}
+
+export function createBeneficiaryBatch(
+  entries: MasterRecordBatchEntryInput[],
+): Promise<MasterRecordBatchResponse<BeneficiaryBatchRecordData>> {
+  return createMasterRecordBatch<BeneficiaryBatchRecordData>(
+    "/api/beneficiaries/batch",
+    entries,
+    "Unable to register beneficiaries.",
+  );
+}
+
+export function createHarvesterMasterRecordBatch(
+  entries: MasterRecordBatchEntryInput[],
+): Promise<MasterRecordBatchResponse<HarvesterMasterRecordData>> {
+  return createMasterRecordBatch<HarvesterMasterRecordData>(
+    "/api/harvester-master-records/batch",
+    entries,
+    "Unable to register harvesters.",
+  );
 }
 
 export async function updateBeneficiary(id: string | number, beneficiary: BeneficiaryInput): Promise<any> {
@@ -839,7 +1390,7 @@ export async function updatePayrollSlip(id: string | number, payload: PayrollSli
   return data;
 }
 
-export async function submitPayrollSlip(id: string | number, payload: { user_id?: number; user_name?: string }): Promise<any> {
+export async function submitPayrollSlip(id: string | number, payload: { user_id?: number; user_name?: string; source_eligibility_fingerprint?: string }): Promise<any> {
   const response = await apiFetch(`/api/payroll-slips/${id}/submit`, {
     method: "PUT",
     headers: jsonHeaders,
@@ -863,7 +1414,7 @@ export async function deletePayrollSlip(id: string | number, payload: { user_id?
 
 export async function validatePayrollSlip(
   id: string | number,
-  payload: { manual_assessments: Array<{ key: string; result: "Matched" | "Not Matched" }>; remarks?: string },
+  payload: Extract<FinanceAssessmentPayload, { overall_result: "Matched" }>,
 ): Promise<any> {
   const response = await apiFetch(`/api/payroll-slips/${id}/validate`, {
     method: "PUT",
@@ -877,12 +1428,7 @@ export async function validatePayrollSlip(
 
 export async function returnPayrollSlipForCorrection(
   id: string | number,
-  payload: {
-    category: string;
-    reason: string;
-    remarks?: string;
-    manual_assessments: Array<{ key: string; result: "Matched" | "Not Matched" }>;
-  },
+  payload: Extract<FinanceAssessmentPayload, { overall_result: "Not Matched" }>,
 ): Promise<any> {
   const response = await apiFetch(`/api/payroll-slips/${id}/return`, {
     method: "PUT",
@@ -964,6 +1510,18 @@ export async function createRestockRequest(payload: RestockRequestInput): Promis
   return data;
 }
 
+export async function createRestockRequests(payload: RestockRequestInput[]): Promise<any[]> {
+  const response = await apiFetch("/api/restock-requests", {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify({ requests: payload }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to create restock requests.");
+  if (!Array.isArray(data?.requests)) throw new Error("Unable to create restock requests.");
+  return data.requests;
+}
+
 export async function updateRestockRequest(id: string | number, payload: RestockRequestInput): Promise<any> {
   const response = await apiFetch(`/api/restock-requests/${id}`, {
     method: "PUT",
@@ -1040,6 +1598,18 @@ export async function getRestockDecisionNotifications(): Promise<{
   return data;
 }
 
+export async function getAppNotifications(): Promise<{
+  notifications: AppNotification[];
+  unread_count: number;
+}> {
+  const response = await apiFetch("/api/restock-request-notifications", {
+    headers: { Accept: "application/json" },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to load notifications.");
+  return data;
+}
+
 export async function markRestockDecisionNotificationAsRead(id: string): Promise<void> {
   const response = await apiFetch(`/api/restock-request-notifications/${encodeURIComponent(id)}/read`, {
     method: "PATCH",
@@ -1049,4 +1619,29 @@ export async function markRestockDecisionNotificationAsRead(id: string): Promise
     const data = await response.json().catch(() => ({}));
     throw new Error(data?.message || "Unable to mark the restock notification as read.");
   }
+}
+
+export async function markAppNotificationAsRead(id: string): Promise<void> {
+  const response = await apiFetch(`/api/restock-request-notifications/${encodeURIComponent(id)}/read`, {
+    method: "PATCH",
+    headers: { Accept: "application/json" },
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data?.message || "Unable to mark the notification as read.");
+  }
+}
+
+export async function markAllAppNotificationsAsRead(): Promise<{
+  marked_count: number;
+  unread_count: number;
+  read_at: string;
+}> {
+  const response = await apiFetch("/api/restock-request-notifications/read-all", {
+    method: "PATCH",
+    headers: { Accept: "application/json" },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data?.message || "Unable to mark notifications as read.");
+  return data;
 }

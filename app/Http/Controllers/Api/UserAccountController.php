@@ -8,7 +8,9 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 
 class UserAccountController extends Controller
 {
@@ -23,10 +25,19 @@ class UserAccountController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        $usernameRules = ['required', 'string', 'max:255'];
+        if ($request->input('role') === 'harvester') {
+            $usernameRules[] = Rule::unique('users', 'username');
+        }
+
         $payload = $request->validate([
             'name' => ['required', 'string', 'max:255'],
+            'first_name' => ['nullable', 'string', 'max:120'],
+            'middle_name' => ['nullable', 'string', 'max:120'],
+            'last_name' => ['nullable', 'string', 'max:120'],
+            'name_review_confirmed' => ['sometimes', 'boolean'],
             'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')],
-            'username' => ['required', 'string', 'max:255'],
+            'username' => $usernameRules,
             'password' => ['required', 'string', 'min:6'],
             'role' => ['required', 'string', Rule::in(self::ROLES)],
             'active' => ['required', 'boolean'],
@@ -35,6 +46,8 @@ class UserAccountController extends Controller
             'admin_id' => ['nullable', 'integer'],
             'admin_name' => ['nullable', 'string', 'max:255'],
         ]);
+
+        $payload = $this->withStructuredHarvesterName($payload, null, $payload['role'] === 'harvester');
 
         $id = DB::table('users')->insertGetId($this->userValues($payload, creating: true));
 
@@ -47,8 +60,15 @@ class UserAccountController extends Controller
 
     public function update(Request $request, int $id): JsonResponse
     {
+        $existing = $this->findUser($id);
+        abort_if(! $existing, 404, 'User not found.');
+
         $payload = $request->validate([
             'name' => ['required', 'string', 'max:255'],
+            'first_name' => ['nullable', 'string', 'max:120'],
+            'middle_name' => ['nullable', 'string', 'max:120'],
+            'last_name' => ['nullable', 'string', 'max:120'],
+            'name_review_confirmed' => ['sometimes', 'boolean'],
             'email' => ['required', 'email', 'max:255', Rule::unique('users', 'email')->ignore($id)],
             'username' => ['required', 'string', 'max:255'],
             'role' => ['required', 'string', Rule::in(self::ROLES)],
@@ -58,6 +78,12 @@ class UserAccountController extends Controller
             'admin_id' => ['nullable', 'integer'],
             'admin_name' => ['nullable', 'string', 'max:255'],
         ]);
+
+        $payload = $this->withStructuredHarvesterName(
+            $payload,
+            $existing,
+            $payload['role'] === 'harvester',
+        );
 
         DB::table('users')->where('id', $id)->update($this->userValues($payload, creating: false));
 
@@ -72,6 +98,11 @@ class UserAccountController extends Controller
     {
         $payload = $request->validate([
             'name' => ['required', 'string', 'max:255'],
+            'first_name' => ['nullable', 'string', 'max:120'],
+            'middle_name' => ['nullable', 'string', 'max:120'],
+            'last_name' => ['nullable', 'string', 'max:120'],
+            'name_review_confirmed' => ['sometimes', 'boolean'],
+            'username' => ['sometimes', 'required', 'string', 'max:255', Rule::unique('users', 'username')->ignore($id)],
             'contact' => ['nullable', 'string', 'max:255'],
             'address' => ['nullable', 'string', 'max:2000'],
             'active' => ['required', 'boolean'],
@@ -84,11 +115,17 @@ class UserAccountController extends Controller
             $harvester = $this->findUser($id);
             abort_unless($harvester && $harvester->role === 'harvester', 404, 'Harvester not found.');
 
+            $payload = $this->withStructuredHarvesterName($payload, $harvester, true);
+
             $values = [
                 $this->nameColumn() => trim($payload['name']),
                 $this->activeColumn() => $payload['active'],
                 'updated_at' => now(),
             ];
+
+            if (array_key_exists('username', $payload)) {
+                $values['username'] = trim($payload['username']);
+            }
 
             if (Schema::hasColumn('users', 'contact_information')) {
                 $values['contact_information'] = isset($payload['contact']) ? trim($payload['contact']) : null;
@@ -96,6 +133,12 @@ class UserAccountController extends Controller
 
             if (Schema::hasColumn('users', 'remarks')) {
                 $values['remarks'] = isset($payload['address']) ? trim($payload['address']) : null;
+            }
+
+            if ($this->hasStructuredName($payload)) {
+                foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+                    $values[$column] = $payload[$column] ?? null;
+                }
             }
 
             $query = DB::table('users')->where('id', $id);
@@ -169,6 +212,12 @@ class UserAccountController extends Controller
             $values['remarks'] = $payload['remarks'] ?? null;
         }
 
+        if ($this->hasStructuredName($payload)) {
+            foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+                $values[$column] = $payload[$column] ?? null;
+            }
+        }
+
         if ($creating) {
             $values[$this->passwordColumn()] = Hash::make($payload['password']);
             $values['created_at'] = now();
@@ -177,7 +226,7 @@ class UserAccountController extends Controller
         return $values;
     }
 
-    private function findUser(int $id): object
+    private function findUser(int $id): ?object
     {
         $query = DB::table('users')->where('users.id', $id);
 
@@ -195,6 +244,7 @@ class UserAccountController extends Controller
             $roleSelect,
             DB::raw('users.'.$this->activeColumn().' as active'),
             'users.last_login_at',
+            'users.updated_at',
         ];
 
         if (Schema::hasColumn('users', 'username')) {
@@ -209,7 +259,129 @@ class UserAccountController extends Controller
             $select[] = 'users.remarks';
         }
 
+        foreach (['first_name', 'middle_name', 'last_name'] as $column) {
+            $select[] = Schema::hasColumn('users', $column)
+                ? "users.$column"
+                : DB::raw("null as $column");
+        }
+
         return $query->select($select)->first();
+    }
+
+    private function withStructuredHarvesterName(array $payload, ?object $existing, bool $harvesterRole): array
+    {
+        $hasStructuredName = $this->hasStructuredName($payload);
+
+        if ($hasStructuredName && ! $harvesterRole) {
+            throw ValidationException::withMessages([
+                'first_name' => 'Structured name fields are only supported for harvester accounts.',
+            ]);
+        }
+
+        if (! $this->hasStructuredName($payload)) {
+            if ($existing && $this->hasSavedStructuredName($existing) && trim($payload['name']) !== trim((string) $existing->name)) {
+                throw ValidationException::withMessages([
+                    'name' => 'Submit the structured name fields to change a structured harvester name.',
+                ]);
+            }
+
+            return $payload;
+        }
+
+        if (! $this->hasStructuredNameColumns()) {
+            throw ValidationException::withMessages([
+                'first_name' => 'Structured name fields are unavailable until the database migration is applied.',
+            ]);
+        }
+
+        $firstName = $this->normalizeNamePart($payload['first_name'] ?? null);
+        $middleName = $this->normalizeMiddleInitial($payload['middle_name'] ?? null, $existing);
+        $lastName = $this->normalizeNamePart($payload['last_name'] ?? null);
+
+        if ($firstName === '') {
+            throw ValidationException::withMessages(['first_name' => 'First Name is required.']);
+        }
+        if ($lastName === '') {
+            throw ValidationException::withMessages(['last_name' => 'Last Name is required.']);
+        }
+
+        if ($existing && ! $this->hasSavedStructuredName($existing) && ! ($payload['name_review_confirmed'] ?? false)) {
+            throw ValidationException::withMessages([
+                'name_review_confirmed' => 'Confirm that you manually reviewed the legacy name before separating it.',
+            ]);
+        }
+
+        $hasUnchangedStructuredName = $existing
+            && $firstName === $this->normalizeNamePart($existing->first_name ?? null)
+            && $middleName === ($existing->middle_name ?? null)
+            && $lastName === $this->normalizeNamePart($existing->last_name ?? null);
+
+        if ($hasUnchangedStructuredName) {
+            $payload['name'] = (string) $existing->name;
+            $payload['first_name'] = $existing->first_name;
+            $payload['middle_name'] = $existing->middle_name;
+            $payload['last_name'] = $existing->last_name;
+
+            return $payload;
+        }
+
+        $canonicalName = implode(' ', array_filter([$firstName, $middleName ?? '', $lastName], static fn (string $part): bool => $part !== ''));
+        if (Str::length($canonicalName) > 120) {
+            throw ValidationException::withMessages([
+                'last_name' => 'The combined name must not exceed 120 characters.',
+            ]);
+        }
+
+        $payload['name'] = $canonicalName;
+        $payload['first_name'] = $firstName;
+        $payload['middle_name'] = $middleName;
+        $payload['last_name'] = $lastName;
+
+        return $payload;
+    }
+
+    private function hasStructuredName(array $payload): bool
+    {
+        return filled($payload['first_name'] ?? null)
+            || filled($payload['middle_name'] ?? null)
+            || filled($payload['last_name'] ?? null);
+    }
+
+    private function hasSavedStructuredName(object $record): bool
+    {
+        return filled($record->first_name ?? null) || filled($record->last_name ?? null);
+    }
+
+    private function hasStructuredNameColumns(): bool
+    {
+        return Schema::hasColumn('users', 'first_name')
+            && Schema::hasColumn('users', 'middle_name')
+            && Schema::hasColumn('users', 'last_name');
+    }
+
+    private function normalizeNamePart(?string $value): string
+    {
+        return preg_replace('/\s+/u', ' ', trim((string) $value)) ?? trim((string) $value);
+    }
+
+    private function normalizeMiddleInitial(?string $value, ?object $existing): ?string
+    {
+        if ($value === null || trim($value) === '') {
+            return null;
+        }
+
+        $middleInitial = trim($value);
+        if (preg_match('/^\p{L}\p{M}*\.?$/u', $middleInitial) === 1) {
+            return Str::upper(rtrim($middleInitial, '.')).'.';
+        }
+
+        if ($existing && $value === (string) ($existing->middle_name ?? '')) {
+            return (string) $existing->middle_name;
+        }
+
+        throw ValidationException::withMessages([
+            'middle_name' => 'Middle Initial must be a single alphabetic letter, optionally followed by a period.',
+        ]);
     }
 
     private function roleId(string $role): ?int

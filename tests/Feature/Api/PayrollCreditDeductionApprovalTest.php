@@ -6,6 +6,7 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Tests\TestCase;
 
 class PayrollCreditDeductionApprovalTest extends TestCase
@@ -68,6 +69,7 @@ class PayrollCreditDeductionApprovalTest extends TestCase
     public function test_draft_creation_and_submission_do_not_post_credit_deductions(): void
     {
         $this->actAsPayrollPersonnel();
+        $this->createManagerRateVersion();
         $beneficiaryId = $this->createBeneficiary('BEN-TEST-003');
         $creditId = $this->createCreditTransaction('BEN-TEST-003', 65.00);
         $productionId = DB::table('production_box_records')
@@ -76,7 +78,8 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             ->value('id');
         $productionId = $productionId ? (int) $productionId : $this->createProductionRecord($beneficiaryId);
 
-        $response = $this->postJson('/api/payroll-slips', [
+        $payrollPayload = [
+            'pricing_mode' => 'manager_usd',
             'slip_no' => 'BP-CREDIT-DRAFT',
             'beneficiary_id' => $beneficiaryId,
             'beneficiary_name' => 'Test Beneficiary',
@@ -86,22 +89,15 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             'class_a_boxes' => 1,
             'class_b_boxes' => 0,
             'special_boxes' => 0,
-            'class_a_price' => 100,
-            'class_b_price' => 0,
-            'class_a_big_hands_price' => 100,
-            'class_a_small_hands_price' => 0,
-            'class_a_cps_price' => 0,
-            'class_b_big_hands_price' => 0,
-            'class_b_small_hands_price' => 0,
-            'class_b_cps_price' => 0,
-            'special_price' => 0,
-            'gross_amount' => 100,
-            'credit_deduction' => 65,
-            'material_deduction' => 65,
-            'total_deductions' => 65,
-            'net_amount' => 35,
             'validation_status' => 'Draft',
-        ]);
+        ];
+        $preview = $this->postJson('/api/payroll-pricing-preview', [
+            'beneficiary_id' => $beneficiaryId,
+            'payroll_period' => 'November 16-30, 2026',
+            'production_sources' => $payrollPayload['production_sources'],
+        ])->assertOk();
+        $payrollPayload['source_eligibility_fingerprint'] = $preview->json('eligibility_fingerprint');
+        $response = $this->postJson('/api/payroll-slips', $payrollPayload);
         $response->assertCreated();
         $this->assertSame(65.0, (float) $response->json('credit_deduction'));
         $slipId = (int) $response->json('id');
@@ -116,7 +112,9 @@ class PayrollCreditDeductionApprovalTest extends TestCase
         $this->assertDatabaseHas('credit_transactions', ['id' => $creditId, 'remaining_balance' => '65.00']);
         $this->assertDatabaseCount('credit_deductions', 0);
 
-        $this->putJson("/api/payroll-slips/{$slipId}/submit", [])->assertOk();
+        $this->putJson("/api/payroll-slips/{$slipId}/submit", [
+            'source_eligibility_fingerprint' => $payrollPayload['source_eligibility_fingerprint'],
+        ])->assertOk();
 
         $this->assertDatabaseHas('credit_transactions', ['id' => $creditId, 'remaining_balance' => '65.00']);
         $this->assertDatabaseCount('credit_deductions', 0);
@@ -266,6 +264,9 @@ class PayrollCreditDeductionApprovalTest extends TestCase
         $beneficiaryId = $this->createBeneficiary('BEN-TEST-008');
         $creditId = $this->createCreditTransaction('BEN-TEST-008', 44.00);
         $slipId = $this->createPayrollSlip($beneficiaryId, 'BP-CREDIT-008', 'Validated', 44.00);
+        $allocationId = (int) DB::table('payroll_slip_production_sources')
+            ->where('payroll_slip_id', $slipId)
+            ->value('id');
         $this->actAsManager();
 
         DB::unprepared("CREATE TRIGGER fail_credit_payroll_approval BEFORE UPDATE ON payroll_slips WHEN NEW.approval_status = 'Approved' BEGIN SELECT RAISE(ABORT, 'forced approval failure'); END;");
@@ -278,6 +279,11 @@ class PayrollCreditDeductionApprovalTest extends TestCase
 
         $this->assertDatabaseHas('credit_transactions', ['id' => $creditId, 'remaining_balance' => '44.00']);
         $this->assertDatabaseCount('credit_deductions', 0);
+        $this->assertDatabaseHas('payroll_slip_production_sources', [
+            'id' => $allocationId,
+            'settled_at' => null,
+            'settled_by' => null,
+        ]);
         $this->assertDatabaseHas('payroll_slips', ['id' => $slipId, 'approval_status' => 'Pending Manager Approval']);
     }
 
@@ -404,7 +410,8 @@ class PayrollCreditDeductionApprovalTest extends TestCase
         $beneficiaryId = $this->createBeneficiary('BEN-TEST-017');
         $creditId = $this->createCreditTransaction('BEN-TEST-017', 33.00);
         $firstSlipId = $this->createPayrollSlip($beneficiaryId, 'BP-CREDIT-017-A', 'Validated', 33.00);
-        $secondSlipId = $this->createPayrollSlip($beneficiaryId, 'BP-CREDIT-017-B', 'Validated', 33.00);
+        $secondSourceId = $this->createProductionRecord($beneficiaryId, '2026-11-20');
+        $secondSlipId = $this->createPayrollSlip($beneficiaryId, 'BP-CREDIT-017-B', 'Validated', 33.00, $secondSourceId);
         $this->actAsManager();
 
         $this->putJson("/api/payroll-slips/{$firstSlipId}/manager-approve", [])->assertOk();
@@ -610,9 +617,14 @@ class PayrollCreditDeductionApprovalTest extends TestCase
         return $user;
     }
 
-    private function createPayrollSlip(int $beneficiaryId, string $slipNo, string $validationStatus, float $creditDeduction): int
-    {
-        $productionId = DB::table('production_box_records')
+    private function createPayrollSlip(
+        int $beneficiaryId,
+        string $slipNo,
+        string $validationStatus,
+        float $creditDeduction,
+        ?int $sourceProductionId = null,
+    ): int {
+        $productionId = $sourceProductionId ?? DB::table('production_box_records')
             ->where('beneficiary_id', $beneficiaryId)
             ->whereBetween('production_date', ['2026-11-16', '2026-11-30'])
             ->value('id');
@@ -685,10 +697,10 @@ class PayrollCreditDeductionApprovalTest extends TestCase
         ]);
     }
 
-    private function createProductionRecord(int $beneficiaryId): int
+    private function createProductionRecord(int $beneficiaryId, string $productionDate = '2026-11-19'): int
     {
         return DB::table('production_box_records')->insertGetId([
-            'production_date' => '2026-11-19',
+            'production_date' => $productionDate,
             'beneficiary_id' => $beneficiaryId,
             'class_a_big_hands' => 1,
             'class_a_small_hands' => 0,
@@ -699,6 +711,31 @@ class PayrollCreditDeductionApprovalTest extends TestCase
             'special_product' => 0,
             'created_at' => now(),
             'updated_at' => now(),
+        ]);
+    }
+
+    private function createManagerRateVersion(): void
+    {
+        $manager = User::factory()->create(['role' => 'manager_admin', 'active' => true]);
+        $rateVersionId = (int) DB::table('payroll_box_rate_versions')->insertGetId([
+            'version_id' => (string) Str::uuid(),
+            'usd_to_php_rate' => '1.00000000',
+            'class_a_big_hands_usd_price' => '100.000000',
+            'class_a_small_hands_usd_price' => '1.000000',
+            'class_a_cps_usd_price' => '1.000000',
+            'class_b_big_hands_usd_price' => '1.000000',
+            'class_b_small_hands_usd_price' => '1.000000',
+            'class_b_cps_usd_price' => '1.000000',
+            'special_usd_price' => '1.000000',
+            'effective_date' => '2026-01-01',
+            'created_by' => $manager->id,
+            'created_by_name' => $manager->name,
+            'change_reason' => 'Isolated credit deduction test fixture',
+            'created_at' => now(),
+        ]);
+        DB::table('payroll_box_rate_effective_versions')->insert([
+            'effective_date' => '2026-01-01',
+            'active_version_id' => $rateVersionId,
         ]);
     }
 }

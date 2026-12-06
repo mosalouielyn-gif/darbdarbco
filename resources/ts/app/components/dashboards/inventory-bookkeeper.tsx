@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { DarbcoLayout } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/card";
 import { Input } from "../ui/input";
@@ -12,20 +12,60 @@ import { Textarea } from "../ui/textarea";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "../ui/dialog";
 import { DateInput } from "../ui/date-input";
 import { Checkbox } from "../ui/checkbox";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import {
   LayoutDashboard, Boxes, ArrowDownCircle, ArrowUpCircle, CreditCard, History,
-  FileBarChart2, AlertTriangle, Package, TrendingUp, Plus, Search, Edit, Eye,
-  Trash2, Undo2, ChevronLeft, ChevronRight, ChevronDown, Check, CheckCircle2, Upload, Loader2, ShoppingCart, Receipt, Banknote, Bell,
+  FileBarChart2, AlertTriangle, Package, TrendingUp, Plus, Minus, Search, Edit, Eye,
+  Trash2, XCircle, ChevronLeft, ChevronRight, ChevronDown, Check, CheckCircle2, Upload, Loader2, ShoppingCart, Receipt, Banknote,
 } from "lucide-react";
 import { User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
 import { RestockHistory, type RestockHistoryRecord } from "../restock-history";
-import { adjustInventoryItem, cancelRestockRequest, confirmRestockDelivery, createInventoryItem, createRestockRequest, createSalesCheckout, getRestockDecisionNotifications, markRestockDecisionNotificationAsRead, releaseInventoryItem, returnBorrowedMaterial, stockInInventoryBatch, updateInventoryItem, updateInventoryItemStatus, updateRestockRequest, type RestockDecisionNotification } from "../../lib/api";
+import { adjustInventoryItem, cancelRestockRequest, confirmRestockDelivery, createInventoryItem, createRestockRequest, createRestockRequests, createSalesCheckout, fetchAppData, releaseInventoryItem, returnBorrowedMaterial, stockInInventoryBatch, updateInventoryItem, updateInventoryItemStatus, updateRestockRequest, type AppNotification } from "../../lib/api";
 import { addDaysSystemDate, currentSystemTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, formatSystemDateTime, todaySystemDate } from "../../lib/date-time";
 import { usePersistentState } from "../../lib/use-persistent-state";
 import { BeneficiaryOption, buildActiveBeneficiaryOptions } from "../../lib/beneficiary-options";
 import { resolveRestockMaterialName } from "../../lib/restock-material-name";
+import { getRestockLinkedCurrentStock } from "../../lib/restock-current-stock";
+import { canAddRestockRequestRow, getRestockMaterialOptionsForRow, hasAvailableRestockMaterials } from "../../lib/restock-material-options";
+import { getRestockHistoryStatus, getRestockRequestsForManagementTab, getRestockStatusDisplayLabel, type RestockManagementTab } from "../../lib/restock-workflow-display";
+import {
+  buildCreditReceiptRows,
+  filterSalesTransactionsByPaymentMethod,
+  getSalesTransactionItemCount,
+  mapLegacySalesHistoryDetails,
+  mapSalesReceiptDetails,
+  normalizeCreditTransactionRows,
+  type CreditDeductionDisplayRecord,
+  type CreditReceiptItemRecord,
+  type CreditTransactionDisplayRecord,
+  type SalesTransactionDetails,
+} from "../../lib/sales-transactions";
+import { addSalesCartItemOnce, adjustSalesCartItemQuantity, isValidSalesCartQuantity, setSalesCartItemQuantity } from "../../lib/sales-cart";
+import {
+  formatStockQuantityChange,
+  getStockMovementDisplay,
+  getStockQuantityDirection,
+  matchesStockHistorySearch,
+  parseOptionalStockHistoryNumber,
+  type StockMovementTone,
+} from "../../lib/stock-history-display";
+import {
+  createInventoryClientId,
+  getInventoryExpirationDateError,
+  getInventoryCategoryNameError,
+  getInventoryOnHandLabel,
+  getInventoryStatusLabel,
+  getSelectableInventoryCategories,
+  getInventoryReceivedDateError,
+  getInventoryItemsEmptyStateMessage,
+  isInventoryItemListResponse,
+  mapInventoryItem,
+  normalizeInventoryCategoryName,
+  refreshInventoryReceivedDateDefault,
+  type InventoryItem,
+} from "../../lib/inventory-items";
 
 interface Props { user: User; onLogout: () => void }
 
@@ -33,31 +73,32 @@ const NAV = [
   { id: "dashboard", label: "Dashboard", icon: <LayoutDashboard className="h-4 w-4" /> },
   { id: "items", label: "Inventory Items", icon: <Boxes className="h-4 w-4" /> },
   { id: "sales", label: "Sales", icon: <ShoppingCart className="h-4 w-4" /> },
-  { id: "credit", label: "Credit Transactions", icon: <CreditCard className="h-4 w-4" /> },
-  { id: "cash", label: "Cash Transactions", icon: <Banknote className="h-4 w-4" /> },
+  { id: "restock", label: "Restock Management", icon: <FileBarChart2 className="h-4 w-4" /> },
   { id: "history", label: "Stock History", icon: <History className="h-4 w-4" /> },
-  { id: "restock", label: "Restock Request", icon: <FileBarChart2 className="h-4 w-4" /> },
-  { id: "restock-history", label: "Restock History", icon: <History className="h-4 w-4" /> },
 ];
 
 export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
-  const { data } = useAppData();
+  const { data, loading, error } = useAppData();
   const [active, setActive] = usePersistentState("darbco.inventoryBookkeeper.active", "dashboard");
+  const [restockTab, setRestockTab] = useState<RestockManagementTab>(() => active === "restock-history" ? "history" : "pending-approval");
   const [items, setItems] = useState<InventoryItem[]>(seedItems);
   const [creditRows, setCreditRows] = useState<CreditRow[]>(credits);
   const [borrowedRows, setBorrowedRows] = useState<BorrowedMaterialRow[]>(borrowedMaterials);
   const [historyRows, setHistoryRows] = useState<StockHistoryRow[]>(stockHistory);
   const [salesReceiptRows, setSalesReceiptRows] = useState<SalesReceipt[]>([]);
   const [restockRows, setRestockRows] = useState<RestockRequest[]>(initialRestockRequests(user.name));
-  const [restockNotifications, setRestockNotifications] = useState<RestockDecisionNotification[]>([]);
-  const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [notificationRequestId, setNotificationRequestId] = useState<number | null>(null);
   const [suggestedRestockItemId, setSuggestedRestockItemId] = useState<string | null>(null);
   const [deliveringRestockRequest, setDeliveringRestockRequest] = useState<RestockRequest | null>(null);
+  const [deliveryCurrentStock, setDeliveryCurrentStock] = useState<{
+    requestId: string;
+    status: "loading" | "available" | "unavailable";
+    value: number | null;
+  }>({ requestId: "", status: "loading", value: null });
   const [savingRestockDelivery, setSavingRestockDelivery] = useState(false);
   const beneficiaries = buildProductionBeneficiaryOptions(data);
 
-  const handleConfirmRestockDelivery = async (quantityReceived: number, deliveryReference: string, deliveryNotes: string) => {
+  const handleConfirmRestockDelivery = async (quantityReceived: number, deliveryReference: string) => {
     if (!deliveringRestockRequest || savingRestockDelivery) return;
     if (deliveringRestockRequest.status !== "Approved") {
       toast.error("Only approved restock requests can be confirmed as delivered.");
@@ -69,7 +110,6 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
       const saved = await confirmRestockDelivery(deliveringRestockRequest.dbId ?? deliveringRestockRequest.id, {
         quantity_received: quantityReceived,
         delivery_reference: deliveryReference,
-        delivery_notes: deliveryNotes,
         user_id: currentUserId(user),
         user_name: user.name,
       });
@@ -77,7 +117,6 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
         ...mapRestockRequest(saved),
         actualQuantityReceived: quantityReceived,
         deliveryReference,
-        deliveryNotes,
         finalizedAt: saved.delivery_at ?? todayInputDate(),
       };
       setRestockRows((current) => current.map((request) => request.id === deliveringRestockRequest.id ? mapped : request));
@@ -99,12 +138,13 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
   const openRestockDelivery = (requestId: string) => {
     const request = restockRows.find((item) => item.id === requestId);
     if (request?.status === "Approved") {
+      setDeliveryCurrentStock({ requestId: request.id, status: "loading", value: null });
       setDeliveringRestockRequest(request);
     }
   };
 
   useEffect(() => {
-    if (data?.inventoryItems?.length) {
+    if (isInventoryItemListResponse(data?.inventoryItems)) {
       setItems(data.inventoryItems.map(mapInventoryItem));
     }
   }, [data?.inventoryItems]);
@@ -140,35 +180,92 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
   }, [data?.restockRequests]);
 
   useEffect(() => {
-    let mounted = true;
-    const loadNotifications = async () => {
-      try {
-        const response = await getRestockDecisionNotifications();
-        if (mounted) {
-          setRestockNotifications(response.notifications);
-          setNotificationUnreadCount(response.unread_count);
-        }
-      } catch {
-        // The dashboard can still be used while notifications are unavailable.
-      }
-    };
+    const request = deliveringRestockRequest;
+    if (!request) {
+      return;
+    }
 
-    void loadNotifications();
-    const interval = window.setInterval(() => void loadNotifications(), 30_000);
+    let isCurrentRequest = true;
+    setDeliveryCurrentStock({ requestId: request.id, status: "loading", value: null });
+
+    if (!request.dbId || !request.itemDbId) {
+      setDeliveryCurrentStock({ requestId: request.id, status: "unavailable", value: null });
+      return () => {
+        isCurrentRequest = false;
+      };
+    }
+
+    fetchAppData("inventory_bookkeeper")
+      .then((latestData) => {
+        if (!isCurrentRequest) {
+          return;
+        }
+
+        const currentStock = getRestockLinkedCurrentStock(
+          Array.isArray(latestData.restockRequests) ? latestData.restockRequests : [],
+          request.dbId,
+          request.itemDbId,
+        );
+
+        setDeliveryCurrentStock({
+          requestId: request.id,
+          status: currentStock === null ? "unavailable" : "available",
+          value: currentStock,
+        });
+      })
+      .catch(() => {
+        if (isCurrentRequest) {
+          setDeliveryCurrentStock({ requestId: request.id, status: "unavailable", value: null });
+        }
+      });
+
     return () => {
-      mounted = false;
-      window.clearInterval(interval);
+      isCurrentRequest = false;
     };
-  }, []);
+  }, [deliveringRestockRequest]);
 
   useEffect(() => {
     if (active === "released") {
       setActive("sales");
+    } else if (active === "restock-history") {
+      setRestockTab("history");
+      setActive("restock");
+    } else if (active === "cash" || active === "credit") {
+      setActive("sales");
     }
   }, [active, setActive]);
 
+  const openNotificationDestination = (notification: AppNotification) => {
+    if (!notification.type.endsWith("RestockRequestDecision")) return;
+
+    const requestId = Number(notification.data.restock_request_id);
+    const status = notification.data.status === "Rejected" || notification.data.status === "Returned"
+      ? "Returned"
+      : notification.data.status === "Approved" ? "Approved" : null;
+    if (!Number.isSafeInteger(requestId) || requestId <= 0 || !status) return;
+
+    const matchingRequest = restockRows.some((request) => request.dbId === requestId);
+    if (!matchingRequest) {
+      setRestockTab("history");
+      setActive("restock");
+      return;
+    }
+
+    setRestockRows((current) => current.map((request) => request.dbId === requestId
+      ? {
+          ...request,
+          status,
+          finalizedAt: typeof notification.data.decided_at === "string" ? notification.data.decided_at : request.finalizedAt,
+          reviewNotes: typeof notification.data.review_notes === "string" ? notification.data.review_notes : request.reviewNotes,
+        }
+      : request));
+    setNotificationRequestId(requestId);
+    setRestockTab(status === "Approved" ? "awaiting-delivery" : "history");
+    setActive("restock");
+  };
+
   return (
-    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive}>
+    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive} onNotificationNavigate={openNotificationDestination}>
       {active === "dashboard" && (
         <Dashboard
           goTo={setActive}
@@ -176,27 +273,6 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           credits={creditRows}
           history={historyRows}
           restockRequests={restockRows}
-          notifications={restockNotifications}
-          unreadNotificationCount={notificationUnreadCount}
-          onOpenNotification={(notification) => {
-            setRestockRows((current) => current.map((request) => request.dbId === notification.data.restock_request_id
-              ? {
-                  ...request,
-                  status: notification.data.status === "Rejected" ? "Returned" : "Approved",
-                  finalizedAt: notification.data.decided_at,
-                  reviewNotes: notification.data.review_notes ?? request.reviewNotes,
-                }
-              : request));
-            setNotificationRequestId(notification.data.restock_request_id);
-            setActive("restock");
-            void markRestockDecisionNotificationAsRead(notification.id)
-              .then(() => {
-                const readAt = new Date().toISOString();
-                setRestockNotifications((current) => current.map((item) => item.id === notification.id ? { ...item, read_at: readAt } : item));
-                setNotificationUnreadCount((current) => Math.max(0, current - (notification.read_at ? 0 : 1)));
-              })
-              .catch((error) => toast.error(error instanceof Error ? error.message : "Unable to mark notification as read."));
-          }}
           onRestockSuggestion={(itemId) => {
             setSuggestedRestockItemId(itemId);
             setActive("restock");
@@ -209,12 +285,15 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           setItems={setItems}
           setHistory={setHistoryRows}
           user={user}
+          loading={loading || (!data && !error)}
+          error={error || (data && !isInventoryItemListResponse(data.inventoryItems) ? "Inventory item data response was invalid." : "")}
         />
       )}
       {active === "sales" && (
         <SalesPos
           items={items}
           setItems={setItems}
+          credits={creditRows}
           setCredits={setCreditRows}
           setHistory={setHistoryRows}
           history={historyRows}
@@ -227,7 +306,7 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
       {active === "credit" && <CreditTransactions credits={creditRows} setCredits={setCreditRows} salesReceipts={salesReceiptRows} user={user} />}
       {active === "cash" && <CashTransactions history={historyRows} salesReceipts={salesReceiptRows} items={items} />}
       {active === "history" && <StockHistory history={historyRows} />}
-      {active === "restock" && (
+      {(active === "restock" || active === "restock-history") && (
         <RestockRequests
           user={user}
           items={items}
@@ -238,11 +317,15 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           onSuggestionHandled={() => setSuggestedRestockItemId(null)}
           openRequestId={notificationRequestId}
           onNotificationRequestOpened={() => setNotificationRequestId(null)}
+          onConfirmDelivery={openRestockDelivery}
+          selectedTab={restockTab}
+          onTabChange={setRestockTab}
         />
       )}
-      {active === "restock-history" && <RestockHistory records={restockRows.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} onConfirmDelivery={openRestockDelivery} compact />}
       <ConfirmRestockDeliveryDialog
         request={deliveringRestockRequest}
+        currentStock={deliveryCurrentStock.requestId === deliveringRestockRequest?.id ? deliveryCurrentStock.value : null}
+        currentStockLoading={deliveryCurrentStock.requestId !== deliveringRestockRequest?.id || deliveryCurrentStock.status === "loading"}
         saving={savingRestockDelivery}
         onOpenChange={(open) => !open && !savingRestockDelivery && setDeliveringRestockRequest(null)}
         onConfirm={handleConfirmRestockDelivery}
@@ -274,45 +357,14 @@ const recentActivity = [
   { date: "May 17, 2025 08:51 AM", activity: "Release", material: "Insecticide", reference: "RS-2025-0006", account: "Bookkeeper" },
 ];
 
-function Dashboard({ goTo, items, credits, history, restockRequests, notifications, unreadNotificationCount, onOpenNotification, onRestockSuggestion }: {
+function Dashboard({ goTo, items, credits, history, restockRequests, onRestockSuggestion }: {
   goTo: (page: string) => void;
   items: InventoryItem[];
   credits: CreditRow[];
   history: StockHistoryRow[];
   restockRequests: RestockRequest[];
-  notifications: RestockDecisionNotification[];
-  unreadNotificationCount: number;
-  onOpenNotification: (notification: RestockDecisionNotification) => void;
   onRestockSuggestion: (itemId: string) => void;
 }) {
-  const [notificationsOpen, setNotificationsOpen] = useState(false);
-  const notificationContainerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!notificationsOpen) {
-      return;
-    }
-
-    const closeOnOutsideClick = (event: PointerEvent) => {
-      if (!notificationContainerRef.current?.contains(event.target as Node)) {
-        setNotificationsOpen(false);
-      }
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setNotificationsOpen(false);
-      }
-    };
-
-    document.addEventListener("pointerdown", closeOnOutsideClick);
-    document.addEventListener("keydown", closeOnEscape);
-
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsideClick);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [notificationsOpen]);
-
   const activeItems = items.filter((item) => item.active !== false);
   const dashboardLowStockItems = activeItems
     .filter((item) => deriveStatus(item) === "Low Stock" || deriveStatus(item) === "Out of Stock")
@@ -341,60 +393,7 @@ function Dashboard({ goTo, items, credits, history, restockRequests, notificatio
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Dashboard</h1>
-        <div className="flex items-center gap-3">
-          <div className="relative" ref={notificationContainerRef}>
-            <Button
-              variant="outline"
-              size="icon"
-              className="relative"
-              aria-label={`Restock notifications${unreadNotificationCount ? `, ${unreadNotificationCount} unread` : ""}`}
-              aria-expanded={notificationsOpen}
-              aria-haspopup="dialog"
-              onClick={() => setNotificationsOpen((open) => !open)}
-            >
-              <Bell className="h-4 w-4" />
-              {unreadNotificationCount > 0 && (
-                <span className="absolute -right-1 -top-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-emerald-600 px-1 text-[10px] font-semibold text-white">
-                  {unreadNotificationCount > 99 ? "99+" : unreadNotificationCount}
-                </span>
-              )}
-            </Button>
-            {notificationsOpen && (
-            <div role="dialog" aria-label="Restock decisions" className="absolute right-0 top-full z-50 mt-2 w-[min(24rem,calc(100vw-2rem))] rounded-md border bg-popover p-0 text-popover-foreground shadow-md">
-              <div className="border-b px-4 py-3 font-semibold">Restock decisions</div>
-              <div className="max-h-80 overflow-y-auto p-2">
-                {notifications.length === 0 ? (
-                  <p className="p-3 text-sm text-muted-foreground">No restock decisions yet.</p>
-                ) : notifications.map((notification) => (
-                  <button
-                    key={notification.id}
-                    type="button"
-                    className={`mb-1 block w-full rounded-md p-3 text-left hover:bg-emerald-50 ${notification.read_at ? "" : "bg-emerald-50/70"}`}
-                    onClick={() => {
-                      setNotificationsOpen(false);
-                      onOpenNotification(notification);
-                    }}
-                  >
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="font-medium">{notification.data.material_name}</span>
-                      <Badge className={notification.data.status === "Approved" ? "bg-emerald-100 text-emerald-800" : "bg-red-100 text-red-800"}>
-                        {notification.data.status === "Rejected" ? "Returned" : "Approved"}
-                      </Badge>
-                    </span>
-                    <span className="mt-1 block text-xs text-muted-foreground">
-                      {notification.data.request_id} · Qty {notification.data.requested_quantity}
-                    </span>
-                    <span className="mt-1 block text-xs text-muted-foreground">
-                      {formatDatabaseDateTime(notification.data.decided_at)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-            )}
-          </div>
-          <div className="text-muted-foreground">{formatSystemDate()}</div>
-        </div>
+        <div className="text-sm text-muted-foreground">{formatSystemDate()}</div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -572,38 +571,10 @@ function DashboardMiniTable({ title, icon, rows, empty }: { title: string; icon:
   );
 }
 
-interface InventoryItem {
-  id: string; dbId?: number; name: string; category: string; unit: string;
-  onHand: number; stockDate: string; cost: number; expiry: string;
-  minimumStock?: number; supplier?: string; createdAt?: string; updatedAt?: string;
-  hasTransactions?: boolean; active?: boolean;
-  editReason?: string;
-}
-
 const seedItems: InventoryItem[] = [];
 
 function buildProductionBeneficiaryOptions(data: any): BeneficiaryOption[] {
   return buildActiveBeneficiaryOptions(data?.beneficiaries ?? []);
-}
-
-function mapInventoryItem(row: any): InventoryItem {
-  return {
-    id: String(row.code ?? row.item_code ?? row.material_id ?? row.id),
-    dbId: Number(row.id) || undefined,
-    name: row.name ?? row.item_name ?? "",
-    category: row.category ?? "",
-    unit: row.unit ?? "",
-    onHand: Number(row.on_hand ?? row.onHand ?? 0),
-    stockDate: databaseDateKey(row.stock_date ?? row.created_at ?? todayInputDate()),
-    cost: Number(row.unit_cost ?? row.cost ?? 0),
-    expiry: row.expiry_date ? String(row.expiry_date).slice(0, 10) : "No Expiration Date",
-    minimumStock: Number(row.minimum_stock ?? row.minimumStock ?? 20),
-    supplier: row.supplier ?? "",
-    createdAt: row.created_at ? databaseDateKey(row.created_at) : undefined,
-    updatedAt: row.updated_at ? databaseDateKey(row.updated_at) : undefined,
-    hasTransactions: true,
-    active: row.active === true || row.active === 1 || row.active === "1",
-  };
 }
 
 interface SalesReceiptItem {
@@ -630,6 +601,7 @@ interface SalesReceipt {
   credit_amount: number;
   remaining_balance: number;
   processed_by: string;
+  actual_processed_by?: string;
   transaction_at: string;
   items: SalesReceiptItem[];
 }
@@ -647,6 +619,7 @@ function mapSalesReceipt(row: any): SalesReceipt {
     credit_amount: Number(row.credit_amount ?? 0),
     remaining_balance: Number(row.remaining_balance ?? 0),
     processed_by: row.processed_by ?? "Inventory Bookkeeper",
+    actual_processed_by: row.processed_by ?? "",
     transaction_at: String(row.transaction_at ?? row.created_at ?? ""),
     items: (row.items ?? []).map((item: any) => ({
       id: Number(item.id) || undefined,
@@ -671,7 +644,7 @@ function salesReceiptHistoryRow(receipt: SalesReceipt): StockHistoryRow {
     qty: -receipt.items.reduce((sum, item) => sum + item.quantity, 0),
     unit: receipt.items.length === 1 ? receipt.items[0].unit : "items",
     reason: `POS sale to ${receipt.customer_name}. Payment Method: ${receipt.payment_method}; Receipt ${receipt.receipt_no}.`,
-    account: receipt.processed_by,
+    account: receipt.actual_processed_by ?? receipt.processed_by,
     ref: receipt.receipt_no,
     receiptNo: receipt.receipt_no,
     beneficiary: receipt.customer_name,
@@ -684,20 +657,14 @@ function salesReceiptHistoryRow(receipt: SalesReceipt): StockHistoryRow {
 }
 
 function mapStockTransaction(row: any): StockHistoryRow {
-  const type = row.type ?? row.transaction_type ?? "Stock In";
-  const quantity = Number(row.quantity ?? 0);
+  const type = String(row.type ?? row.transaction_type ?? "");
+  const recordedQuantity = parseOptionalStockHistoryNumber(row.quantity);
+  const quantity = recordedQuantity ?? 0;
   const unitCost = Number(row.unit_cost ?? 0);
   const reason = row.reason ?? "";
-  const isIncreaseAdjustment = type === "Adjustment" && String(row.reason ?? "").startsWith("Increase adjustment");
-  const signedQuantity = isIncreaseAdjustment ? Math.abs(quantity) : [
-    "Release",
-    "Direct Release",
-    "Credit Issued",
-    "Borrowed Material",
-    "Internal Use",
-    "Adjustment",
-    "Stock Out (Expired)",
-  ].includes(type) ? -Math.abs(quantity) : quantity;
+  const signedQuantity = getStockQuantityDirection(type, reason) * Math.abs(quantity);
+  const previousBalance = parseOptionalStockHistoryNumber(row.previous_balance);
+  const updatedBalance = parseOptionalStockHistoryNumber(row.updated_balance);
 
   return {
     date: formatDateTime(row.txn_at ?? row.transaction_at ?? row.created_at ?? todayInputDate()),
@@ -714,8 +681,11 @@ function mapStockTransaction(row: any): StockHistoryRow {
     unitCost,
     totalAmount: Math.abs(quantity) * unitCost,
     paymentMethod: inferPaymentMethod(type, reason),
-    previousBalance: Number(row.previous_balance ?? 0),
-    updatedBalance: Number(row.updated_balance ?? 0),
+    previousBalance,
+    updatedBalance,
+    balanceSnapshotsReliable: previousBalance !== undefined && updatedBalance !== undefined,
+    quantityRecorded: recordedQuantity !== undefined,
+    responsibleStaff: row.user_name ?? row.recorded_by_name ?? undefined,
   };
 }
 
@@ -727,14 +697,8 @@ function inferPaymentMethod(type: string, reason: string) {
   return "";
 }
 
-function transactionTypeLabel(type: string) {
-  if (type === "Direct Release") return "Cash";
-  if (type === "Credit Issued") return "Beneficiary Credit";
-  return type;
-}
-
 function historyDisplayLabel(row: StockHistoryRow) {
-  return row.paymentMethod || inferPaymentMethod(row.type, row.reason) || transactionTypeLabel(row.type);
+  return row.paymentMethod || inferPaymentMethod(row.type, row.reason) || row.type || "Not recorded";
 }
 
 function mapBorrowedMaterial(row: any): BorrowedMaterialRow {
@@ -798,7 +762,6 @@ function formatCreditTransactionTime(value: string | null | undefined) {
 
 function mapRestockRequest(row: any): RestockRequest {
   const storedStatus = row.status ?? "Pending";
-  const status = storedStatus === "Rejected" || storedStatus === "Cancelled" ? "Returned" : storedStatus;
   return {
     dbId: Number(row.id) || undefined,
     itemDbId: Number(row.item_id ?? row.inventory_item_id) || undefined,
@@ -813,7 +776,7 @@ function mapRestockRequest(row: any): RestockRequest {
     requested: Number(row.requested_quantity ?? row.quantity ?? 0),
     reason: row.reason ?? "",
     requestedBy: row.requested_by_name ?? row.user_name ?? "Inventory Bookkeeper",
-    status,
+    status: storedStatus,
     priority: String(row.priority ?? "normal").toLowerCase() === "urgent" ? "Urgent" : "Normal",
     notes: row.notes ?? "",
     reviewedBy: row.reviewed_by_name ?? "",
@@ -920,18 +883,6 @@ function getItemCategory(items: InventoryItem[], material: string) {
   return items.find((item) => item.name === material)?.category || "Not specified";
 }
 
-function transactionId(row: Pick<StockHistoryRow, "ref">) {
-  return row.ref;
-}
-
-function quantityAdded(row: Pick<StockHistoryRow, "qty">) {
-  return row.qty > 0 ? row.qty : 0;
-}
-
-function quantityDeducted(row: Pick<StockHistoryRow, "qty">) {
-  return row.qty < 0 ? Math.abs(row.qty) : 0;
-}
-
 function todayInputDate() {
   return todaySystemDate();
 }
@@ -940,9 +891,9 @@ function addDaysInputDate(value: string, days: number) {
   return addDaysSystemDate(value, days);
 }
 
-function InventoryDateInput({ value, onChange, className = "", disabled = false }: { value: string; onChange: (value: string) => void; className?: string; disabled?: boolean }) {
+function InventoryDateInput({ value, onChange, className = "", disabled = false, min, max, ariaInvalid = false }: { value: string; onChange: (value: string) => void; className?: string; disabled?: boolean; min?: string; max?: string; ariaInvalid?: boolean }) {
   const dateValue = /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : "";
-  return <DateInput value={dateValue} onChange={(event) => onChange(event.target.value)} className={className} disabled={disabled} />;
+  return <DateInput value={dateValue} onChange={(event) => onChange(event.target.value)} className={className} disabled={disabled} min={min} max={max} ariaInvalid={ariaInvalid} />;
 }
 
 const RELEASED_TYPES = ["Direct Release", "Credit Issued", "Borrowed Material", "Internal Use", "Adjustment"];
@@ -1030,9 +981,10 @@ type PosCartItem = {
   quantity: number;
 };
 
-function SalesPos({ items, setItems, setCredits, setHistory, history, salesReceipts, setSalesReceipts, user, beneficiaries }: {
+function SalesPos({ items, setItems, credits, setCredits, setHistory, history, salesReceipts, setSalesReceipts, user, beneficiaries }: {
   items: InventoryItem[];
   setItems: React.Dispatch<React.SetStateAction<InventoryItem[]>>;
+  credits: CreditRow[];
   setCredits: React.Dispatch<React.SetStateAction<CreditRow[]>>;
   setHistory: React.Dispatch<React.SetStateAction<StockHistoryRow[]>>;
   history: StockHistoryRow[];
@@ -1044,12 +996,17 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [cart, setCart] = useState<PosCartItem[]>([]);
+  const cartItemIdsRef = React.useRef(new Set<string>());
   const [customerType, setCustomerType] = useState<"registered" | "walk-in">("registered");
   const [customer, setCustomer] = useState("");
   const [manualCustomer, setManualCustomer] = useState("");
   const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Beneficiary Credit">("Cash");
   const [transactionFilter, setTransactionFilter] = useState<"all" | "Cash" | "Beneficiary Credit">("all");
+  const [viewingTransaction, setViewingTransaction] = useState<SalesTransactionDetails | null>(null);
+  const [creditLedgerOpen, setCreditLedgerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const displayCredits = normalizeCreditTransactionRows(credits, beneficiaryAccountId);
+  const creditReceiptRows = buildCreditReceiptRows(displayCredits, salesReceipts, (value) => formatDateTime(value));
   const activeItems = items.filter((item) => item.active !== false);
   const availableCategories = Array.from(new Set(activeItems.map((item) => item.category.trim()).filter(Boolean)))
     .sort((left, right) => left.localeCompare(right));
@@ -1063,45 +1020,120 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
   const isWalkInCustomer = customerType === "walk-in";
   const customerName = isWalkInCustomer ? manualCustomer.trim() : selectedBeneficiary?.name || "";
   const totalAmount = cart.reduce((sum, line) => sum + line.quantity * line.item.cost, 0);
-  const salesTransactions = [
+  const salesTransactions = filterSalesTransactionsByPaymentMethod([
     ...salesReceipts.map(salesReceiptHistoryRow),
     ...history.filter((row) => !row.receiptNo && isSalesHistoryRow(row)),
-  ]
-    .filter((row) => transactionFilter === "all" || normalizedPaymentMethod(row) === transactionFilter)
-    .sort((left, right) => parseHistoryDate(right.date).getTime() - parseHistoryDate(left.date).getTime());
+  ].sort((left, right) => parseHistoryDate(right.date).getTime() - parseHistoryDate(left.date).getTime()), transactionFilter);
+  const viewingCreditReceipt = viewingTransaction?.paymentMethod === "Beneficiary Credit"
+    ? creditReceiptRows.find((credit) => credit.receipt === viewingTransaction.transactionNo)
+    : undefined;
 
   const addToCart = (item: InventoryItem) => {
+    if (cartItemIdsRef.current.has(item.id)) {
+      return;
+    }
     if (item.onHand <= 0) {
       toast.error(`${item.name} is out of stock`);
       return;
     }
 
-    setCart((current) => {
-      const existing = current.find((line) => line.item.id === item.id);
-      if (existing) {
-        if (existing.quantity >= item.onHand) {
-          toast.error(`Only ${item.onHand} ${item.unit} available for ${item.name}`);
-          return current;
-        }
-        return current.map((line) => line.item.id === item.id ? { ...line, quantity: Math.min(line.quantity + 1, item.onHand) } : line);
-      }
-      return [...current, { item, quantity: 1 }];
-    });
+    cartItemIdsRef.current.add(item.id);
+    setCart((current) => addSalesCartItemOnce(current, item));
   };
 
   const updateQuantity = (itemId: string, quantity: number) => {
-    setCart((current) => current.map((line) => {
-      if (line.item.id !== itemId) return line;
-      if (quantity > line.item.onHand) {
-        toast.error(`Only ${line.item.onHand} ${line.item.unit} available for ${line.item.name}`);
-        return line;
-      }
-      return { ...line, quantity: Math.max(1, quantity) };
-    }));
+    const line = cart.find((entry) => entry.item.id === itemId);
+    if (!line) return;
+
+    const latestItem = items.find((entry) => entry.id === itemId);
+    const availableStock = latestItem?.onHand ?? line.item.onHand;
+    if (!isValidSalesCartQuantity(quantity, availableStock)) {
+      toast.error(quantity > availableStock
+        ? `Only ${availableStock} ${line.item.unit} available for ${line.item.name}`
+        : "Quantity must be a whole number of at least 1");
+      return;
+    }
+
+    setCart((current) => setSalesCartItemQuantity(current, itemId, quantity, availableStock));
+  };
+
+  const changeQuantity = (itemId: string, change: -1 | 1) => {
+    const line = cart.find((entry) => entry.item.id === itemId);
+    if (!line) return;
+
+    const latestItem = items.find((entry) => entry.id === itemId);
+    const availableStock = latestItem?.onHand ?? line.item.onHand;
+    setCart((current) => adjustSalesCartItemQuantity(current, itemId, change, availableStock));
   };
 
   const removeFromCart = (itemId: string) => {
+    cartItemIdsRef.current.delete(itemId);
     setCart((current) => current.filter((line) => line.item.id !== itemId));
+  };
+
+  const printTransactionReceipt = () => {
+    if (!viewingTransaction) return;
+
+    const escapeHtml = (value: string) => value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+    const safeText = (value: string | number | null | undefined) => escapeHtml(String(value ?? "Not recorded"));
+    const isCredit = viewingTransaction.paymentMethod === "Beneficiary Credit";
+    const receiptTitle = isCredit ? "Credit Release Receipt" : "Completed Cash Transaction Receipt";
+    const itemRows = viewingTransaction.items.map((line) => `
+      <tr>
+        <td>${safeText(line.itemName)}</td>
+        <td>${safeText(line.category)}</td>
+        <td class="right">${safeText(line.quantity)}</td>
+        <td>${safeText(line.unit)}</td>
+        <td class="right">${safeText(money(line.unitPrice))}</td>
+        <td class="right">${safeText(line.subtotal === null ? "Not recorded" : money(line.subtotal))}</td>
+      </tr>`).join("");
+    const paymentSummary = isCredit
+      ? `<div class="totals"><span>Amount Charged</span><span>${safeText(viewingCreditReceipt ? money(viewingCreditReceipt.amount) : "Not recorded")}</span></div>
+        <div class="totals"><span>Deduction Status</span><span>${safeText(viewingCreditReceipt?.status)}</span></div>
+        <div class="totals"><span>Remaining Balance</span><span>${safeText(viewingCreditReceipt ? money(viewingCreditReceipt.remaining) : "Not recorded")}</span></div>`
+      : `<div class="totals"><span>Amount Paid</span><span>${safeText(viewingTransaction.cashPayment === undefined ? "Not recorded" : money(viewingTransaction.cashPayment))}</span></div>
+        <div class="totals"><span>Balance</span><span>${safeText(viewingTransaction.remainingBalance === undefined ? "Not recorded" : money(viewingTransaction.remainingBalance))}</span></div>`;
+    const win = window.open("", "_blank", "width=720,height=900");
+    if (!win) return;
+
+    win.document.write(`<!doctype html><html><head><title>${safeText(receiptTitle)} ${safeText(viewingTransaction.transactionNo)}</title>
+      <style>
+        body{font-family:ui-sans-serif,system-ui,sans-serif;padding:24px;color:#0f172a}
+        h1{margin:0 0 4px;font-size:18px;color:#047857}
+        .muted{color:#64748b;font-size:12px}
+        .center{text-align:center;border-bottom:1px solid #e2e8f0;padding-bottom:12px}
+        .meta{display:grid;grid-template-columns:1fr 1fr;gap:12px 24px;background:#f8fafc;padding:16px;margin-top:16px}
+        .label{display:block;color:#64748b;font-size:12px;margin-bottom:3px}
+        table{width:100%;border-collapse:collapse;margin-top:16px}
+        th,td{border-bottom:1px solid #e2e8f0;padding:8px;font-size:12px;text-align:left}
+        .right{text-align:right}
+        .totals{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #e2e8f0}
+        .signatures{margin-top:48px;display:flex;justify-content:space-between;gap:32px;font-size:12px}
+        .signatures div{border-top:1px solid #94a3b8;padding-top:6px;width:50%;text-align:center}
+      </style></head><body>
+      <header class="center"><h1>DARBCO - Davao Abaca Banana Cooperative</h1><div class="muted">Panabo City, Davao del Norte</div><div class="muted">${safeText(receiptTitle)}</div></header>
+      <div class="meta">
+        <div><span class="label">Transaction No.</span>${safeText(viewingTransaction.transactionNo)}</div>
+        <div><span class="label">Date</span>${safeText(viewingTransaction.transactionDate)}</div>
+        <div><span class="label">Beneficiary / Customer</span>${safeText(viewingTransaction.customerName)}</div>
+        <div><span class="label">Processed By</span>${safeText(viewingTransaction.processedBy)}</div>
+        <div><span class="label">Customer Type</span>${safeText(viewingTransaction.customerType)}</div>
+        <div><span class="label">Payment Method</span>${safeText(viewingTransaction.paymentMethod)}</div>
+      </div>
+      <table><thead><tr><th>Item</th><th>Category</th><th class="right">Qty</th><th>Unit</th><th class="right">Unit Price</th><th class="right">Amount</th></tr></thead>
+      <tbody>${itemRows || '<tr><td colspan="6">Item details are unavailable.</td></tr>'}</tbody></table>
+      <div class="totals"><span>${isCredit ? "Total Charged" : "Total Amount"}</span><span>${safeText(viewingTransaction.totalAmount === null ? "Not recorded" : money(viewingTransaction.totalAmount))}</span></div>
+      ${paymentSummary}
+      <div class="signatures"><div>${isCredit ? "Released By (Bookkeeper)" : "Received By (Bookkeeper)"}</div><div>${isCredit ? "Received By (Beneficiary)" : "Paid By (Customer)"}</div></div>
+      </body></html>`);
+    win.document.close();
+    win.focus();
+    win.print();
   };
 
   const confirmTransaction = async () => {
@@ -1116,6 +1148,11 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
     }
     if (paymentMethod === "Beneficiary Credit" && (isWalkInCustomer || !selectedBeneficiary)) {
       toast.error("Select a beneficiary account for Beneficiary Credit");
+      return;
+    }
+    const invalidQuantityLine = cart.find((line) => !Number.isInteger(line.quantity) || line.quantity < 1);
+    if (invalidQuantityLine) {
+      toast.error(`Enter a whole quantity of at least 1 for ${invalidQuantityLine.item.name}`);
       return;
     }
     const overStockLine = cart.find((line) => {
@@ -1176,6 +1213,7 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
       }
 
       toast.success(paymentMethod === "Cash" ? "Cash sale completed" : "Beneficiary credit sale recorded");
+      cartItemIdsRef.current.clear();
       setCart([]);
       setSearch("");
       setCustomer("");
@@ -1222,48 +1260,45 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
             <div className="grid gap-2 md:grid-cols-2">
               {filteredItems.map((item) => {
                 const cartLine = cart.find((line) => line.item.id === item.id);
-                const isSelected = !!cartLine;
+                const isAdded = !!cartLine;
                 const remainingStock = Math.max(0, item.onHand - (cartLine?.quantity ?? 0));
 
                 return (
-                <button
+                <article
                   key={item.id}
-                  type="button"
-                  onClick={() => addToCart(item)}
-                  aria-pressed={isSelected}
-                  className={`relative rounded-md border p-3 text-left transition-colors ${
-                    isSelected
-                      ? "border-emerald-500 bg-emerald-50 ring-2 ring-emerald-100"
-                      : "bg-white hover:border-emerald-400 hover:bg-emerald-50"
-                  }`}
+                  className="flex h-full min-h-[108px] flex-col rounded-md border border-slate-200 bg-white p-3 text-left transition-colors hover:border-slate-300"
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="font-medium">{item.name}</div>
-                      <div className="text-xs text-muted-foreground">{item.category}</div>
+                      <div className="break-words font-medium">{item.name}</div>
+                      <div className="break-words text-xs text-muted-foreground">{item.category}</div>
                     </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1">
-                      {isSelected && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-xs font-medium text-white">
-                          <Check className="h-3 w-3" />Selected
-                        </span>
-                      )}
-                      <Badge className={
-                        remainingStock <= 0
-                          ? "bg-red-100 text-red-800"
-                          : remainingStock <= getMinimumStock(item)
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-emerald-100 text-emerald-800"
-                      }>
-                        Quantity: {remainingStock}
-                      </Badge>
-                    </div>
+                    <Badge className={`shrink-0 ${
+                      remainingStock <= 0
+                        ? "bg-red-100 text-red-800"
+                        : remainingStock <= getMinimumStock(item)
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-emerald-100 text-emerald-800"
+                    }`}>
+                      Available: {remainingStock}
+                    </Badge>
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm text-muted-foreground">
+                  <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-2 text-sm text-muted-foreground">
                     <span>Unit Price: {money(item.cost)}</span>
-                    {cartLine && <span className="font-medium text-emerald-700">In cart: {cartLine.quantity}</span>}
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        className={`h-8 min-w-[4.25rem] px-3 ${isAdded ? "border border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-100" : "bg-emerald-600 text-white hover:bg-emerald-700"}`}
+                        disabled={isAdded || item.onHand <= 0}
+                        aria-label={isAdded ? `${item.name} added to cart` : item.onHand <= 0 ? `${item.name} is out of stock` : `Add ${item.name} to cart`}
+                        onClick={() => addToCart(item)}
+                      >
+                        {isAdded ? "✓ Added" : item.onHand <= 0 ? "Out of stock" : "Add"}
+                      </Button>
+                    </div>
                   </div>
-                </button>
+                </article>
                 );
               })}
             </div>
@@ -1271,42 +1306,13 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="pb-2">
+        <Card className="gap-2">
+          <CardHeader className="px-4 pb-0 pt-4 sm:px-4 sm:pt-4">
             <CardTitle className="text-base">Selected Items / Cart</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="space-y-2">
-              {cart.length === 0 ? (
-                <div className="rounded-md border border-dashed bg-slate-50 p-4 text-center text-sm text-muted-foreground">Cart is empty.</div>
-              ) : cart.map((line) => (
-                <div key={line.item.id} className="rounded-md border p-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-medium">{line.item.name}</div>
-                      <div className="text-xs text-muted-foreground">{money(line.item.cost)} per {line.item.unit}</div>
-                    </div>
-                    <Button variant="ghost" size="sm" onClick={() => removeFromCart(line.item.id)}>Remove</Button>
-                  </div>
-                  <div className="mt-3 grid grid-cols-3 gap-2 text-sm">
-                    <div>
-                      <Label>Quantity</Label>
-                      <Input type="number" min={1} max={line.item.onHand} value={line.quantity} onChange={(event) => updateQuantity(line.item.id, Number(event.target.value) || 1)} />
-                    </div>
-                    <div>
-                      <Label>Unit Price</Label>
-                      <Input value={money(line.item.cost)} disabled />
-                    </div>
-                    <div>
-                      <Label>Subtotal</Label>
-                      <Input value={money(line.quantity * line.item.cost)} disabled />
-                    </div>
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            <div className="space-y-2 border-t pt-3">
+          <CardContent className="space-y-3 px-4 pb-4 pt-0 sm:px-4 sm:pb-4">
+            <section className="space-y-2 border-b pb-3">
+              <h3 className="text-sm font-semibold">Customer Information</h3>
               <div className="grid gap-2 sm:grid-cols-2">
                 <div className="space-y-1">
                   <Label>Customer Type</Label>
@@ -1350,38 +1356,128 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
                   </Select>
                 </div>
               </div>
-              <div className="space-y-1">
-                <Label>Beneficiary Name</Label>
-                <Select value={customer} onValueChange={(value) => { setCustomer(value); setManualCustomer(""); }} disabled={isWalkInCustomer}>
-                  <SelectTrigger><SelectValue placeholder="Select beneficiary account" /></SelectTrigger>
-                  <SelectContent>
-                    {beneficiaries.map((beneficiary) => (
-                      <SelectItem key={beneficiary.id} value={beneficiary.id}>
-                        {beneficiary.name} ({beneficiary.code})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+              {isWalkInCustomer ? (
+                <div className="space-y-1">
+                  <Label htmlFor="pos-walk-in-customer">Walk-in Customer Name</Label>
+                  <Input
+                    id="pos-walk-in-customer"
+                    value={manualCustomer}
+                    onChange={(event) => { setManualCustomer(event.target.value); setCustomer(""); }}
+                    placeholder="Type walk-in customer name"
+                    disabled={!isWalkInCustomer}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <Label>Beneficiary Name</Label>
+                  <Select value={customer} onValueChange={(value) => { setCustomer(value); setManualCustomer(""); }} disabled={isWalkInCustomer}>
+                    <SelectTrigger><SelectValue placeholder="Select beneficiary account" /></SelectTrigger>
+                    <SelectContent>
+                      {beneficiaries.map((beneficiary) => (
+                        <SelectItem key={beneficiary.id} value={beneficiary.id}>
+                          {beneficiary.name} ({beneficiary.code})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+            </section>
+
+            <section className="space-y-3">
+              <div className="space-y-2">
+                <h3 className="text-sm font-semibold">Purchased Items</h3>
+                <div className="overflow-hidden rounded-md border border-slate-200 divide-y divide-slate-200">
+                  {cart.length === 0 ? (
+                    <div className="bg-slate-50 px-3 py-5 text-center text-sm text-muted-foreground">Cart is empty.</div>
+                  ) : (
+                    cart.map((line) => {
+                      const currentItem = items.find((item) => item.id === line.item.id);
+                      const availableStock = currentItem?.onHand ?? line.item.onHand;
+                      const isUnavailable = availableStock <= 0;
+                      const exceedsAvailableStock = line.quantity > availableStock;
+
+                      return (
+                        <div key={line.item.id} className="grid gap-2 px-3 py-2.5">
+                          <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_2.25rem] items-start gap-x-2 sm:gap-x-3">
+                            <div className="min-w-0">
+                              <div className="break-words text-sm font-medium leading-snug">{line.item.name}</div>
+                              <div className="mt-0.5 text-xs text-muted-foreground">{money(line.item.cost)} / {line.item.unit}</div>
+                            </div>
+                            <div className="whitespace-nowrap pt-0.5 text-right text-sm font-semibold tabular-nums">{money(line.quantity * line.item.cost)}</div>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              className="h-9 w-9 shrink-0 rounded-md border border-red-200 bg-red-50 text-red-600 hover:border-red-300 hover:bg-red-100 hover:text-red-700 focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2"
+                              aria-label={`Remove item ${line.item.name} from cart`}
+                              title={`Remove ${line.item.name} from cart`}
+                              onClick={() => removeFromCart(line.item.id)}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                          <div className="flex min-w-0 items-center justify-between gap-2">
+                            <Label htmlFor={`pos-cart-quantity-${line.item.id}`} className="shrink-0 text-xs">Quantity</Label>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-9 w-9"
+                                aria-label={`Decrease quantity of ${line.item.name}`}
+                                disabled={saving || line.quantity <= 1 || isUnavailable}
+                                onClick={() => changeQuantity(line.item.id, -1)}
+                              >
+                                <Minus className="h-4 w-4" />
+                              </Button>
+                              <Input
+                                id={`pos-cart-quantity-${line.item.id}`}
+                                type="number"
+                                inputMode="numeric"
+                                min={1}
+                                max={availableStock}
+                                step={1}
+                                value={line.quantity}
+                                disabled={saving || isUnavailable}
+                                aria-label={`Quantity for ${line.item.name}`}
+                                className="h-9 w-14 px-1 text-center tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                                onChange={(event) => updateQuantity(line.item.id, event.target.value === "" ? Number.NaN : Number(event.target.value))}
+                              />
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="icon"
+                                className="h-9 w-9"
+                                aria-label={`Increase quantity of ${line.item.name}`}
+                                disabled={saving || isUnavailable || line.quantity >= availableStock}
+                                onClick={() => changeQuantity(line.item.id, 1)}
+                              >
+                                <Plus className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </div>
+                          {(isUnavailable || exceedsAvailableStock) && (
+                            <p className="text-xs font-medium text-red-600">
+                              {isUnavailable ? "Out of stock" : `Only ${availableStock} ${line.item.unit} available`}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
-              <div className="space-y-1">
-                <Label>Walk-in Customer Name</Label>
-                <Input
-                  value={manualCustomer}
-                  onChange={(event) => { setManualCustomer(event.target.value); setCustomer(""); }}
-                  placeholder="Type walk-in customer name"
-                  disabled={!isWalkInCustomer}
-                />
-              </div>
-              <div className="rounded-md bg-emerald-50 p-3">
-                <div className="flex items-center justify-between">
+              <div className="rounded-md bg-emerald-50 px-3 py-2.5">
+                <div className="flex items-center justify-between gap-3">
                   <span className="font-medium">Total Amount</span>
-                  <span className="text-xl font-semibold text-emerald-800">{money(totalAmount)}</span>
+                  <span className="whitespace-nowrap text-xl font-semibold text-emerald-800">{money(totalAmount)}</span>
                 </div>
               </div>
               <Button className="h-11 w-full bg-emerald-600 hover:bg-emerald-700" onClick={confirmTransaction} disabled={saving}>
                 {saving ? "Saving Transaction..." : "Confirm Transaction"}
               </Button>
-            </div>
+            </section>
           </CardContent>
         </Card>
       </div>
@@ -1393,14 +1489,19 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
               <CardTitle className="text-base">Sales Transactions</CardTitle>
               <CardDescription>Saved Sales records with the payment method used.</CardDescription>
             </div>
-            <Select value={transactionFilter} onValueChange={(value) => setTransactionFilter(value as "all" | "Cash" | "Beneficiary Credit")}>
-              <SelectTrigger className="h-9 w-full sm:w-56"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Sales Transactions</SelectItem>
-                <SelectItem value="Cash">Cash Transactions</SelectItem>
-                <SelectItem value="Beneficiary Credit">Beneficiary Credit Transactions</SelectItem>
-              </SelectContent>
-            </Select>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <Button type="button" variant="link" className="h-9 justify-start px-0 text-emerald-700 sm:px-2" onClick={() => setCreditLedgerOpen(true)}>
+                View full credit ledger →
+              </Button>
+              <Select value={transactionFilter} onValueChange={(value) => setTransactionFilter(value as "all" | "Cash" | "Beneficiary Credit")}>
+                <SelectTrigger className="h-9 w-full sm:w-48"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Transactions</SelectItem>
+                  <SelectItem value="Cash">Cash</SelectItem>
+                  <SelectItem value="Beneficiary Credit">Beneficiary Credit</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
         </CardHeader>
         <CardContent>
@@ -1411,49 +1512,245 @@ function SalesPos({ items, setItems, setCredits, setHistory, history, salesRecei
                   <TableHead>Transaction No.</TableHead>
                   <TableHead>Date & Time</TableHead>
                   <TableHead>Beneficiary / Customer</TableHead>
-                  <TableHead>Items</TableHead>
-                  <TableHead>Category</TableHead>
-                  <TableHead className="text-right">Quantity</TableHead>
-                  <TableHead className="text-right">Unit Price</TableHead>
+                  <TableHead className="text-center">Items</TableHead>
                   <TableHead className="text-right">Total Amount</TableHead>
                   <TableHead>Payment Method</TableHead>
                   <TableHead>Processed By</TableHead>
+                  <TableHead className="text-center">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {salesTransactions.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={10} className="py-6 text-center text-muted-foreground">
+                    <TableCell colSpan={8} className="py-6 text-center text-muted-foreground">
                       No sales transactions found.
                     </TableCell>
                   </TableRow>
-                ) : salesTransactions.map((row, index) => (
-                  <TableRow key={`${row.receiptNo ?? row.ref}-${index}`}>
-                    <TableCell className="font-medium">{row.ref}</TableCell>
-                    <TableCell className="text-xs">{row.date}</TableCell>
-                    <TableCell>{row.beneficiary || "-"}</TableCell>
-                    <TableCell>
-                      {row.items?.length ? (
-                        <div className="space-y-1">{row.items.map((line, lineIndex) => <div key={`${line.inventory_item_id}-${lineIndex}`}>{line.item_name} <span className="text-muted-foreground">× {line.quantity} {line.unit}</span></div>)}</div>
-                      ) : row.material}
-                    </TableCell>
-                    <TableCell>{row.category || "-"}</TableCell>
-                    <TableCell className="text-right">{row.items?.length ? `${row.items.length} items` : `${Math.abs(row.qty)} ${row.unit}`}</TableCell>
-                    <TableCell className="text-right">{row.items?.length === 1 ? money(row.items[0].unit_price) : row.items?.length ? "See items" : money(row.unitCost ?? 0)}</TableCell>
-                    <TableCell className="text-right font-medium">{money(row.totalAmount ?? Math.abs(row.qty) * (row.unitCost ?? 0))}</TableCell>
-                    <TableCell>
-                      <Badge className={normalizedPaymentMethod(row) === "Beneficiary Credit" ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}>
-                        {normalizedPaymentMethod(row) || "-"}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>{row.account}</TableCell>
-                  </TableRow>
-                ))}
+                ) : salesTransactions.map((row, index) => {
+                  const itemCount = getSalesTransactionItemCount(row);
+                  const payment = normalizedPaymentMethod(row);
+                  return (
+                    <TableRow key={`${row.receiptNo ?? row.ref}-${index}`}>
+                      <TableCell className="font-medium">{row.ref}</TableCell>
+                      <TableCell className="text-xs">{row.date}</TableCell>
+                      <TableCell>{row.beneficiary || "-"}</TableCell>
+                      <TableCell className="text-center">{itemCount} {itemCount === 1 ? "item" : "items"}</TableCell>
+                      <TableCell className="text-right font-medium">{money(row.totalAmount ?? Math.abs(row.qty) * (row.unitCost ?? 0))}</TableCell>
+                      <TableCell>
+                        <Badge className={payment === "Beneficiary Credit" ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}>
+                          {payment || "-"}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>{row.account || "—"}</TableCell>
+                      <TableCell className="text-center">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 border border-sky-100 bg-sky-50 text-sky-700 hover:bg-sky-100 hover:text-sky-800 focus-visible:ring-2 focus-visible:ring-sky-500"
+                          aria-label={`View transaction ${row.ref}`}
+                          title="View Transaction"
+                          onClick={() => {
+                          const receipt = salesReceipts.find((item) => item.receipt_no === (row.receiptNo ?? row.ref));
+                            setViewingTransaction(receipt
+                            ? mapSalesReceiptDetails({ ...receipt, processed_by: receipt.actual_processed_by ?? "" }, formatDateTime(receipt.transaction_at))
+                              : mapLegacySalesHistoryDetails(row, payment));
+                          }}
+                        >
+                          <Eye className="h-4 w-4" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
         </CardContent>
       </Card>
+
+      <Dialog open={!!viewingTransaction} onOpenChange={(open) => !open && setViewingTransaction(null)}>
+        <DialogContent className="!w-[calc(100vw-2rem)] !max-w-[min(920px,calc(100vw-2rem))] !max-h-[calc(100dvh-1.5rem)] !overflow-hidden !p-0 flex flex-col gap-0">
+          {viewingTransaction && (
+            <>
+              <DialogHeader className="shrink-0 border-b px-5 pb-4 pt-5 pr-12 text-left sm:px-6 sm:pt-6 sm:!pr-16">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <DialogTitle className="flex items-center gap-2 text-emerald-800">
+                      <Receipt className="h-5 w-5 shrink-0" />Sales Transaction Details
+                    </DialogTitle>
+                    <DialogDescription className="mt-1 break-words">
+                      {viewingTransaction.transactionNo || "Transaction number unavailable"}
+                      {viewingTransaction.transactionDate ? ` · ${viewingTransaction.transactionDate}` : ""}
+                    </DialogDescription>
+                  </div>
+                  <Badge className={`w-fit shrink-0 ${viewingTransaction.paymentMethod === "Beneficiary Credit" ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}`}>
+                    {viewingTransaction.paymentMethod || "Payment method unavailable"}
+                  </Badge>
+                </div>
+              </DialogHeader>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4 sm:space-y-5 sm:px-6 sm:py-5">
+                <section className="min-w-0 rounded-xl border border-emerald-100 bg-emerald-50/70 p-4">
+                  <h3 className="mb-3 text-sm font-semibold text-slate-900">Customer Information</h3>
+                  <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-3 sm:gap-4">
+                    <div className="min-w-0">
+                      <div className="text-xs text-muted-foreground">Customer Type</div>
+                      <div className="mt-1 break-words text-sm font-medium">{viewingTransaction.customerType}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs text-muted-foreground">Customer Name</div>
+                      <div className="mt-1 break-words text-sm font-medium">{viewingTransaction.customerName || "—"}</div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs text-muted-foreground">Processed By</div>
+                      <div className="mt-1 break-words text-sm font-medium">{viewingTransaction.processedBy || "—"}</div>
+                    </div>
+                  </div>
+                </section>
+
+                {viewingTransaction.paymentMethod === "Cash" && (
+                  <section className="rounded-lg border border-slate-200 p-4">
+                    <h3 className="mb-3 text-sm font-semibold text-slate-900">Cash Payment Details</h3>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <div className="text-xs text-muted-foreground">Amount Paid</div>
+                        <div className="mt-1 text-sm font-medium tabular-nums">{viewingTransaction.cashPayment === undefined ? "Not recorded" : money(viewingTransaction.cashPayment)}</div>
+                      </div>
+                      <div>
+                        <div className="text-xs text-muted-foreground">Remaining Balance</div>
+                        <div className="mt-1 text-sm font-medium tabular-nums">{viewingTransaction.remainingBalance === undefined ? "Not recorded" : money(viewingTransaction.remainingBalance)}</div>
+                      </div>
+                    </div>
+                  </section>
+                )}
+
+                {viewingTransaction.paymentMethod === "Beneficiary Credit" && (
+                  <section className="space-y-3 rounded-lg border border-amber-200 bg-amber-50/40 p-4">
+                    <h3 className="text-sm font-semibold text-slate-900">Credit Details</h3>
+                    {viewingCreditReceipt ? (
+                      <>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div>
+                            <div className="text-xs text-muted-foreground">Deduction Status</div>
+                            <Badge className={`mt-1 ${viewingCreditReceipt.status === "Fully Deducted" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`}>{viewingCreditReceipt.status}</Badge>
+                          </div>
+                          <div>
+                            <div className="text-xs text-muted-foreground">Remaining Balance</div>
+                            <div className="mt-1 text-sm font-semibold tabular-nums">{money(viewingCreditReceipt.remaining)}</div>
+                          </div>
+                        </div>
+                        <div className="border-t border-amber-200 pt-3">
+                          <div className="mb-2 text-xs font-medium text-muted-foreground">Deduction History</div>
+                          {viewingCreditReceipt.deductionHistory?.length ? (
+                            <div className="space-y-2">
+                              {viewingCreditReceipt.deductionHistory.map((entry, index) => (
+                                <div key={`${entry.date}-${index}`} className="flex flex-wrap justify-between gap-x-4 gap-y-1 text-sm">
+                                  <span className="text-slate-600">{entry.date} · {entry.recordedBy}</span>
+                                  <span className="font-medium tabular-nums">{money(entry.amount)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-sm text-muted-foreground">No deductions have been recorded yet.</p>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">Credit details are unavailable for this transaction.</p>
+                    )}
+                  </section>
+                )}
+
+                <section className="space-y-3">
+                  <h3 className="text-sm font-semibold text-slate-900">Purchased Items</h3>
+                  {viewingTransaction.items.length > 0 ? (
+                    <>
+                      <div className="hidden overflow-hidden rounded-lg border md:block">
+                        <table className="w-full table-fixed border-collapse text-sm">
+                          <colgroup>
+                            <col className="w-[52%]" />
+                            <col className="w-[16%]" />
+                            <col className="w-[16%]" />
+                            <col className="w-[16%]" />
+                          </colgroup>
+                          <thead>
+                            <tr className="border-b bg-slate-50/80">
+                              <th scope="col" className="px-3 py-2.5 text-left text-xs font-medium text-slate-700">Item</th>
+                              <th scope="col" className="px-2 py-2.5 text-right text-xs font-medium text-slate-700">Quantity</th>
+                              <th scope="col" className="px-2 py-2.5 text-right text-xs font-medium text-slate-700">Unit Price</th>
+                              <th scope="col" className="px-3 py-2.5 text-right text-xs font-medium text-slate-700">Subtotal</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {viewingTransaction.items.map((line, lineIndex) => (
+                              <tr key={`${line.itemName}-${lineIndex}`} className="border-b last:border-0">
+                                <td className="max-w-0 whitespace-normal break-words px-3 py-3 align-top">
+                                  <div className="font-medium">{line.itemName || "—"}</div>
+                                  <div className="mt-0.5 break-words text-xs text-muted-foreground">{line.category || "—"}</div>
+                                </td>
+                                <td className="whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums">{line.quantity} {line.unit}</td>
+                                <td className="whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums">{money(line.unitPrice)}</td>
+                                <td className="whitespace-normal break-words px-3 py-3 text-right align-top font-medium tabular-nums">{line.subtotal == null ? "—" : money(line.subtotal)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="space-y-2 md:hidden">
+                        {viewingTransaction.items.map((line, lineIndex) => (
+                          <div key={`${line.itemName}-${lineIndex}`} className="rounded-lg border bg-white p-3">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="break-words text-sm font-medium">{line.itemName || "—"}</div>
+                                <div className="mt-0.5 text-xs text-muted-foreground">{line.category || "—"}</div>
+                              </div>
+                              <div className="shrink-0 text-right text-sm font-medium tabular-nums">
+                                <div>{line.quantity} {line.unit}</div>
+                                <div className="mt-0.5 text-xs font-normal text-muted-foreground">Quantity</div>
+                              </div>
+                            </div>
+                            <div className="mt-3 flex justify-between gap-3 border-t pt-2 text-xs">
+                              <div>
+                                <div className="text-muted-foreground">Unit Price</div>
+                                <div className="mt-0.5 font-medium">{money(line.unitPrice)}</div>
+                              </div>
+                              <div className="text-right">
+                                <div className="text-muted-foreground">Subtotal</div>
+                                <div className="mt-0.5 font-medium">{line.subtotal == null ? "—" : money(line.subtotal)}</div>
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="rounded-lg border bg-slate-50 p-4 text-sm text-muted-foreground">Item details are unavailable for this historical transaction.</div>
+                  )}
+                </section>
+
+                <div className="flex flex-col gap-3 rounded-lg border border-emerald-100 bg-emerald-50/80 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+                  <span className="text-sm text-slate-600">
+                    {viewingTransaction.items.length} purchased {viewingTransaction.items.length === 1 ? "item line" : "item lines"}
+                  </span>
+                  <div className="flex items-center justify-between gap-6 sm:justify-end">
+                    <span className="text-sm font-medium text-slate-700">{viewingTransaction.paymentMethod === "Beneficiary Credit" ? "Amount Charged" : "Total Amount"}</span>
+                    <span className="text-lg font-semibold tabular-nums text-emerald-800">
+                      {viewingTransaction.totalAmount == null ? "—" : money(viewingTransaction.totalAmount)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <DialogFooter className="shrink-0 border-t px-5 py-4 sm:px-6">
+                <Button variant="outline" onClick={() => setViewingTransaction(null)}>Close</Button>
+                <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={printTransactionReceipt}>Print Receipt</Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+      <CreditLedgerDialog credits={credits} open={creditLedgerOpen} onOpenChange={setCreditLedgerOpen} />
     </div>
   );
 }
@@ -1509,11 +1806,13 @@ function excludeDeletedCategories(categories: string[], deleted: string[]) {
   return categories.filter((item) => !deleted.includes(item));
 }
 
-function InventoryItems({ items, setItems, setHistory, user }: {
+function InventoryItems({ items, setItems, setHistory, user, loading, error }: {
   items: InventoryItem[];
   setItems: React.Dispatch<React.SetStateAction<InventoryItem[]>>;
   setHistory: React.Dispatch<React.SetStateAction<StockHistoryRow[]>>;
   user: User;
+  loading: boolean;
+  error: string;
 }) {
   const [showAdd, setShowAdd] = useState(false);
   const [showStockIn, setShowStockIn] = useState(false);
@@ -1531,6 +1830,7 @@ function InventoryItems({ items, setItems, setHistory, user }: {
     const deleted = readDeletedCategories();
     return excludeDeletedCategories(mergeCategories(CATEGORIES, items.map((item) => item.category)), deleted);
   });
+  const registeredCategories = useMemo(() => mergeCategories(CATEGORIES, items.map((item) => item.category)), [items]);
 
   useEffect(() => {
     setCategories((current) => excludeDeletedCategories(mergeCategories(current, items.map((item) => item.category)), deletedCategories));
@@ -1577,6 +1877,12 @@ function InventoryItems({ items, setItems, setHistory, user }: {
       default: return a.name.localeCompare(b.name);
     }
   });
+  const emptyStateMessage = getInventoryItemsEmptyStateMessage({
+    loading,
+    error,
+    itemCount: items.length,
+    filteredCount: filtered.length,
+  });
 
   const handleSaveEdit = async (updated: InventoryItem) => {
     try {
@@ -1597,6 +1903,7 @@ function InventoryItems({ items, setItems, setHistory, user }: {
       });
 
       setItems((cur) => cur.map((i) => (i.id === updated.id ? { ...i, ...mapInventoryItem(saved) } : i)));
+      handleAddCategory(updated.category);
       setEditing(null);
       toast.success("Inventory item updated");
     } catch (error) {
@@ -1656,7 +1963,7 @@ function InventoryItems({ items, setItems, setHistory, user }: {
               <SelectTrigger className="h-9 w-full sm:w-36"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Status</SelectItem>
-                <SelectItem value="OK">OK</SelectItem>
+                <SelectItem value="OK">In Stock</SelectItem>
                 <SelectItem value="Low Stock">Low Stock</SelectItem>
                 <SelectItem value="Out of Stock">Out of Stock</SelectItem>
               </SelectContent>
@@ -1672,24 +1979,26 @@ function InventoryItems({ items, setItems, setHistory, user }: {
                 <SelectItem value="updated-asc">Oldest Updated</SelectItem>
               </SelectContent>
             </Select>
-            <Button variant="outline" onClick={() => setShowStockIn(true)}><ArrowDownCircle className="h-4 w-4 mr-1" />Stock-In</Button>
-            <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={() => setShowAdd(true)}><Plus className="h-4 w-4 mr-1" />Add Item</Button>
+            <Button className="bg-emerald-600 hover:bg-emerald-700 sm:ml-auto" onClick={() => setShowAdd(true)}><Plus className="h-4 w-4 mr-1" />Add Item</Button>
           </div>
 
-          <Table>
+          <Table className="min-w-[760px] table-fixed">
             <TableHeader>
               <TableRow>
-                <TableHead>Material ID</TableHead><TableHead>Item Name</TableHead><TableHead>Category</TableHead>
-                <TableHead>Unit</TableHead><TableHead>On Hand</TableHead>
-                <TableHead>Min Stock</TableHead><TableHead>Supplier</TableHead><TableHead>Unit Cost</TableHead><TableHead>Updated</TableHead>
-                <TableHead>Status</TableHead><TableHead>Actions</TableHead>
+                <TableHead className="w-[18%]">Material ID</TableHead>
+                <TableHead className="w-[22%]">Item Name</TableHead>
+                <TableHead className="w-[22%]">Category</TableHead>
+                <TableHead className="w-[16%] text-right">On Hand</TableHead>
+                <TableHead className="w-[12%]">Status</TableHead>
+                <TableHead className="w-[10%] text-center align-middle">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filtered.length === 0 ? (
-                <TableRow><TableCell colSpan={11} className="text-center text-muted-foreground py-6">No matching inventory items. Items that are out of stock or no longer needed can be removed using the delete action.</TableCell></TableRow>
+                <TableRow><TableCell colSpan={6} className="text-center text-muted-foreground py-6">{emptyStateMessage}</TableCell></TableRow>
               ) : filtered.map((i) => {
                 const s = deriveStatus(i);
+                const statusLabel = getInventoryStatusLabel(s);
                 const badge = s === "Out of Stock" ? "bg-red-100 text-red-800"
                   : s === "Low Stock" ? "bg-amber-100 text-amber-800"
                   : "bg-emerald-100 text-emerald-800";
@@ -1698,16 +2007,28 @@ function InventoryItems({ items, setItems, setHistory, user }: {
                     <TableCell>{i.id}</TableCell>
                     <TableCell>{i.name}</TableCell>
                     <TableCell>{i.category}</TableCell>
-                    <TableCell>{i.unit}</TableCell>
-                    <TableCell>{i.onHand}</TableCell>
-                    <TableCell>{getMinimumStock(i)}</TableCell>
-                    <TableCell>{getSupplier(i)}</TableCell>
-                    <TableCell>₱{i.cost.toFixed(2)}</TableCell>
-                    <TableCell>{getUpdatedAt(i)}</TableCell>
-                    <TableCell><Badge className={badge}>{s}</Badge></TableCell>
-                    <TableCell>
-                      <div className="flex gap-1">
-                        <button className="p-1.5 rounded bg-sky-100 text-sky-700 hover:bg-sky-200" onClick={() => setEditing(i)} aria-label="Edit"><Edit className="h-3.5 w-3.5" /></button>
+                    <TableCell className="text-right tabular-nums">{getInventoryOnHandLabel(i.onHand, i.unit)}</TableCell>
+                    <TableCell className="align-middle"><Badge className={badge}>{statusLabel}</Badge></TableCell>
+                    <TableCell className="text-center align-middle">
+                      <div className="inline-flex items-center justify-center gap-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-sky-100 text-sky-700 transition-colors hover:bg-sky-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-1"
+                          onClick={() => setViewing(i)}
+                          aria-label={`View Item: ${i.name}`}
+                          title="View Item"
+                        >
+                          <Eye className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-amber-100 text-amber-700 transition-colors hover:bg-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-1"
+                          onClick={() => setEditing(i)}
+                          aria-label={`Edit Item: ${i.name}`}
+                          title="Edit Item"
+                        >
+                          <Edit className="h-4 w-4" />
+                        </button>
                       </div>
                     </TableCell>
                   </TableRow>
@@ -1735,8 +2056,6 @@ function InventoryItems({ items, setItems, setHistory, user }: {
         setHistory={setHistory}
         user={user}
         categories={categories}
-        onAddCategory={handleAddCategory}
-        onDeleteCategory={handleDeleteCategory}
       />
       <StockIn
         open={showStockIn}
@@ -1755,7 +2074,7 @@ function InventoryItems({ items, setItems, setHistory, user }: {
         user={user}
       />
       <ItemDetailDialog item={viewing} onClose={() => setViewing(null)} />
-      <EditItemDialog item={editing} onClose={() => setEditing(null)} onSave={handleSaveEdit} categories={categories} onAddCategory={handleAddCategory} onDeleteCategory={handleDeleteCategory} />
+      <EditItemDialog item={editing} onClose={() => setEditing(null)} onSave={handleSaveEdit} categories={registeredCategories} />
 
       <Dialog open={!!deleting} onOpenChange={(o) => !o && setDeleting(null)}>
         <DialogContent>
@@ -1787,39 +2106,86 @@ function InventoryItems({ items, setItems, setHistory, user }: {
 function ItemDetailDialog({ item, onClose }: { item: InventoryItem | null; onClose: () => void }) {
   if (!item) return null;
   const status = deriveStatus(item);
+  const statusLabel = getInventoryStatusLabel(status);
   const badge = status === "Out of Stock" ? "bg-red-100 text-red-800"
     : status === "Low Stock" ? "bg-amber-100 text-amber-800"
     : "bg-emerald-100 text-emerald-800";
 
   return (
     <Dialog open={!!item} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="w-[calc(100vw-1rem)] sm:!max-w-[720px]">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-emerald-700">
-            <Eye className="h-5 w-5" />Inventory Item Details
-          </DialogTitle>
-          <DialogDescription>Complete profile and stock metadata for this material.</DialogDescription>
+      <DialogContent className="flex max-h-[90dvh] w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-lg p-4 sm:!max-w-[840px] sm:p-6">
+        <DialogHeader className="shrink-0 border-b border-slate-200 pb-4 pr-8 text-left">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                <Package className="size-5" aria-hidden="true" />
+              </span>
+              <div className="min-w-0 space-y-1">
+                <DialogTitle className="text-lg font-semibold text-slate-900">Inventory Item Details</DialogTitle>
+                <DialogDescription className="text-sm text-slate-500">Item information and stock summary</DialogDescription>
+              </div>
+            </div>
+            <Badge className={`${badge} mt-1 shrink-0`}>{statusLabel}</Badge>
+          </div>
         </DialogHeader>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
-          <Detail label="Material ID" value={item.id} />
-          <Detail label="Status" value={status} />
-          <Detail className="sm:col-span-2" label="Material Name" value={item.name} />
-          <Detail className="sm:col-span-2" label="Category" value={item.category} />
-          <Detail label="Unit" value={item.unit} />
-          <Detail label="Current Quantity" value={`${item.onHand} ${item.unit}`} />
-          <Detail label="Minimum Stock" value={`${getMinimumStock(item)} ${item.unit}`} />
-          <Detail label="Unit Price" value={`₱${item.cost.toFixed(2)}`} />
-          <Detail className="sm:col-span-2" label="Supplier" value={getSupplier(item)} />
-          <Detail label="Expiration Date" value={item.expiry} />
-          <Detail label="Last Stock Date" value={item.stockDate} />
-          <Detail label="Date Created" value={getCreatedAt(item)} />
-          <Detail label="Last Updated" value={getUpdatedAt(item)} />
+        <div className="min-h-0 space-y-4 overflow-y-auto overflow-x-hidden">
+          <section className="space-y-3 rounded-md border border-emerald-100 bg-emerald-50/70 p-4" aria-labelledby="inventory-item-information-heading">
+            <h3 id="inventory-item-information-heading" className="text-sm font-semibold text-emerald-900">Item Information</h3>
+            <div className="min-w-0">
+              <p className="text-xs font-medium text-emerald-800">Item Name</p>
+              <p className="mt-1 break-words text-lg font-semibold text-slate-900">{item.name.trim() || "N/A"}</p>
+            </div>
+            <div className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Material ID</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.id.trim() || "N/A"}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Category</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.category.trim() || "N/A"}</p>
+              </div>
+            </div>
+          </section>
+          <section className="space-y-3" aria-labelledby="inventory-stock-information-heading">
+            <h3 id="inventory-stock-information-heading" className="text-sm font-semibold text-slate-900">Stock Information</h3>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="min-h-24 rounded-md border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs font-medium text-slate-500">Current Stock / On Hand</p>
+                <p className="mt-2 break-words text-xl font-semibold tabular-nums text-slate-900">{getInventoryOnHandLabel(item.onHand, item.unit)}</p>
+              </div>
+              <div className="min-h-24 rounded-md border border-slate-200 bg-slate-50 p-4">
+                <p className="text-xs font-medium text-slate-500">Minimum Stock Level</p>
+                <p className="mt-2 break-words text-xl font-semibold tabular-nums text-slate-900">{getInventoryOnHandLabel(getMinimumStock(item), item.unit)}</p>
+              </div>
+            </div>
+          </section>
+          <section className="space-y-3" aria-labelledby="inventory-additional-details-heading">
+            <h3 id="inventory-additional-details-heading" className="text-sm font-semibold text-slate-900">Additional Details</h3>
+            <div className="grid grid-cols-1 gap-x-8 gap-y-3 rounded-md border border-slate-200 bg-white p-4 sm:grid-cols-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Unit Cost</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">₱{item.cost.toFixed(2)}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Supplier</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.supplier?.trim() || "N/A"}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Date Received</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.dateReceived ? formatSystemDate(item.dateReceived) : "N/A"}</p>
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-500">Expiration Date</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.expiry.trim() || "N/A"}</p>
+              </div>
+              <div className="min-w-0 border-t border-slate-200 pt-3 sm:col-span-2">
+                <p className="text-xs font-medium text-slate-500">Last Updated</p>
+                <p className="mt-1 break-words text-sm font-semibold text-slate-900">{item.updatedAtTimestamp ? formatDatabaseDateTime(item.updatedAtTimestamp) : "N/A"}</p>
+              </div>
+            </div>
+          </section>
         </div>
-        <div className="rounded-md border bg-slate-50 px-3 py-2 text-sm">
-          <div className="text-xs text-muted-foreground">Generated Stock Status</div>
-          <Badge className={badge}>{status}</Badge>
-        </div>
-        <DialogFooter>
+        <DialogFooter className="shrink-0 border-t border-slate-200 pt-4">
           <Button variant="outline" onClick={onClose}>Close</Button>
         </DialogFooter>
       </DialogContent>
@@ -1827,18 +2193,39 @@ function ItemDetailDialog({ item, onClose }: { item: InventoryItem | null; onClo
   );
 }
 
-function CategorySelectWithAdd({ value, onChange, categories, onAddCategory, onDeleteCategory, showAddButton = true }: {
+const ADD_NEW_CATEGORY_ACTION = Symbol("inventory-add-new-category");
+
+function CategorySelectWithAdd({
+  value,
+  onChange,
+  categories,
+  knownCategories = categories,
+  onAddCategory,
+  onDeleteCategory,
+  showAddButton = true,
+  showDeleteButtons = true,
+  showConditionalAdd = false,
+}: {
   value: string;
   onChange: (value: string) => void;
   categories: string[];
+  knownCategories?: string[];
   onAddCategory: (value: string) => string;
-  onDeleteCategory: (value: string) => void;
+  onDeleteCategory?: (value: string) => void;
   showAddButton?: boolean;
+  showDeleteButtons?: boolean;
+  showConditionalAdd?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [newCategory, setNewCategory] = useState("");
+  const [addingCategory, setAddingCategory] = useState(false);
+  const [categoryBeforeAdd, setCategoryBeforeAdd] = useState("");
+  const [categoryNameAttempted, setCategoryNameAttempted] = useState(false);
+  const categoryInputId = React.useId();
   const menuRef = React.useRef<HTMLDivElement | null>(null);
+  const categoryNameError = getInventoryCategoryNameError(newCategory, knownCategories);
+  const showCategoryNameError = categoryNameAttempted || Boolean(newCategory.trim());
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -1863,15 +2250,65 @@ function CategorySelectWithAdd({ value, onChange, categories, onAddCategory, onD
     toast.success("Category added");
   };
 
+  const selectCategoryOption = (selection: string | typeof ADD_NEW_CATEGORY_ACTION) => {
+    setMenuOpen(false);
+
+    if (selection === ADD_NEW_CATEGORY_ACTION) {
+      if (!addingCategory) {
+        setCategoryBeforeAdd(value);
+      }
+      onChange("");
+      setNewCategory("");
+      setCategoryNameAttempted(false);
+      setAddingCategory(true);
+      return;
+    }
+
+    onChange(selection);
+    setNewCategory("");
+    setCategoryNameAttempted(false);
+    setAddingCategory(false);
+    setCategoryBeforeAdd("");
+  };
+
+  const saveConditionalCategory = () => {
+    setCategoryNameAttempted(true);
+    if (categoryNameError) {
+      toast.error(categoryNameError);
+      return;
+    }
+
+    const saved = onAddCategory(normalizeInventoryCategoryName(newCategory));
+    if (!saved) {
+      toast.error("A category with this name already exists.");
+      return;
+    }
+
+    onChange(saved);
+    setNewCategory("");
+    setCategoryNameAttempted(false);
+    setAddingCategory(false);
+    setCategoryBeforeAdd("");
+    toast.success("Category added to this form");
+  };
+
+  const cancelConditionalCategory = () => {
+    onChange(categoryBeforeAdd);
+    setNewCategory("");
+    setCategoryNameAttempted(false);
+    setAddingCategory(false);
+    setCategoryBeforeAdd("");
+  };
+
   const deleteCategory = (event: React.MouseEvent, category: string) => {
     event.preventDefault();
     event.stopPropagation();
     if (value === category) onChange("");
-    onDeleteCategory(category);
+    onDeleteCategory?.(category);
   };
 
   return (
-    <div className="flex gap-2">
+    <div className={showConditionalAdd ? "flex flex-col gap-2" : "flex gap-2"}>
       <div ref={menuRef} className="relative min-w-0 flex-1">
         <button
           type="button"
@@ -1892,27 +2329,37 @@ function CategorySelectWithAdd({ value, onChange, categories, onAddCategory, onD
                 key={category}
                 role="option"
                 aria-selected={value === category}
-                className={`grid min-h-10 grid-cols-[1.25rem_minmax(0,1fr)_2rem] items-center gap-2 rounded px-2 py-2 text-sm leading-snug hover:bg-slate-100 ${value === category ? "bg-slate-100" : ""}`}
-                onClick={() => {
-                  onChange(category);
-                  setMenuOpen(false);
-                }}
+                className={`grid min-h-10 ${showDeleteButtons ? "grid-cols-[1.25rem_minmax(0,1fr)_2rem]" : "grid-cols-[1.25rem_minmax(0,1fr)]"} items-center gap-2 rounded px-2 py-2 text-sm leading-snug hover:bg-slate-100 ${value === category ? "bg-slate-100" : ""}`}
+                onClick={() => selectCategoryOption(category)}
               >
                 <span className="flex h-5 w-5 items-center justify-center text-emerald-700">
                   {value === category && <Check className="h-4 w-4" />}
                 </span>
                 <span className="min-w-0 whitespace-normal break-words">{category}</span>
-                <button
-                  type="button"
-                  aria-label={`Delete ${category}`}
-                  title="Delete category"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded text-red-600 hover:bg-red-50"
-                  onClick={(event) => deleteCategory(event, category)}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {showDeleteButtons && (
+                  <button
+                    type="button"
+                    aria-label={`Delete ${category}`}
+                    title="Delete category"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded text-red-600 hover:bg-red-50"
+                    onClick={(event) => deleteCategory(event, category)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
             ))}
+            {showConditionalAdd && (
+              <button
+                type="button"
+                aria-label="Other — Add New Category"
+                className="flex min-h-10 w-full items-center gap-2 rounded border-t border-slate-100 px-3 py-2 text-left text-sm font-medium text-emerald-700 hover:bg-emerald-50"
+                onClick={() => selectCategoryOption(ADD_NEW_CATEGORY_ACTION)}
+              >
+                <Plus className="h-4 w-4 shrink-0" />
+                <span>Other — Add New Category</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -1921,7 +2368,7 @@ function CategorySelectWithAdd({ value, onChange, categories, onAddCategory, onD
           <Plus className="h-4 w-4 mr-1" />Add Category
         </Button>
       )}
-      <Dialog open={open} onOpenChange={setOpen}>
+      {showAddButton && <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="w-[calc(100vw-1rem)] sm:!max-w-[420px]">
           <DialogHeader>
             <DialogTitle>Add New Category</DialogTitle>
@@ -1935,27 +2382,57 @@ function CategorySelectWithAdd({ value, onChange, categories, onAddCategory, onD
             <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={saveCategory}>Save Category</Button>
           </DialogFooter>
         </DialogContent>
-      </Dialog>
+      </Dialog>}
+      {showConditionalAdd && addingCategory && (
+        <div className="space-y-2 rounded-md border border-emerald-200 bg-emerald-50/50 p-3">
+          <Label htmlFor={categoryInputId}>New Category Name <span className="text-red-500">*</span></Label>
+          <Input
+            id={categoryInputId}
+            value={newCategory}
+            onChange={(event) => setNewCategory(event.target.value)}
+            placeholder="Enter category name"
+            required
+            aria-invalid={showCategoryNameError && Boolean(categoryNameError)}
+          />
+          {showCategoryNameError && categoryNameError && (
+            <p className="text-xs text-red-600" role="alert">{categoryNameError}</p>
+          )}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="outline" onClick={cancelConditionalCategory}>Cancel</Button>
+            <Button type="button" className="bg-emerald-600 hover:bg-emerald-700" onClick={saveConditionalCategory}>
+              Add &amp; Select
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-function EditItemDialog({ item, onClose, onSave, categories, onAddCategory, onDeleteCategory }: {
+function EditItemDialog({ item, onClose, onSave, categories }: {
   item: InventoryItem | null;
   onClose: () => void;
   onSave: (i: InventoryItem) => Promise<void>;
   categories: string[];
-  onAddCategory: (value: string) => string;
-  onDeleteCategory: (value: string) => void;
 }) {
   const [form, setForm] = useState<InventoryItem | null>(item);
   const [saving, setSaving] = useState(false);
+  const [draftCategories, setDraftCategories] = useState(categories);
   const hasExpiration = form ? !isNoExpiration(form.expiry) : false;
 
   useEffect(() => {
     setForm(item ? { ...item, editReason: "" } : null);
+    setDraftCategories(categories);
     setSaving(false);
-  }, [item]);
+  }, [item, categories]);
+
+  const addDraftCategory = (value: string) => {
+    const cleaned = normalizeInventoryCategoryName(value);
+    if (getInventoryCategoryNameError(cleaned, draftCategories)) return "";
+
+    setDraftCategories((current) => mergeCategories(current, [cleaned]));
+    return cleaned;
+  };
 
   return (
     <Dialog open={!!item} onOpenChange={(o) => !o && onClose()}>
@@ -1979,10 +2456,12 @@ function EditItemDialog({ item, onClose, onSave, categories, onAddCategory, onDe
               <CategorySelectWithAdd
                 value={form.category}
                 onChange={(value) => setForm({ ...form, category: value })}
-                categories={categories}
-                onAddCategory={onAddCategory}
-                onDeleteCategory={onDeleteCategory}
+                categories={getSelectableInventoryCategories(draftCategories)}
+                knownCategories={draftCategories}
+                onAddCategory={addDraftCategory}
                 showAddButton={false}
+                showDeleteButtons={false}
+                showConditionalAdd
               />
             </div>
             <div className="space-y-1">
@@ -2055,6 +2534,10 @@ function EditItemDialog({ item, onClose, onSave, categories, onAddCategory, onDe
                 toast.error("Reason for editing is required");
                 return;
               }
+              if (!form.category.trim()) {
+                toast.error("Select or add a category before saving.");
+                return;
+              }
               setSaving(true);
               await onSave({ ...form, expiry: hasExpiration ? form.expiry : "No Expiration Date", updatedAt: todayInputDate() });
               setSaving(false);
@@ -2090,7 +2573,7 @@ function generateMaterialId(category: string, rowIndex: number, rows: StockInRow
   return `${prefix}-${String(next).padStart(3, "0")}`;
 }
 
-function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, user, categories, onAddCategory, onDeleteCategory }: {
+function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, user, categories }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   items: InventoryItem[];
@@ -2098,23 +2581,63 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
   setHistory: React.Dispatch<React.SetStateAction<StockHistoryRow[]>>;
   user: User;
   categories: string[];
-  onAddCategory: (value: string) => string;
-  onDeleteCategory: (value: string) => void;
 }) {
-  const today = todayInputDate();
+  const [today, setToday] = useState(todayInputDate);
   const [date, setDate] = useState(today);
+  const [draftCategories, setDraftCategories] = useState(categories);
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
+  const previousTodayRef = React.useRef(today);
+  const dateWasSelectedRef = React.useRef(false);
+  const dateError = getInventoryReceivedDateError(date, today);
   const [rows, setRows] = useState<StockInRow[]>([
     { name: "", category: "", qty: "", unit: "kg", cost: "", expiry: "", hasExpiration: false, minimumStock: "", supplier: "", notes: "" },
   ]);
 
   React.useEffect(() => {
+    if (!open) {
+      setDraftCategories(categories);
+    }
+  }, [open, categories]);
+
+  const addDraftCategory = (value: string) => {
+    const cleaned = normalizeInventoryCategoryName(value);
+    if (getInventoryCategoryNameError(cleaned, draftCategories)) {
+      return "";
+    }
+
+    setDraftCategories((current) => mergeCategories(current, [cleaned]));
+    return cleaned;
+  };
+
+  React.useEffect(() => {
     if (!open) return;
-    setDate(today);
+    const openedToday = todayInputDate();
+    previousTodayRef.current = openedToday;
+    dateWasSelectedRef.current = false;
+    setToday(openedToday);
+    setDate(openedToday);
     setNotes("");
     setRows([{ name: "", category: "", qty: "", unit: "kg", cost: "", expiry: "", hasExpiration: false, minimumStock: "", supplier: "", notes: "" }]);
-  }, [open, today]);
+
+    const refreshManilaDate = () => {
+      const currentToday = todayInputDate();
+      const previousToday = previousTodayRef.current;
+      if (currentToday === previousToday) return;
+
+      previousTodayRef.current = currentToday;
+      setToday(currentToday);
+      setDate((selectedDate) => refreshInventoryReceivedDateDefault(
+        selectedDate,
+        previousToday,
+        currentToday,
+        dateWasSelectedRef.current,
+      ));
+    };
+
+    const intervalId = window.setInterval(refreshManilaDate, 30_000);
+    return () => window.clearInterval(intervalId);
+  }, [open]);
 
   const update = (i: number, k: keyof StockInRow, v: string) =>
     setRows(rows.map((r, idx) => (idx === i ? { ...r, [k]: v } : r)));
@@ -2122,14 +2645,20 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
   const updateExpirationFlag = (i: number, checked: boolean) =>
     setRows(rows.map((r, idx) => (idx === i ? { ...r, hasExpiration: checked, expiry: checked ? r.expiry : "" } : r)));
 
+  const expirationDateError = "Expiration date must be later than today and the date received.";
+
   const handleSave = async () => {
+    if (dateError) {
+      toast.error(dateError);
+      return;
+    }
     if (rows.some((r) => !r.category)) { toast.error("Category is required for each item"); return; }
     if (rows.some((r) => !r.name.trim() || !r.qty.trim() || !r.cost.trim())) {
       toast.error("Item Name, Quantity, and Unit Cost are required");
       return;
     }
-    if (rows.some((r) => r.hasExpiration && !r.expiry)) {
-      toast.error("Expiration Date is required when an item has an expiration date");
+    if (rows.some((r) => r.hasExpiration && getInventoryExpirationDateError(r.expiry, date, today))) {
+      toast.error(expirationDateError);
       return;
     }
     const validRows = rows.map((row, index) => ({
@@ -2206,7 +2735,16 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div className="space-y-1">
                 <Label>Date Received <span className="text-red-500">*</span></Label>
-                <InventoryDateInput value={date} onChange={setDate} />
+                <InventoryDateInput
+                  value={date}
+                  onChange={(value) => {
+                    dateWasSelectedRef.current = true;
+                    setDate(value);
+                  }}
+                  max={today}
+                  ariaInvalid={Boolean(dateError)}
+                />
+                {dateError && <p className="text-xs text-red-600" role="alert">{dateError}</p>}
               </div>
               <div className="flex items-end md:col-span-2">
                 <p className="text-xs text-muted-foreground">Material ID is generated automatically based on the selected category prefix.</p>
@@ -2218,6 +2756,7 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
             {rows.map((r, i) => {
               const match = items.find((s) => s.active !== false && s.name.toLowerCase() === r.name.trim().toLowerCase());
               const expiryConflict = !!(match && r.expiry.trim() && match.expiry !== "—" && match.expiry !== r.expiry.trim());
+              const expiryError = r.hasExpiration ? getInventoryExpirationDateError(r.expiry, date, today) : null;
               return (
               <div key={i} className="grid grid-cols-1 gap-4 rounded-md border bg-white p-4 md:grid-cols-12">
                 <div className="flex items-center justify-between border-b pb-2 md:col-span-12">
@@ -2261,9 +2800,12 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
                   <CategorySelectWithAdd
                     value={r.category}
                     onChange={(value) => update(i, "category", value)}
-                    categories={categories}
-                    onAddCategory={onAddCategory}
-                    onDeleteCategory={onDeleteCategory}
+                    categories={getSelectableInventoryCategories(draftCategories)}
+                    knownCategories={draftCategories}
+                    onAddCategory={addDraftCategory}
+                    showAddButton={false}
+                    showDeleteButtons={false}
+                    showConditionalAdd
                   />
                 </div>
                 <div className="space-y-1 md:col-span-3">
@@ -2296,9 +2838,12 @@ function AddInventoryItem({ open, onOpenChange, items, setItems, setHistory, use
                   <InventoryDateInput
                     value={r.hasExpiration ? r.expiry : ""}
                     disabled={!r.hasExpiration}
+                    min={addDaysInputDate(today, 1)}
+                    ariaInvalid={Boolean(expiryError)}
                     className={!r.hasExpiration ? "bg-slate-100 text-muted-foreground" : ""}
                     onChange={(value) => update(i, "expiry", value)}
                   />
+                  {expiryError && <p className="text-xs text-red-600" role="alert">{expiryError}</p>}
                   <div className="flex items-center gap-2 pt-2">
                     <Checkbox
                       id={`add-item-has-expiration-${i}`}
@@ -2342,11 +2887,11 @@ interface StockInBatchRow {
 }
 
 function createStockInRow(): StockInBatchRow {
-  return { key: crypto.randomUUID(), itemId: "", quantity: "", unitPrice: "", supplier: "", expirationDate: "" };
+  return { key: createInventoryClientId(), itemId: "", quantity: "", unitPrice: "", supplier: "", expirationDate: "" };
 }
 
 function createStockInIdempotencyKey(): string {
-  return crypto.randomUUID();
+  return createInventoryClientId();
 }
 
 function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
@@ -2363,7 +2908,7 @@ function StockIn({ open, onOpenChange, items, setItems, setHistory, user }: {
   const [dateReceived, setDateReceived] = useState("");
   const [remarks, setRemarks] = useState("");
   const [saving, setSaving] = useState(false);
-  const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const idempotencyRef = React.useRef<{ fingerprint: string; key: string } | null>(null);
 
   const updateRow = (rowKey: string, update: Partial<StockInBatchRow>) => {
     setRows((current) => current.map((row) => row.key === rowKey ? { ...row, ...update } : row));
@@ -2911,17 +3456,7 @@ function ReleaseMaterials({ open, onOpenChange, items, setItems, setCredits, set
 
 }
 
-interface CreditRow {
-  dbId?: number;
-  creditNo?: string;
-  receipt: string; date: string; beneficiary: string; material: string;
-  qty: number; unit: string; unitCost: number;
-  amount: number; status: string; remaining: number; slip: string;
-  beneficiaryId?: string;
-  deductionHistory?: CreditDeduction[];
-  items?: SalesReceiptItem[];
-  processedBy?: string;
-}
+type CreditRow = Omit<CreditTransactionDisplayRecord, "items"> & { items?: SalesReceiptItem[] };
 
 interface BorrowedMaterialRow {
   dbId?: number;
@@ -2940,11 +3475,7 @@ interface BorrowedMaterialRow {
   notes?: string;
 }
 
-interface CreditDeduction {
-  date: string;
-  amount: number;
-  recordedBy: string;
-}
+type CreditDeduction = CreditDeductionDisplayRecord;
 
 const credits: CreditRow[] = [];
 
@@ -3004,72 +3535,61 @@ function CashTransactions({ history, salesReceipts, items }: { history: StockHis
         </div>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-3">
-        <Card>
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">Completed Cash Transactions</div>
-            <div className="text-2xl font-semibold">{cashRows.length}</div>
-          </CardContent>
-        </Card>
-        <Card className="sm:col-span-2">
-          <CardContent className="p-4">
-            <div className="text-xs text-muted-foreground">Total Cash Collected</div>
-            <div className="text-2xl font-semibold text-emerald-700">{money(totalCollected)}</div>
-          </CardContent>
-        </Card>
-      </div>
-
       <Card>
         <CardContent className="p-4">
           <div className="overflow-x-auto">
-            <Table>
+            <Table className="w-full table-fixed min-w-[1050px]">
+              <colgroup>
+                <col style={{ width: "22%" }} />
+                <col style={{ width: "18%" }} />
+                <col style={{ width: "21%" }} />
+                <col style={{ width: "10%" }} />
+                <col style={{ width: "14%" }} />
+                <col style={{ width: "9%" }} />
+                <col style={{ width: "6%" }} />
+              </colgroup>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Transaction No.</TableHead>
-                  <TableHead>Date and Time</TableHead>
-                  <TableHead>Beneficiary / Customer</TableHead>
-    <TableHead>Items</TableHead>
-                  <TableHead>Category</TableHead>
-                  <TableHead className="text-right">Quantity</TableHead>
-                  <TableHead className="text-right">Unit Price</TableHead>
-                  <TableHead className="text-right">Total Amount</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Processed By</TableHead>
-                  <TableHead>Actions</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3">Transaction No.</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3">Date &amp; Time</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3">Beneficiary / Customer</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-center">Items</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-right">Total Amount</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3">Processed By</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-center">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {cashRows.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={11} className="py-6 text-center text-muted-foreground">No completed cash transactions found.</TableCell>
+                    <TableCell colSpan={7} className="whitespace-normal px-3 py-6 text-center text-muted-foreground">No completed cash transactions found.</TableCell>
                   </TableRow>
-                  ) : cashRows.map((row) => (
-                  <TableRow key={`${row.receiptNo ?? row.ref}-${row.material}-${row.date}`}>
-                    <TableCell className="font-medium">{row.receiptNo ?? row.ref}</TableCell>
-                    <TableCell className="text-xs">{row.date}</TableCell>
-                    <TableCell>{row.beneficiary || customerFromReason(row.reason) || "-"}</TableCell>
-                    <TableCell>
-                      {row.items?.length ? (
-                        <div className="space-y-1">{row.items.map((line, index) => <div key={`${line.inventory_item_id}-${index}`}>{line.item_name} <span className="text-muted-foreground">× {line.quantity} {line.unit}</span></div>)}</div>
-                      ) : row.material}
-                    </TableCell>
-                    <TableCell>{row.category || getItemCategory(items, row.material)}</TableCell>
-                    <TableCell className="text-right">{row.items?.length ? `${row.items.length} items` : `${Math.abs(row.qty)} ${row.unit}`}</TableCell>
-                    <TableCell className="text-right">{row.items?.length === 1 ? money(row.items[0].unit_price) : row.items?.length ? "See items" : money(row.unitCost ?? 0)}</TableCell>
-                    <TableCell className="text-right">{money(row.totalAmount ?? Math.abs(row.qty) * (row.unitCost ?? 0))}</TableCell>
-                    <TableCell><Badge className="bg-emerald-100 text-emerald-800">Completed</Badge></TableCell>
-                    <TableCell>{row.account}</TableCell>
-                    <TableCell>
-                      <button
-                        title="View Receipt"
-                        className="p-1.5 rounded bg-sky-100 text-sky-700 hover:bg-sky-200"
-                        onClick={() => setView(row)}
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                      </button>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                ) : cashRows.map((row) => {
+                  const itemCount = getSalesTransactionItemCount(row);
+                  return (
+                    <TableRow key={`${row.receiptNo ?? row.ref}-${row.material}-${row.date}`}>
+                      <TableCell className="whitespace-normal break-words px-3 py-3 font-medium text-xs sm:text-sm">{row.receiptNo ?? row.ref}</TableCell>
+                      <TableCell className="whitespace-normal px-3 py-3 text-xs sm:text-sm">{row.date || "Not recorded"}</TableCell>
+                      <TableCell className="whitespace-normal break-words px-3 py-3">{row.beneficiary || customerFromReason(row.reason) || "—"}</TableCell>
+                      <TableCell className="whitespace-nowrap px-3 py-3 text-center">{itemCount} {itemCount === 1 ? "item" : "items"}</TableCell>
+                      <TableCell className="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">{money(row.totalAmount ?? Math.abs(row.qty) * (row.unitCost ?? 0))}</TableCell>
+                      <TableCell className="whitespace-normal break-words px-3 py-3">{row.account || "—"}</TableCell>
+                      <TableCell className="px-3 py-3 text-center">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 border border-sky-100 bg-sky-50 text-sky-700 hover:bg-sky-100 hover:text-sky-800 focus-visible:ring-2 focus-visible:ring-sky-500"
+                          aria-label={`View receipt ${row.receiptNo ?? row.ref}`}
+                          title="View Receipt"
+                          onClick={() => setView(row)}
+                        >
+                          <Eye className="h-4 w-4" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           </div>
@@ -3168,12 +3688,6 @@ function borrowedStatusBadge(status: BorrowedMaterialRow["status"]) {
   if (status === "Partially Returned") return "bg-sky-100 text-sky-800";
   if (status === "Overdue") return "bg-red-100 text-red-800";
   return "bg-violet-100 text-violet-800";
-}
-
-function creditStatus(amount: number, remaining: number) {
-  if (remaining <= 0) return "Fully Deducted";
-  if (remaining < amount) return "Partially Deducted";
-  return "Pending";
 }
 
 function StockAdjustmentDialog({ open, onOpenChange, items, setItems, setHistory, user }: {
@@ -3518,81 +4032,28 @@ function BorrowedMaterialsDialog({ open, onOpenChange, items, rows, setRows, set
   );
 }
 
-function CreditTransactions({ credits, setCredits, salesReceipts, user }: { credits: CreditRow[]; setCredits: React.Dispatch<React.SetStateAction<CreditRow[]>>; salesReceipts: SalesReceipt[]; user: User }) {
-  const displayCredits = credits.map((credit) => ({
-    ...credit,
-    beneficiaryId: credit.beneficiaryId || beneficiaryAccountId(credit.beneficiary),
-    status: credit.status === "Deducted" ? "Fully Deducted" : credit.status,
-    deductionHistory: credit.deductionHistory ?? [],
-  }));
-  const total = displayCredits.reduce((s, c) => s + c.remaining, 0);
-  const receiptGroups = salesReceipts
-    .filter((receipt) => receipt.payment_method === "Beneficiary Credit")
-    .map((receipt): CreditRow => {
-      const matchingCredits = displayCredits.filter((credit) => credit.receipt === receipt.receipt_no);
-      const remaining = matchingCredits.reduce((sum, credit) => sum + credit.remaining, 0);
-      const amount = matchingCredits.reduce((sum, credit) => sum + credit.amount, 0);
-      return {
-        receipt: receipt.receipt_no,
-        date: formatDateTime(receipt.transaction_at),
-        beneficiary: receipt.customer_name,
-        beneficiaryId: receipt.beneficiary_code ?? "",
-        material: receipt.items.map((item) => item.item_name).join(", "),
-        qty: receipt.items.reduce((sum, item) => sum + item.quantity, 0),
-        unit: receipt.items.length === 1 ? receipt.items[0].unit : "items",
-        unitCost: receipt.items.length === 1 ? receipt.items[0].unit_price : 0,
-        amount: amount || receipt.credit_amount,
-        remaining: matchingCredits.length ? remaining : receipt.remaining_balance,
-        status: creditStatus(amount || receipt.credit_amount, matchingCredits.length ? remaining : receipt.remaining_balance),
-        slip: receipt.receipt_no,
-        items: receipt.items,
-        processedBy: receipt.processed_by,
-        deductionHistory: matchingCredits.flatMap((credit) => credit.deductionHistory ?? []),
-      };
-    });
-  const legacyCreditRows = displayCredits.filter((credit) => !salesReceipts.some((receipt) => receipt.receipt_no === credit.receipt));
-  const receiptDisplayRows = [...receiptGroups, ...legacyCreditRows];
-  const [view, setView] = useState<CreditRow | null>(null);
-  const [ledgerOpen, setLedgerOpen] = useState(false);
+function CreditLedgerDialog({ credits, open, onOpenChange }: {
+  credits: CreditRow[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const displayCredits = normalizeCreditTransactionRows(credits, beneficiaryAccountId);
   const [ledgerSearch, setLedgerSearch] = useState("");
   const [ledgerStatus, setLedgerStatus] = useState("all");
+  const query = ledgerSearch.trim().toLowerCase();
   const ledgerRows = displayCredits.filter((credit) => {
-    const q = ledgerSearch.trim().toLowerCase();
-    const matchesSearch = !q
-      || credit.receipt.toLowerCase().includes(q)
-      || credit.beneficiary.toLowerCase().includes(q)
-      || (credit.beneficiaryId ?? "").toLowerCase().includes(q)
-      || credit.material.toLowerCase().includes(q)
-      || credit.slip.toLowerCase().includes(q);
+    const matchesSearch = !query
+      || credit.receipt.toLowerCase().includes(query)
+      || credit.beneficiary.toLowerCase().includes(query)
+      || (credit.beneficiaryId ?? "").toLowerCase().includes(query)
+      || credit.material.toLowerCase().includes(query)
+      || credit.slip.toLowerCase().includes(query);
     const matchesStatus = ledgerStatus === "all" || credit.status === ledgerStatus;
     return matchesSearch && matchesStatus;
   });
   const ledgerCharged = ledgerRows.reduce((sum, credit) => sum + credit.amount, 0);
   const ledgerRemaining = ledgerRows.reduce((sum, credit) => sum + credit.remaining, 0);
   const ledgerDeducted = ledgerRows.reduce((sum, credit) => sum + (credit.amount - credit.remaining), 0);
-
-
-  const printReceipt = () => {
-    const node = document.getElementById("credit-receipt-print");
-    if (!node) return;
-    const win = window.open("", "_blank", "width=720,height=900");
-    if (!win) return;
-    win.document.write(`<!doctype html><html><head><title>Receipt ${view?.receipt}</title>
-      <style>
-        body{font-family:ui-sans-serif,system-ui,sans-serif;padding:24px;color:#0f172a}
-        h1{margin:0 0 4px;font-size:18px}
-        .muted{color:#64748b;font-size:12px}
-        table{width:100%;border-collapse:collapse;margin-top:12px}
-        th,td{border:1px solid #e2e8f0;padding:8px;font-size:13px;text-align:left}
-        .right{text-align:right}
-        .totals{margin-top:12px;display:flex;justify-content:space-between;font-weight:600}
-        .sig{margin-top:48px;display:flex;justify-content:space-between;font-size:12px}
-        .sig div{border-top:1px solid #94a3b8;padding-top:6px;width:45%;text-align:center}
-      </style></head><body>${node.innerHTML}</body></html>`);
-    win.document.close();
-    win.focus();
-    win.print();
-  };
 
   const printLedger = () => {
     const node = document.getElementById("credit-ledger-print");
@@ -3642,6 +4103,140 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
   };
 
   return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2 text-emerald-700">
+            <CreditCard className="h-5 w-5" />Full Credit Ledger
+          </DialogTitle>
+          <DialogDescription>
+            Complete ledger of beneficiary credit releases and remaining balances.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4" id="credit-ledger-print">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="rounded-md border bg-slate-50 p-3">
+              <div className="text-xs text-muted-foreground">Total Charged</div>
+              <div className="text-lg font-semibold">₱{ledgerCharged.toLocaleString()}.00</div>
+            </div>
+            <div className="rounded-md border bg-emerald-50 p-3">
+              <div className="text-xs text-muted-foreground">Total Deducted</div>
+              <div className="text-lg font-semibold text-emerald-700">₱{ledgerDeducted.toLocaleString()}.00</div>
+            </div>
+            <div className="rounded-md border bg-amber-50 p-3">
+              <div className="text-xs text-muted-foreground">Remaining Balance</div>
+              <div className="text-lg font-semibold text-amber-700">₱{ledgerRemaining.toLocaleString()}.00</div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+            <div className="relative min-w-0 flex-1 sm:min-w-[240px]">
+              <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
+              <Input
+                value={ledgerSearch}
+                onChange={(event) => setLedgerSearch(event.target.value)}
+                placeholder="Search receipt, beneficiary, material..."
+                className="h-9 pl-8"
+              />
+            </div>
+            <Select value={ledgerStatus} onValueChange={setLedgerStatus}>
+              <SelectTrigger className="h-9 w-full sm:w-48"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Status</SelectItem>
+                <SelectItem value="Pending">Pending</SelectItem>
+                <SelectItem value="Partially Deducted">Partially Deducted</SelectItem>
+                <SelectItem value="Fully Deducted">Fully Deducted</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Receipt No.</TableHead>
+                <TableHead>Date</TableHead>
+                <TableHead>Beneficiary</TableHead>
+                <TableHead>Beneficiary ID</TableHead>
+                <TableHead>Material</TableHead>
+                <TableHead className="text-right">Qty</TableHead>
+                <TableHead className="text-right">Unit Cost</TableHead>
+                <TableHead className="text-right">Charged</TableHead>
+                <TableHead className="text-right">Deducted</TableHead>
+                <TableHead className="text-right">Remaining</TableHead>
+                <TableHead>Status</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {ledgerRows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={11} className="text-center text-muted-foreground py-6">No credit ledger records match the selected filters.</TableCell>
+                </TableRow>
+              ) : ledgerRows.map((credit) => (
+                <TableRow key={`${credit.creditNo ?? credit.receipt}-${credit.dbId ?? ""}`}>
+                  <TableCell className="font-medium">{credit.receipt}</TableCell>
+                  <TableCell>{credit.date}</TableCell>
+                  <TableCell>{credit.beneficiary}</TableCell>
+                  <TableCell>{credit.beneficiaryId}</TableCell>
+                  <TableCell>{credit.material}</TableCell>
+                  <TableCell className="text-right">{credit.qty} {credit.unit}</TableCell>
+                  <TableCell className="text-right">₱{credit.unitCost.toFixed(2)}</TableCell>
+                  <TableCell className="text-right">₱{credit.amount.toLocaleString()}.00</TableCell>
+                  <TableCell className="text-right">₱{(credit.amount - credit.remaining).toLocaleString()}.00</TableCell>
+                  <TableCell className="text-right">₱{credit.remaining.toLocaleString()}.00</TableCell>
+                  <TableCell>
+                    <Badge className={
+                      credit.status === "Fully Deducted" ? "bg-emerald-100 text-emerald-800"
+                      : "bg-amber-100 text-amber-800"
+                    }>{credit.status}</Badge>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
+          <Button variant="outline" onClick={exportLedgerCsv}>Export CSV</Button>
+          <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={printLedger}>Print Ledger</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function CreditTransactions({ credits, setCredits, salesReceipts, user }: { credits: CreditRow[]; setCredits: React.Dispatch<React.SetStateAction<CreditRow[]>>; salesReceipts: SalesReceipt[]; user: User }) {
+  const displayCredits = normalizeCreditTransactionRows(credits, beneficiaryAccountId);
+  const total = displayCredits.reduce((s, c) => s + c.remaining, 0);
+  const receiptDisplayRows = buildCreditReceiptRows(displayCredits, salesReceipts, formatDateTime);
+  const [view, setView] = useState<CreditTransactionDisplayRecord | null>(null);
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+
+
+  const printReceipt = () => {
+    const node = document.getElementById("credit-receipt-print");
+    if (!node) return;
+    const win = window.open("", "_blank", "width=720,height=900");
+    if (!win) return;
+    win.document.write(`<!doctype html><html><head><title>Receipt ${view?.receipt}</title>
+      <style>
+        body{font-family:ui-sans-serif,system-ui,sans-serif;padding:24px;color:#0f172a}
+        h1{margin:0 0 4px;font-size:18px}
+        .muted{color:#64748b;font-size:12px}
+        table{width:100%;border-collapse:collapse;margin-top:12px}
+        th,td{border:1px solid #e2e8f0;padding:8px;font-size:13px;text-align:left}
+        .right{text-align:right}
+        .totals{margin-top:12px;display:flex;justify-content:space-between;font-weight:600}
+        .sig{margin-top:48px;display:flex;justify-content:space-between;font-size:12px}
+        .sig div{border-top:1px solid #94a3b8;padding-top:6px;width:45%;text-align:center}
+      </style></head><body>${node.innerHTML}</body></html>`);
+    win.document.close();
+    win.focus();
+    win.print();
+  };
+
+  return (
     <div className="space-y-4">
       <div>
         <h1 className="flex items-center gap-2"><CreditCard className="h-6 w-6 text-emerald-700" />Credit Transactions</h1>
@@ -3649,168 +4244,87 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
       </div>
 
       <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base">Credit Transactions</CardTitle>
-          <CardDescription>Credit balances are handled during payroll preparation by Payroll Personnel.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Receipt No.</TableHead>
-                <TableHead>Beneficiary Name</TableHead><TableHead>Material Released</TableHead>
-                <TableHead>Amount Charged (₱)</TableHead><TableHead>Deduction Status</TableHead>
-                <TableHead>Remaining Balance (₱)</TableHead>
-                <TableHead>Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {receiptDisplayRows.map((c, i) => (
-                <TableRow key={`${c.receipt}-${i}`}>
-                  <TableCell className="font-medium">{c.receipt}</TableCell>
-                  <TableCell>
-                    <div className="font-medium">{c.beneficiary}</div>
-                    <div className="text-xs text-muted-foreground">{c.beneficiaryId}</div>
-                  </TableCell>
-                  <TableCell>
-                    {c.items?.length ? (
-                      <div className="space-y-1">{c.items.map((line, index) => <div key={`${line.inventory_item_id}-${index}`}>{line.item_name} <span className="text-muted-foreground">× {line.quantity} {line.unit}</span></div>)}</div>
-                    ) : c.material}
-                  </TableCell>
-                  <TableCell>{c.amount.toLocaleString()}.00</TableCell>
-                  <TableCell>
-                    <Badge className={
-                      c.status === "Partially Deducted" ? "bg-amber-100 text-amber-800"
-                      : c.status === "Pending" ? "bg-amber-100 text-amber-800"
-                      : "bg-emerald-100 text-emerald-800"
-                    }>{c.status}</Badge>
-                  </TableCell>
-                  <TableCell>{c.remaining.toLocaleString()}.00</TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-1">
-                    <button
-                      title="View Receipt"
-                      className="p-1.5 rounded bg-sky-100 text-sky-700 hover:bg-sky-200"
-                      onClick={() => setView(c)}
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                    </button>
-                    </div>
-                  </TableCell>
+        <CardContent className="p-4">
+          <div className="overflow-x-auto">
+            <Table className="w-full table-fixed min-w-[1050px]">
+              <colgroup>
+                <col style={{ width: "21%" }} />
+                <col style={{ width: "21%" }} />
+                <col style={{ width: "10%" }} />
+                <col style={{ width: "13%" }} />
+                <col style={{ width: "16%" }} />
+                <col style={{ width: "13%" }} />
+                <col style={{ width: "6%" }} />
+              </colgroup>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="whitespace-normal px-3 py-3">Receipt No.</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3">Beneficiary Name</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-center">Items</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-right">Amount Charged</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-center">Deduction Status</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-right">Remaining Balance</TableHead>
+                  <TableHead className="whitespace-normal px-3 py-3 text-center">Actions</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          <div className="flex items-center justify-between mt-4 pt-4 border-t">
-            <strong>Total Outstanding Balance</strong>
-            <strong className="text-emerald-700">₱ {total.toLocaleString()}.00</strong>
+              </TableHeader>
+              <TableBody>
+                {receiptDisplayRows.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={7} className="whitespace-normal px-3 py-6 text-center text-muted-foreground">
+                      No credit transactions found.
+                    </TableCell>
+                  </TableRow>
+                ) : receiptDisplayRows.map((c, i) => {
+                  const itemCount = getSalesTransactionItemCount(c);
+                  return (
+                    <TableRow key={`${c.receipt}-${i}`}>
+                      <TableCell className="whitespace-normal break-words px-3 py-3 font-medium text-xs sm:text-sm">{c.receipt}</TableCell>
+                      <TableCell className="whitespace-normal break-words px-3 py-3">
+                        <div className="font-medium">{c.beneficiary}</div>
+                        <div className="text-xs leading-tight text-muted-foreground">{c.beneficiaryId}</div>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap px-3 py-3 text-center">{itemCount} {itemCount === 1 ? "item" : "items"}</TableCell>
+                      <TableCell className="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">{money(c.amount)}</TableCell>
+                      <TableCell className="px-3 py-3 text-center">
+                        <Badge className={
+                          c.status === "Partially Deducted" ? "bg-amber-100 text-amber-800"
+                          : c.status === "Pending" ? "bg-amber-100 text-amber-800"
+                          : "bg-emerald-100 text-emerald-800"
+                        }>{c.status}</Badge>
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap px-3 py-3 text-right font-medium tabular-nums">{money(c.remaining)}</TableCell>
+                      <TableCell className="px-3 py-3 text-center">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 border border-sky-100 bg-sky-50 text-sky-700 hover:bg-sky-100 hover:text-sky-800 focus-visible:ring-2 focus-visible:ring-sky-500"
+                          aria-label={`View credit receipt ${c.receipt}`}
+                          title="View Receipt"
+                          onClick={() => setView(c)}
+                        >
+                          <Eye className="h-4 w-4" />
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
           </div>
-          <div className="flex flex-col gap-2 mt-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
-            <Button variant="link" className="text-emerald-700" onClick={() => setLedgerOpen(true)}>View full credit ledger →</Button>
+          <div className="mt-2 border-t border-slate-200 pt-3">
+            <div className="flex items-center justify-between">
+              <strong>Total Outstanding Balance</strong>
+              <strong className="text-emerald-700">₱ {total.toLocaleString()}.00</strong>
+            </div>
+            <div className="mt-1 flex justify-end">
+              <Button variant="link" className="h-auto px-0 py-1 text-emerald-700" onClick={() => setLedgerOpen(true)}>View full credit ledger →</Button>
+            </div>
           </div>
         </CardContent>
       </Card>
 
-      <Dialog open={ledgerOpen} onOpenChange={setLedgerOpen}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-emerald-700">
-              <CreditCard className="h-5 w-5" />Full Credit Ledger
-            </DialogTitle>
-            <DialogDescription>
-              Complete ledger of beneficiary credit releases and remaining balances.
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-4" id="credit-ledger-print">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="rounded-md border bg-slate-50 p-3">
-                <div className="text-xs text-muted-foreground">Total Charged</div>
-                <div className="text-lg font-semibold">₱{ledgerCharged.toLocaleString()}.00</div>
-              </div>
-              <div className="rounded-md border bg-emerald-50 p-3">
-                <div className="text-xs text-muted-foreground">Total Deducted</div>
-                <div className="text-lg font-semibold text-emerald-700">₱{ledgerDeducted.toLocaleString()}.00</div>
-              </div>
-              <div className="rounded-md border bg-amber-50 p-3">
-                <div className="text-xs text-muted-foreground">Remaining Balance</div>
-                <div className="text-lg font-semibold text-amber-700">₱{ledgerRemaining.toLocaleString()}.00</div>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-              <div className="relative min-w-0 flex-1 sm:min-w-[240px]">
-                <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-                <Input
-                  value={ledgerSearch}
-                  onChange={(event) => setLedgerSearch(event.target.value)}
-                  placeholder="Search receipt, beneficiary, material..."
-                  className="h-9 pl-8"
-                />
-              </div>
-              <Select value={ledgerStatus} onValueChange={setLedgerStatus}>
-                <SelectTrigger className="h-9 w-full sm:w-48"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Status</SelectItem>
-                  <SelectItem value="Pending">Pending</SelectItem>
-                  <SelectItem value="Partially Deducted">Partially Deducted</SelectItem>
-                  <SelectItem value="Fully Deducted">Fully Deducted</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Receipt No.</TableHead>
-                  <TableHead>Date</TableHead>
-                  <TableHead>Beneficiary</TableHead>
-                  <TableHead>Beneficiary ID</TableHead>
-                  <TableHead>Material</TableHead>
-                  <TableHead className="text-right">Qty</TableHead>
-                  <TableHead className="text-right">Unit Cost</TableHead>
-                  <TableHead className="text-right">Charged</TableHead>
-                  <TableHead className="text-right">Deducted</TableHead>
-                  <TableHead className="text-right">Remaining</TableHead>
-                  <TableHead>Status</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {ledgerRows.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={11} className="text-center text-muted-foreground py-6">No credit ledger records match the selected filters.</TableCell>
-                  </TableRow>
-                ) : ledgerRows.map((credit) => (
-                  <TableRow key={`${credit.creditNo ?? credit.receipt}-${credit.dbId ?? ""}`}>
-                    <TableCell className="font-medium">{credit.receipt}</TableCell>
-                    <TableCell>{credit.date}</TableCell>
-                    <TableCell>{credit.beneficiary}</TableCell>
-                    <TableCell>{credit.beneficiaryId}</TableCell>
-                    <TableCell>{credit.material}</TableCell>
-                    <TableCell className="text-right">{credit.qty} {credit.unit}</TableCell>
-                    <TableCell className="text-right">₱{credit.unitCost.toFixed(2)}</TableCell>
-                    <TableCell className="text-right">₱{credit.amount.toLocaleString()}.00</TableCell>
-                    <TableCell className="text-right">₱{(credit.amount - credit.remaining).toLocaleString()}.00</TableCell>
-                    <TableCell className="text-right">₱{credit.remaining.toLocaleString()}.00</TableCell>
-                    <TableCell>
-                      <Badge className={
-                        credit.status === "Fully Deducted" ? "bg-emerald-100 text-emerald-800"
-                        : "bg-amber-100 text-amber-800"
-                      }>{credit.status}</Badge>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
-
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setLedgerOpen(false)}>Close</Button>
-            <Button variant="outline" onClick={exportLedgerCsv}>Export CSV</Button>
-            <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={printLedger}>Print Ledger</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <CreditLedgerDialog credits={credits} open={ledgerOpen} onOpenChange={setLedgerOpen} />
 
       <Dialog open={!!view} onOpenChange={(o) => !o && setView(null)}>
         <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
@@ -3930,6 +4444,9 @@ interface StockHistoryRow {
   paymentMethod?: "Cash" | "Beneficiary Credit" | string;
   previousBalance?: number;
   updatedBalance?: number;
+  balanceSnapshotsReliable?: boolean;
+  quantityRecorded?: boolean;
+  responsibleStaff?: string;
   items?: SalesReceiptItem[];
 }
 
@@ -3955,13 +4472,27 @@ function formatDateTime(value: string) {
 
 const TXN_TYPES = ["Stock In", "Direct Release", "Credit Issued"];
 
+const stockMovementBadgeClasses: Record<StockMovementTone, string> = {
+  emerald: "border-emerald-200 bg-emerald-50 text-emerald-800",
+  blue: "border-blue-200 bg-blue-50 text-blue-800",
+  amber: "border-amber-200 bg-amber-50 text-amber-800",
+  red: "border-red-200 bg-red-50 text-red-800",
+  purple: "border-purple-200 bg-purple-50 text-purple-800",
+  teal: "border-teal-200 bg-teal-50 text-teal-800",
+  slate: "border-slate-200 bg-slate-50 text-slate-700",
+};
+
 function StockHistory({ history }: { history: StockHistoryRow[] }) {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [type, setType] = useState("all");
   const [material, setMaterial] = useState("all");
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [viewing, setViewing] = useState<StockHistoryRow | null>(null);
 
   const materialOptions = Array.from(new Set(history.map((r) => r.material))).sort();
+  const movementTypeOptions = Array.from(new Set([...TXN_TYPES, ...history.map((row) => row.type).filter(Boolean)]));
 
   const filtered = history.filter((r) => {
     const d = parseHistoryDate(r.date);
@@ -3969,8 +4500,28 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
     if (to && d > new Date(to + "T23:59:59")) return false;
     if (type !== "all" && r.type !== type) return false;
     if (material !== "all" && r.material !== material) return false;
-    return true;
+    return matchesStockHistorySearch(r, search);
   });
+  const pageSize = 10;
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = Math.min(page, pageCount);
+  const pageRows = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const firstVisibleRow = filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const lastVisibleRow = Math.min(currentPage * pageSize, filtered.length);
+  const pageNumbers = Array.from(new Set([1, currentPage - 1, currentPage, currentPage + 1, pageCount]))
+    .filter((pageNumber) => pageNumber >= 1 && pageNumber <= pageCount)
+    .sort((left, right) => left - right);
+  const viewingMovement = viewing ? getStockMovementDisplay(viewing.type, viewing.paymentMethod ?? "") : null;
+  const hasReliableBalanceSnapshots = Boolean(
+    viewing?.balanceSnapshotsReliable
+    && viewing.previousBalance !== undefined
+    && viewing.updatedBalance !== undefined,
+  );
+
+  const updateFilter = (setter: (value: string) => void, value: string) => {
+    setter(value);
+    setPage(1);
+  };
 
   return (
     <div className="space-y-4">
@@ -3981,89 +4532,248 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
 
       <Card>
         <CardContent className="p-4 space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-            <DateInput value={from} onChange={(e) => setFrom(e.target.value)} className="w-full sm:w-44" />
+          <div className="flex flex-col gap-2 lg:flex-row lg:flex-wrap lg:items-center">
+            <DateInput value={from} onChange={(e) => updateFilter(setFrom, e.target.value)} className="w-full sm:w-44" />
             <span className="self-center text-muted-foreground">—</span>
-            <DateInput value={to} onChange={(e) => setTo(e.target.value)} className="w-full sm:w-44" />
-            <Select value={type} onValueChange={setType}>
+            <DateInput value={to} onChange={(e) => updateFilter(setTo, e.target.value)} className="w-full sm:w-44" />
+            <Select value={type} onValueChange={(value) => updateFilter(setType, value)}>
               <SelectTrigger className="h-9 w-full sm:w-52"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All Payment Methods / Movements</SelectItem>
-                {TXN_TYPES.map((t) => <SelectItem key={t} value={t}>{transactionTypeLabel(t)}</SelectItem>)}
+                <SelectItem value="all">All Movement Types</SelectItem>
+                {movementTypeOptions.map((movementType) => (
+                  <SelectItem key={movementType} value={movementType}>
+                    {getStockMovementDisplay(movementType, inferPaymentMethod(movementType, "")).label}
+                  </SelectItem>
+                ))}
               </SelectContent>
             </Select>
-            <Select value={material} onValueChange={setMaterial}>
+            <Select value={material} onValueChange={(value) => updateFilter(setMaterial, value)}>
               <SelectTrigger className="h-9 w-full sm:w-56"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Materials</SelectItem>
                 {materialOptions.map((m) => <SelectItem key={m} value={m}>{m}</SelectItem>)}
               </SelectContent>
             </Select>
+            <div className="relative w-full sm:w-60 lg:flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(event) => updateFilter(setSearch, event.target.value)}
+                placeholder="Search stock history..."
+                aria-label="Search stock history"
+                className="h-9 pl-9"
+              />
+            </div>
           </div>
 
-          <Table>
+          <Table className="w-full table-fixed min-w-[1100px]">
+            <colgroup>
+              <col style={{ width: "21%" }} />
+              <col style={{ width: "21%" }} />
+              <col style={{ width: "15%" }} />
+              <col style={{ width: "13%" }} />
+              <col style={{ width: "24%" }} />
+              <col style={{ width: "6%" }} />
+            </colgroup>
             <TableHeader>
               <TableRow>
-                <TableHead>Transaction ID</TableHead><TableHead>Date & Time</TableHead><TableHead>Material</TableHead>
-                <TableHead>Payment Method</TableHead><TableHead className="text-right">Qty Added</TableHead>
-                <TableHead className="text-right">Qty Deducted</TableHead>
-                <TableHead className="text-right">Previous Balance</TableHead>
-                <TableHead className="text-right">Updated Balance</TableHead>
-                <TableHead>Reason / Details</TableHead><TableHead>Bookkeeper Account</TableHead>
-                <TableHead>Reference No.</TableHead>
+                <TableHead className="whitespace-normal px-3 py-3">Date &amp; Time</TableHead>
+                <TableHead className="whitespace-normal px-3 py-3">Material</TableHead>
+                <TableHead className="whitespace-normal px-3 py-3">Movement</TableHead>
+                <TableHead className="whitespace-normal py-3 pl-3 pr-5 text-right">Quantity Change</TableHead>
+                <TableHead className="whitespace-normal py-3 pl-5 pr-3">Reference No.</TableHead>
+                <TableHead className="whitespace-normal px-3 py-3 text-center">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {filtered.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={11} className="text-center text-muted-foreground py-6">
+                  <TableCell colSpan={6} className="whitespace-normal px-3 py-6 text-center text-muted-foreground">
                     No inventory transactions found for the selected filters.
                   </TableCell>
                 </TableRow>
-              ) : filtered.map((r, i) => (
-                <TableRow key={i}>
-                  <TableCell className="font-medium">{transactionId(r)}</TableCell>
-                  <TableCell className="text-xs">{r.date}</TableCell>
-                  <TableCell>{r.material}</TableCell>
-                  <TableCell>
-                    <Badge className={
-                      r.type === "Stock In" ? "bg-emerald-100 text-emerald-800"
-                      : r.type === "Direct Release" ? "bg-blue-100 text-blue-800"
-                      : r.type === "Credit Issued" ? "bg-amber-100 text-amber-800"
-                      : r.type === "Borrowed Material" ? "bg-purple-100 text-purple-800"
-                      : r.type === "Adjustment" ? "bg-slate-100 text-slate-700"
-                      : r.type === "Stock Out — Expired" ? "bg-red-100 text-red-800"
-                      : r.type === "Returned Material" ? "bg-teal-100 text-teal-800"
-                      : "bg-slate-100 text-slate-800"
-                    }>{historyDisplayLabel(r)}</Badge>
-                  </TableCell>
-                  <TableCell className="text-right text-emerald-700">{quantityAdded(r) ? `${quantityAdded(r)} ${r.unit}` : "-"}</TableCell>
-                  <TableCell className="text-right text-red-600">{quantityDeducted(r) ? `${quantityDeducted(r)} ${r.unit}` : "-"}</TableCell>
-                  <TableCell className="text-right">{typeof r.previousBalance === "number" ? `${r.previousBalance} ${r.unit}` : "-"}</TableCell>
-                  <TableCell className="text-right">{typeof r.updatedBalance === "number" ? `${r.updatedBalance} ${r.unit}` : "-"}</TableCell>
-                  <TableCell>{r.reason}</TableCell>
-                  <TableCell>{r.account}</TableCell>
-                  <TableCell>{r.ref}</TableCell>
-                </TableRow>
-              ))}
+              ) : pageRows.map((row, index) => {
+                const movement = getStockMovementDisplay(row.type, row.paymentMethod ?? "");
+                const isQuantityRecorded = row.quantityRecorded !== false;
+                return (
+                  <TableRow key={`${row.ref || `${row.date}-${row.material}`}-${index}`}>
+                    <TableCell className="whitespace-normal px-3 py-3 text-xs sm:text-sm">{row.date || "Not recorded"}</TableCell>
+                    <TableCell className="min-w-0 whitespace-normal break-words px-3 py-3 font-medium">{row.material || "Not recorded"}</TableCell>
+                    <TableCell className="whitespace-normal px-3 py-3">
+                      <Badge className={stockMovementBadgeClasses[movement.tone]}>{movement.label}</Badge>
+                    </TableCell>
+                    <TableCell className={`py-3 pl-3 pr-5 text-right font-medium tabular-nums ${row.qty > 0 ? "text-emerald-700" : row.qty < 0 ? "text-red-600" : "text-foreground"}`}>
+                      {formatStockQuantityChange(row.qty, row.unit, isQuantityRecorded)}
+                    </TableCell>
+                    <TableCell className="min-w-0 py-3 pl-5 pr-3">
+                      <span className="block truncate" title={row.ref || "Reference not recorded"}>{row.ref || "Not recorded"}</span>
+                    </TableCell>
+                    <TableCell className="px-3 py-3 text-center">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="icon"
+                        onClick={() => setViewing(row)}
+                        aria-label={`View details for ${row.ref || row.material}`}
+                        title="View movement details"
+                        className="h-8 w-8 border-sky-200 bg-sky-50 text-sky-700 hover:border-sky-300 hover:bg-sky-100 hover:text-sky-800 focus-visible:ring-sky-500"
+                      >
+                        <Eye className="h-4 w-4" />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
 
           <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-sm text-muted-foreground">Showing 1 to {filtered.length} of {filtered.length} records</span>
-            <div className="flex gap-1">
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronLeft className="h-4 w-4" /></Button>
-              <Button size="sm" className="h-8 w-8 p-0 bg-emerald-600 hover:bg-emerald-700">1</Button>
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronRight className="h-4 w-4" /></Button>
+            <span className="text-sm text-muted-foreground">Showing {firstVisibleRow} to {lastVisibleRow} of {filtered.length} records</span>
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 w-8 p-0"
+                disabled={currentPage <= 1}
+                onClick={() => setPage((currentPage) => Math.max(1, currentPage - 1))}
+                aria-label="Previous page"
+              ><ChevronLeft className="h-4 w-4" /></Button>
+              {pageNumbers.map((pageNumber, index) => (
+                <React.Fragment key={pageNumber}>
+                  {index > 0 && pageNumber - pageNumbers[index - 1] > 1 && (
+                    <span className="px-1 text-sm text-muted-foreground" aria-hidden="true">…</span>
+                  )}
+                  <Button
+                    type="button"
+                    variant={pageNumber === currentPage ? "default" : "outline"}
+                    size="sm"
+                    className={pageNumber === currentPage ? "h-8 min-w-8 bg-emerald-600 px-2 hover:bg-emerald-700" : "h-8 min-w-8 px-2"}
+                    onClick={() => setPage(pageNumber)}
+                    aria-label={`Page ${pageNumber}`}
+                    aria-current={pageNumber === currentPage ? "page" : undefined}
+                  >{pageNumber}</Button>
+                </React.Fragment>
+              ))}
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 w-8 p-0"
+                disabled={currentPage >= pageCount}
+                onClick={() => setPage((currentPage) => Math.min(pageCount, currentPage + 1))}
+                aria-label="Next page"
+              ><ChevronRight className="h-4 w-4" /></Button>
             </div>
           </div>
         </CardContent>
       </Card>
+
+      <Dialog open={!!viewing} onOpenChange={(open) => !open && setViewing(null)}>
+        <DialogContent className="!flex max-h-[calc(100dvh-1rem)] w-[calc(100vw-1rem)] !max-w-[min(760px,calc(100vw-1rem))] flex-col gap-0 overflow-hidden p-0">
+          {viewing && viewingMovement && (
+            <>
+              <DialogHeader className="shrink-0 border-b border-slate-200 px-5 pb-4 pt-5 pr-16 text-left sm:px-6 sm:pb-5 sm:pt-6 sm:pr-20">
+                <div className="flex flex-wrap items-start gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                    <Package className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <DialogTitle className="text-lg font-semibold text-slate-900">Stock Movement Details</DialogTitle>
+                    <DialogDescription className="mt-1 break-all text-sm text-slate-500">
+                      Reference No. {viewing.ref || "Not recorded"}
+                    </DialogDescription>
+                  </div>
+                  <Badge className={`mt-0.5 max-w-full whitespace-normal ${stockMovementBadgeClasses[viewingMovement.tone]}`}>
+                    {viewingMovement.label}
+                  </Badge>
+                </div>
+              </DialogHeader>
+
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-5 sm:px-6">
+                <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+                  <h3 className="mb-3 text-sm font-semibold text-emerald-900">Movement Information</h3>
+                  <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
+                    <StockHistoryDetailField label="Material Name" value={viewing.material || "Not recorded"} emphasized />
+                    <StockHistoryDetailField label="Date & Time" value={viewing.date || "Not recorded"} />
+                    <StockHistoryDetailField label="Movement Type" value={viewingMovement.label} />
+                    <StockHistoryDetailField
+                      label="Quantity Change"
+                      value={formatStockQuantityChange(viewing.qty, "", viewing.quantityRecorded !== false)}
+                      emphasized
+                    />
+                    <StockHistoryDetailField label="Unit" value={viewing.unit || "Not recorded"} />
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-slate-200 bg-white p-4">
+                  <h3 className="mb-1 text-sm font-semibold text-slate-900">Stock Balance Details</h3>
+                  {!hasReliableBalanceSnapshots && (
+                    <p className="mb-3 text-xs leading-relaxed text-muted-foreground">
+                      Verified transaction-time balance snapshots are not recorded in the available stock history source.
+                    </p>
+                  )}
+                  <div className="grid gap-3 sm:grid-cols-3">
+                    <StockHistoryDetailField
+                      label="Previous Balance"
+                      value={hasReliableBalanceSnapshots ? `${viewing.previousBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim() : "Not recorded"}
+                    />
+                    <StockHistoryDetailField
+                      label="Quantity Change"
+                      value={formatStockQuantityChange(viewing.qty, "", viewing.quantityRecorded !== false)}
+                    />
+                    <StockHistoryDetailField
+                      label="Updated Balance"
+                      value={hasReliableBalanceSnapshots ? `${viewing.updatedBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim() : "Not recorded"}
+                    />
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                  <h3 className="mb-3 text-sm font-semibold text-slate-900">Transaction Details</h3>
+                  <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
+                    <StockHistoryDetailField label="Transaction ID / Reference No." value={viewing.ref || "Not recorded"} />
+                    {["Direct Release", "Credit Issued", "Sale"].includes(viewing.type) && viewing.paymentMethod && (
+                      <StockHistoryDetailField label="Payment Method" value={viewing.paymentMethod} />
+                    )}
+                    {viewing.beneficiary && (
+                      <StockHistoryDetailField label="Beneficiary / Customer" value={viewing.beneficiary} />
+                    )}
+                    <StockHistoryDetailField label="Reason / Details" value={viewing.reason || "Not recorded"} />
+                    {viewing.responsibleStaff && (
+                      <StockHistoryDetailField label="Responsible Staff / Bookkeeper" value={viewing.responsibleStaff} />
+                    )}
+                  </div>
+                </section>
+              </div>
+
+              <DialogFooter className="shrink-0 border-t border-slate-200 px-5 py-4 sm:px-6">
+                <Button type="button" variant="outline" onClick={() => setViewing(null)}>Close</Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
-function RestockRequests({ user, items, setItems, requests, setRequests, suggestedItemId, onSuggestionHandled, openRequestId, onNotificationRequestOpened }: {
+function StockHistoryDetailField({ label, value, emphasized = false }: {
+  label: string;
+  value: React.ReactNode;
+  emphasized?: boolean;
+}) {
+  return (
+    <div className="min-w-0 rounded-lg border border-slate-200/80 bg-white/80 px-3 py-2.5">
+      <div className="text-xs font-medium text-slate-500">{label}</div>
+      <div className={`mt-1 break-words text-sm ${emphasized ? "font-semibold text-slate-900" : "font-medium text-slate-800"}`}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
+function RestockRequests({ user, items, setItems, requests, setRequests, suggestedItemId, onSuggestionHandled, openRequestId, onNotificationRequestOpened, onConfirmDelivery, selectedTab, onTabChange }: {
   user: User;
   items: InventoryItem[];
   setItems: React.Dispatch<React.SetStateAction<InventoryItem[]>>;
@@ -4073,10 +4783,12 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
   onSuggestionHandled?: () => void;
   openRequestId?: number | null;
   onNotificationRequestOpened?: () => void;
+  onConfirmDelivery: (requestId: string) => void;
+  selectedTab: RestockManagementTab;
+  onTabChange: (tab: RestockManagementTab) => void;
 }) {
   const [openCreate, setOpenCreate] = useState(false);
   const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
   const [viewing, setViewing] = useState<RestockRequest | null>(null);
   const [editing, setEditing] = useState<RestockRequest | null>(null);
   const [cancelling, setCancelling] = useState<RestockRequest | null>(null);
@@ -4105,14 +4817,6 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
     setOpenCreate(true);
   }, [suggestedItemId, items, requests, onSuggestionHandled]);
 
-  const activeRequests = requests.filter((request) => request.status === "Pending");
-  const filtered = activeRequests.filter((r) => {
-    const q = search.toLowerCase();
-    const matchSearch = !q || r.id.toLowerCase().includes(q) || r.material.toLowerCase().includes(q);
-    const matchStatus = statusFilter === "all" || r.status.toLowerCase() === statusFilter;
-    return matchSearch && matchStatus;
-  });
-
   const getStatusClass = (status: string) => {
     switch (status) {
       case "Pending": return "bg-amber-100 text-amber-800";
@@ -4123,6 +4827,100 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
       case "Completed": return "bg-sky-100 text-sky-800";
       default: return "bg-slate-100 text-slate-800";
     }
+  };
+
+  const renderActiveRequestTable = (tab: "pending-approval" | "awaiting-delivery") => {
+    const tabRequests = getRestockRequestsForManagementTab(requests, tab);
+    const normalizedSearch = search.trim().toLowerCase();
+    const filtered = tabRequests.filter((request) => !normalizedSearch
+      || request.id.toLowerCase().includes(normalizedSearch)
+      || request.material.toLowerCase().includes(normalizedSearch));
+
+    return (
+      <Card>
+        <CardContent className="space-y-3 p-4">
+          <div className="relative min-w-0">
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+            <Input aria-label="Search restock requests" placeholder="Search restock requests..." className="h-9 pl-8" value={search} onChange={(event) => setSearch(event.target.value)} />
+          </div>
+
+          <Table className="table-fixed min-w-[852px]">
+            <colgroup>
+              <col className="w-[280px]" />
+              <col className="w-[150px]" />
+              <col className="w-[100px]" />
+              <col className="w-[100px]" />
+              <col className="w-[110px]" />
+              <col className="w-[112px]" />
+            </colgroup>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="px-3">Requested Material</TableHead>
+                <TableHead className="px-3">Date</TableHead>
+                <TableHead className="px-3 text-right">Initial Stock</TableHead>
+                <TableHead className="px-3 text-right">Requested Quantity</TableHead>
+                <TableHead className="align-middle px-3 text-center">Status</TableHead>
+                <TableHead className="align-middle px-2 text-center">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filtered.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} className="text-center text-muted-foreground">
+                    No requests match the current search.
+                  </TableCell>
+                </TableRow>
+              ) : (
+                filtered.map((request) => (
+                  <TableRow key={request.id}>
+                    <TableCell className="whitespace-normal px-3 py-2">
+                      <div className="break-words font-medium text-slate-900">{request.material}</div>
+                      <div className="break-all text-xs text-muted-foreground">{request.id}</div>
+                    </TableCell>
+                    <TableCell className="px-3 py-2 text-sm">{request.dateRequested}</TableCell>
+                    <TableCell className="px-3 py-2 text-right tabular-nums">{request.currentAtRequest ?? "N/A"}</TableCell>
+                    <TableCell className="px-3 py-2 text-right font-medium tabular-nums">{request.requested}</TableCell>
+                    <TableCell className="align-middle px-3 py-2 text-center">
+                      <Badge className={getStatusClass(request.status)}>{getRestockStatusDisplayLabel(request.status)}</Badge>
+                    </TableCell>
+                    <TableCell className="align-middle px-2 py-2 text-center">
+                      <div className="inline-flex items-center justify-center gap-1 whitespace-nowrap">
+                        <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-sky-100 text-sky-700 hover:bg-sky-200" title="View" aria-label={`View ${request.id}`} onClick={() => setViewing(request)}>
+                          <Eye className="h-3.5 w-3.5" />
+                        </button>
+                        {request.status === "Pending" && (
+                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-emerald-100 text-emerald-700 hover:bg-emerald-200" title="Edit pending request" aria-label={`Edit ${request.id}`} onClick={() => setEditing(request)}>
+                            <Edit className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {request.status === "Approved" ? (
+                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-emerald-100 text-emerald-700 hover:bg-emerald-200" title="Confirm Delivery" aria-label={`Confirm Delivery ${request.id}`} onClick={() => onConfirmDelivery(request.id)}>
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          </button>
+                        ) : request.status === "Pending" ? (
+                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200" title="Cancel Request" aria-label={`Cancel Request ${request.id}`} onClick={() => setCancelling(request)}>
+                            <XCircle className="h-3.5 w-3.5" />
+                          </button>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+
+          <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-sm text-muted-foreground">Showing {filtered.length ? 1 : 0} to {filtered.length} of {tabRequests.length} requests</span>
+            <div className="flex gap-1">
+              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronLeft className="h-4 w-4" /></Button>
+              <Button size="sm" className="h-8 w-8 bg-emerald-600 p-0 hover:bg-emerald-700">1</Button>
+              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronRight className="h-4 w-4" /></Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+    );
   };
 
   const handleCreate = async (requestInput: RestockRequestDraft | RestockRequestDraft[]) => {
@@ -4136,9 +4934,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
     }
 
     try {
-      const savedRequests = [];
-      for (const request of requestList) {
-        const saved = await createRestockRequest({
+      const payloads = requestList.map((request) => ({
           item_id: request.itemDbId,
           material_name: request.material,
           category: request.category,
@@ -4150,9 +4946,11 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
           notes: request.notes,
           user_id: currentUserId(user),
           user_name: user.name,
-        });
-        savedRequests.push(mapRestockRequest(saved));
-      }
+        }));
+      const created = payloads.length === 1
+        ? [await createRestockRequest(payloads[0])]
+        : await createRestockRequests(payloads);
+      const savedRequests = created.map(mapRestockRequest);
       setRequests((current) => [...savedRequests, ...current]);
       toast.success(requestList.length > 1 ? `${requestList.length} restock requests submitted for approval` : "Restock request submitted for approval");
     } catch (error) {
@@ -4223,8 +5021,8 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Restock Requests</h1>
-          <p className="text-muted-foreground">Request materials that need restocking</p>
+          <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Restock Management</h1>
+          <p className="text-muted-foreground">Create requests, review approvals, and confirm deliveries.</p>
         </div>
         <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={() => setOpenCreate(true)}>
           <Plus className="h-4 w-4 mr-1" />Create Restock Request
@@ -4267,92 +5065,20 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
         </div>
       )}
 
-      <Card>
-        <CardContent className="p-4 space-y-3">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-            <div className="relative min-w-0 flex-1 sm:min-w-[220px]">
-              <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-              <Input placeholder="Search restock requests..." className="pl-8 h-9" value={search} onChange={(e) => setSearch(e.target.value)} />
-            </div>
-            <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="h-9 w-full sm:w-44"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Active Statuses</SelectItem>
-                <SelectItem value="pending">Pending</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          <Table className="table-fixed min-w-[852px]">
-            <colgroup>
-              <col className="w-[280px]" />
-              <col className="w-[150px]" />
-              <col className="w-[100px]" />
-              <col className="w-[100px]" />
-              <col className="w-[110px]" />
-              <col className="w-[112px]" />
-            </colgroup>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="px-3">Material / Request</TableHead>
-                <TableHead className="px-3">Date</TableHead>
-                <TableHead className="px-3 text-right">Stock</TableHead>
-                <TableHead className="px-3 text-right">Req. Qty</TableHead>
-                <TableHead className="align-middle px-3 text-center">Status</TableHead>
-                <TableHead className="align-middle px-2 text-center">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {filtered.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="text-center text-muted-foreground">
-                    No active restock requests match the selected filters.
-                  </TableCell>
-                </TableRow>
-              ) : (
-                filtered.map((r) => (
-                  <TableRow key={r.id}>
-                    <TableCell className="whitespace-normal px-3 py-2">
-                      <div className="break-words font-medium text-slate-900">{r.material}</div>
-                      <div className="break-all text-xs text-muted-foreground">{r.id}</div>
-                    </TableCell>
-                    <TableCell className="px-3 py-2 text-sm">{r.dateRequested}</TableCell>
-                    <TableCell className="px-3 py-2 text-right tabular-nums">{r.currentAtRequest ?? "N/A"}</TableCell>
-                    <TableCell className="px-3 py-2 text-right font-medium tabular-nums">{r.requested}</TableCell>
-                    <TableCell className="align-middle px-3 py-2 text-center">
-                      <Badge className={getStatusClass(r.status)}>{r.status}</Badge>
-                    </TableCell>
-                    <TableCell className="align-middle px-2 py-2 text-center">
-                      <div className="grid grid-cols-[repeat(3,28px)] items-center justify-center gap-1 whitespace-nowrap">
-                        <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-sky-100 text-sky-700 hover:bg-sky-200" title="View" aria-label={`View ${r.id}`} onClick={() => setViewing(r)}>
-                          <Eye className="h-3.5 w-3.5" />
-                        </button>
-                        {r.status === "Pending" && (
-                          <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-emerald-100 text-emerald-700 hover:bg-emerald-200" title="Edit pending request" aria-label={`Edit ${r.id}`} onClick={() => setEditing(r)}>
-                            <Edit className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                        <button className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200" title="Cancel Request" aria-label={`Cancel Request ${r.id}`} onClick={() => setCancelling(r)}>
-                          <Undo2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
-
-          <div className="flex flex-col gap-2 pt-2 sm:flex-row sm:items-center sm:justify-between">
-            <span className="text-sm text-muted-foreground">Showing {filtered.length ? 1 : 0} to {filtered.length} of {activeRequests.length} active requests</span>
-            <div className="flex gap-1">
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronLeft className="h-4 w-4" /></Button>
-              <Button size="sm" className="h-8 w-8 p-0 bg-emerald-600 hover:bg-emerald-700">1</Button>
-              <Button variant="outline" size="sm" className="h-8 w-8 p-0"><ChevronRight className="h-4 w-4" /></Button>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+      <Tabs value={selectedTab} onValueChange={(value) => onTabChange(value as RestockManagementTab)} className="space-y-3">
+        <div className="overflow-x-auto pb-1">
+          <TabsList aria-label="Inventory Bookkeeper restock sections" className="grid w-full min-w-[720px] max-w-none grid-cols-3 items-stretch gap-2 rounded-none bg-transparent p-0">
+            <TabsTrigger value="pending-approval" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Pending Approval</TabsTrigger>
+            <TabsTrigger value="awaiting-delivery" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Awaiting Delivery</TabsTrigger>
+            <TabsTrigger value="history" className="h-10 min-h-10 w-full min-w-0 rounded-xl border border-slate-200 bg-white px-3 py-2 text-center text-slate-900 transition-colors hover:bg-slate-50 data-[state=active]:border-emerald-600 data-[state=active]:bg-emerald-600 data-[state=active]:text-white">Restock History</TabsTrigger>
+          </TabsList>
+        </div>
+        <TabsContent value="pending-approval" className="mt-0">{renderActiveRequestTable("pending-approval")}</TabsContent>
+        <TabsContent value="awaiting-delivery" className="mt-0">{renderActiveRequestTable("awaiting-delivery")}</TabsContent>
+        <TabsContent value="history" className="mt-0">
+          <RestockHistory records={requests.map(toRestockHistoryRecord).filter((record): record is RestockHistoryRecord => record !== null)} compact showPageHeader={false} />
+        </TabsContent>
+      </Tabs>
 
       <CreateRestockRequestDialog
         open={openCreate}
@@ -4395,7 +5121,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
                     <div className="text-sm text-slate-600">Requested by {viewing.requestedBy} on {viewing.dateRequested}</div>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Badge className={restockStatusBadgeClass(viewing.status)}>{viewing.status}</Badge>
+                    <Badge className={restockStatusBadgeClass(viewing.status)}>{getRestockStatusDisplayLabel(viewing.status)}</Badge>
                     <Badge className={restockPriorityBadgeClass(viewing.priority)}>{viewing.priority || "Normal"} Priority</Badge>
                   </div>
                 </div>
@@ -4409,7 +5135,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <RestockInfo label="Material" value={viewing.material} />
                     <RestockInfo label="Category" value={viewing.category || "Not specified"} />
-                    <RestockInfo label="Current Qty at Request" value={String(viewing.currentAtRequest ?? "N/A")} />
+                    <RestockInfo label="Initial Stock" value={String(viewing.currentAtRequest ?? "N/A")} />
                     <RestockInfo label="Minimum Stock at Request" value={String(viewing.minimumStockAtRequest ?? "N/A")} />
                   </div>
                 </section>
@@ -4457,7 +5183,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
 
               {viewing.status !== "Pending" && (
                 <div className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
-                  This request is locked because a manager has already taken action.
+                  This request is locked because it is no longer awaiting approval.
                 </div>
               )}
             </div>
@@ -4475,7 +5201,7 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
               <AlertTriangle className="h-5 w-5" />Cancel Restock Request?
             </DialogTitle>
             <DialogDescription>
-              Are you sure you want to cancel this restock request? It will be marked as Returned in the Manager/Admin list and retained in the system for record-keeping.
+              Are you sure you want to cancel this restock request? It will appear in Restock History as Cancelled and remain available for record-keeping.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -4525,13 +5251,7 @@ type RestockRequest = {
 type RestockRequestDraft = Omit<RestockRequest, "id" | "dateRequested" | "requestedBy" | "status">;
 
 function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord | null {
-  let finalStatus: RestockHistoryRecord["finalStatus"] | null = null;
-  if (request.status === "Approved" || request.status === "Completed") {
-    finalStatus = request.status;
-  } else if (request.status === "Returned" || request.status === "Rejected" || request.status === "Cancelled") {
-    finalStatus = "Returned";
-  }
-
+  const finalStatus = getRestockHistoryStatus(request.status);
   if (!finalStatus) {
     return null;
   }
@@ -4546,13 +5266,13 @@ function toRestockHistoryRecord(request: RestockRequest): RestockHistoryRecord |
     priority: request.priority,
     actualQuantityReceived: request.actualQuantityReceived,
     requestedBy: request.requestedBy || "N/A",
-    approvedOrReturnedBy: request.reviewedBy || "N/A",
+    reviewedBy: request.reviewedBy || "N/A",
     dateRequested: request.dateRequested || "N/A",
     dateFinalized: request.finalizedAt ? formatDateLabel(databaseDateKey(request.finalizedAt)) : "N/A",
     finalStatus,
     reason: request.reason || "N/A",
     notes: request.notes || "N/A",
-    approvalOrReturnReason: request.reviewNotes || "N/A",
+    decisionNotes: request.reviewNotes || "N/A",
     managerDecision: request.managerDecision,
     deliveryReference: request.deliveryReference || "N/A",
     deliveryNotes: request.deliveryNotes || "N/A",
@@ -4599,21 +5319,21 @@ function restockPriorityBadgeClass(priority?: string) {
   return priority === "Urgent" ? "bg-red-100 text-red-800" : "bg-sky-100 text-sky-800";
 }
 
-function ConfirmRestockDeliveryDialog({ request, saving, onOpenChange, onConfirm }: {
+function ConfirmRestockDeliveryDialog({ request, currentStock, currentStockLoading, saving, onOpenChange, onConfirm }: {
   request: RestockRequest | null;
+  currentStock: number | null;
+  currentStockLoading: boolean;
   saving: boolean;
   onOpenChange: (open: boolean) => void;
-  onConfirm: (quantityReceived: number, deliveryReference: string, deliveryNotes: string) => Promise<void> | void;
+  onConfirm: (quantityReceived: number, deliveryReference: string) => Promise<void> | void;
 }) {
   const [quantityReceived, setQuantityReceived] = useState("");
   const [deliveryReference, setDeliveryReference] = useState("");
-  const [deliveryNotes, setDeliveryNotes] = useState("");
 
   useEffect(() => {
     if (!request) return;
     setQuantityReceived(String(request.requested));
     setDeliveryReference(`DEL-${request.id}`);
-    setDeliveryNotes("");
   }, [request]);
 
   const handleConfirm = async () => {
@@ -4623,7 +5343,7 @@ function ConfirmRestockDeliveryDialog({ request, saving, onOpenChange, onConfirm
       toast.error("Received quantity must be greater than zero.");
       return;
     }
-    await onConfirm(quantity, deliveryReference.trim(), deliveryNotes.trim());
+    await onConfirm(quantity, deliveryReference.trim());
   };
 
   return (
@@ -4643,23 +5363,31 @@ function ConfirmRestockDeliveryDialog({ request, saving, onOpenChange, onConfirm
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <RestockInfo label="Request ID" value={request.id} />
                 <RestockInfo label="Material" value={request.material} />
-                <RestockInfo label="Approved Quantity" value={String(request.requested)} />
-                <RestockInfo label="Current Stock Before Delivery" value={String(request.current)} />
+                <RestockInfo label="Requested Quantity" value={String(request.requested)} />
+                <RestockInfo
+                  label="Current Stock"
+                  value={currentStockLoading ? "Loading current stock…" : currentStock === null ? "Unavailable" : String(currentStock)}
+                />
               </div>
             </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <Label>Quantity Received <span className="text-red-500">*</span></Label>
-                <Input type="number" min="0.01" step="0.01" value={quantityReceived} onChange={(event) => setQuantityReceived(event.target.value)} disabled={saving} />
+                <Input
+                  className="appearance-none [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={quantityReceived}
+                  onChange={(event) => setQuantityReceived(event.target.value)}
+                  onWheel={(event) => event.currentTarget.blur()}
+                  disabled={saving}
+                />
               </div>
               <div className="space-y-1">
                 <Label>Delivery Reference</Label>
                 <Input value={deliveryReference} onChange={(event) => setDeliveryReference(event.target.value)} disabled={saving} />
               </div>
-            </div>
-            <div className="space-y-1">
-              <Label>Delivery Notes</Label>
-              <Textarea rows={3} value={deliveryNotes} onChange={(event) => setDeliveryNotes(event.target.value)} placeholder="Optional receipt, supplier, or delivery remarks." disabled={saving} />
             </div>
             <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
               Confirm only after the delivered materials are physically received and checked.
@@ -4715,6 +5443,8 @@ function CreateRestockRequestDialog({ open, onOpenChange, items, requests, sugge
   const [saving, setSaving] = useState(false);
   const activeItems = items.filter((item) => item.active !== false);
   const eligibleItems = activeItems.filter((item) => item.onHand <= getMinimumStock(item));
+  const hasAvailableMaterials = hasAvailableRestockMaterials(eligibleItems, rows);
+  const canAddRow = canAddRestockRequestRow(eligibleItems, rows);
   const selectedItems = rows.map((row) => eligibleItems.find((item) => item.id === row.material));
   const existingPendingRequests = selectedItems.map((item) => findPendingRestockRequest(requests, item)).filter(Boolean) as RestockRequest[];
   const hasDuplicateInForm = rows.some((row, index) => row.material && rows.findIndex((candidate) => candidate.material === row.material) !== index);
@@ -4746,11 +5476,17 @@ function CreateRestockRequestDialog({ open, onOpenChange, items, requests, sugge
 
   const handleMaterialChange = (rowKey: string, itemId: string) => {
     const item = eligibleItems.find((option) => option.id === itemId);
-    setRows((current) => current.map((row) => row.key === rowKey
-      ? item
-        ? rowFromItem(item)
-        : { ...row, material: "", category: "", currentQty: "", minStock: "", requestedQty: "", priority: "normal" }
-      : row));
+    setRows((current) => {
+      if (item && current.some((row) => row.key !== rowKey && row.material === itemId)) {
+        return current;
+      }
+
+      return current.map((row) => row.key === rowKey
+        ? item
+          ? rowFromItem(item)
+          : { ...row, material: "", category: "", currentQty: "", minStock: "", requestedQty: "", priority: "normal" }
+        : row);
+    });
   };
 
   const updateRow = (rowKey: string, patch: Partial<RestockFormRow>) => {
@@ -4835,7 +5571,7 @@ function CreateRestockRequestDialog({ open, onOpenChange, items, requests, sugge
                       <Select value={row.material} onValueChange={(value) => handleMaterialChange(row.key, value)} disabled={saving}>
                         <SelectTrigger disabled={saving}><SelectValue placeholder="Select inventory item" /></SelectTrigger>
                         <SelectContent>
-                          {eligibleItems.map((item) => (
+                          {getRestockMaterialOptionsForRow(eligibleItems, rows, row.key).map((item) => (
                             <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>
                           ))}
                         </SelectContent>
@@ -4890,7 +5626,10 @@ function CreateRestockRequestDialog({ open, onOpenChange, items, requests, sugge
             {eligibleItems.length === 0 && (
               <p className="rounded-md border bg-slate-50 p-3 text-sm text-muted-foreground">No inventory items are currently at or below minimum stock.</p>
             )}
-            <Button type="button" variant="outline" disabled={saving || eligibleItems.length === 0} onClick={() => setRows((current) => [...current, blankRestockFormRow()])}>
+            {eligibleItems.length > 0 && !hasAvailableMaterials && (
+              <p className="text-sm text-muted-foreground">All eligible materials have been selected.</p>
+            )}
+            <Button type="button" variant="outline" disabled={saving || !canAddRow} onClick={() => setRows((current) => [...current, blankRestockFormRow()])}>
               <Plus className="mr-1 h-4 w-4" />Add Item Request
             </Button>
           </div>

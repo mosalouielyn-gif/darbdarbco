@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import "./production-clerk.css";
 import { DarbcoLayout } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/card";
 import { Input } from "../ui/input";
@@ -26,18 +27,32 @@ import {
   createProductionBoxRecord,
   fetchAppData,
   createHarvestRecord,
+  deleteHarvestRecord,
   deleteProductionBoxRecord,
   fetchProductionBoxRecords,
   fetchHarvestRecords,
   HarvestRecordInput,
   ProductionBoxRecordInput,
+  DuplicateProductionRecordError,
   updateProductionBoxRecord,
   updateHarvestRecord,
+  correctPayrollSourceRecord,
+  fetchPayrollSourceCorrectionRequest,
+  type AppNotification,
 } from "../../lib/api";
 import { useAppData } from "../../lib/app-data-context";
 import { addDaysSystemDate, formatSystemDate, todaySystemDate } from "../../lib/date-time";
+import { formatProductionRecordCreatedAt } from "../../lib/production-record-date-time";
+import {
+  formatProductionBoxRecordReference,
+  matchesProductionBoxRecordSearch,
+} from "../../lib/production-record-reference";
+import { getProductionBoxSpecialProductQuantity } from "../../lib/production-box-table";
+import { findPossibleProductionDuplicates } from "../../lib/production-box-duplicates";
 import { usePersistentState } from "../../lib/use-persistent-state";
+import { formatStructuredPersonName } from "../../lib/structured-person-name";
 import { cn } from "../ui/utils";
+import { getProductionSourceCorrectionRequestId } from "../../lib/payroll-production-correction-notification";
 
 interface Props { user: User; onLogout: () => void }
 
@@ -53,8 +68,10 @@ const productionRecords: ProductionRecord[] = [];
 interface HarvestRecord {
   id: number;
   date: string;
+  createdAt: string | null;
   beneficiaryId: number | null;
   beneficiary: string;
+  harvesterId: number | null;
   harvester: string;
   w11: number;
   w12: number;
@@ -65,7 +82,9 @@ interface HarvestRecord {
 
 interface ProductionRecord {
   id: number;
+  recordNo: string | null;
   date: string;
+  createdAt: string | null;
   beneficiaryId: number | null;
   beneficiary: string;
   classA_big: number;
@@ -82,6 +101,7 @@ export function ProductionClerkDashboard({ user, onLogout }: Props) {
   const { data } = useAppData();
   const [active, setActive] = usePersistentState("darbco.productionClerk.active", "dashboard");
   const [prodTab, setProdTab] = usePersistentState("darbco.productionClerk.productionTab", "harvest");
+  const [payrollCorrectionRequestId, setPayrollCorrectionRequestId] = useState<number | null>(null);
   const harvestData = (data?.harvestRecords ?? []).map(mapHarvestRecord);
   const productionData = (data?.productionRecords ?? []).map(mapProductionRecord);
   const beneficiariesCount = data?.beneficiaries?.length ?? 0;
@@ -91,10 +111,28 @@ export function ProductionClerkDashboard({ user, onLogout }: Props) {
     setActive("production");
   };
 
+  const handleNotificationNavigate = async (notification: AppNotification): Promise<boolean> => {
+    const requestId = getProductionSourceCorrectionRequestId(notification, user.role);
+    if (requestId === null) return false;
+    setPayrollCorrectionRequestId(requestId);
+    setProdTab("production");
+    setActive("production");
+    return true;
+  };
+  const closePayrollCorrectionRequest = React.useCallback(() => setPayrollCorrectionRequestId(null), []);
+
   return (
-    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive}>
+    <DarbcoLayout user={user} onLogout={onLogout} navItems={NAV} active={active} onChange={setActive} onNotificationNavigate={handleNotificationNavigate}>
       {active === "dashboard" && <Dashboard goToTab={goToTab} productionData={productionData} harvestData={harvestData} beneficiariesCount={beneficiariesCount} />}
-      {active === "production" && <ProductionRecords tab={prodTab} setTab={setProdTab} user={user} />}
+      {active === "production" && (
+        <ProductionRecords
+          tab={prodTab}
+          setTab={setProdTab}
+          user={user}
+          payrollCorrectionRequestId={payrollCorrectionRequestId}
+          onPayrollCorrectionClosed={closePayrollCorrectionRequest}
+        />
+      )}
     </DarbcoLayout>
   );
 }
@@ -197,7 +235,7 @@ function KpiCard({ icon, color, label, value, delta, onClick }: any) {
   const bgColor = color === "emerald" ? "bg-emerald-100" : color === "sky" ? "bg-sky-100" : "bg-amber-100";
   const textColor = color === "emerald" ? "text-emerald-700" : color === "sky" ? "text-sky-700" : "text-amber-700";
   return (
-    <Card className="cursor-pointer hover:shadow-md transition-shadow" onClick={onClick}>
+    <Card className={onClick ? "cursor-pointer hover:shadow-md transition-shadow" : ""} onClick={onClick}>
       <CardContent className="p-5 flex items-center gap-3">
         <div className={`h-12 w-12 rounded-full ${bgColor} ${textColor} flex items-center justify-center`}>
           {icon}
@@ -301,7 +339,13 @@ function previousMonthKey(monthKey: string) {
   return `${previous.getFullYear()}-${String(previous.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: string) => void; user: User }) {
+function ProductionRecords({ tab, setTab, user, payrollCorrectionRequestId, onPayrollCorrectionClosed }: {
+  tab: string;
+  setTab: (t: string) => void;
+  user: User;
+  payrollCorrectionRequestId: number | null;
+  onPayrollCorrectionClosed: () => void;
+}) {
   const { data } = useAppData();
   const [openHarvest, setOpenHarvest] = useState(false);
   const [openProduction, setOpenProduction] = useState(false);
@@ -310,20 +354,25 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
   const [harvestData, setHarvestData] = useState<HarvestRecord[]>(harvestRecords);
   const [productionData, setProductionData] = useState<ProductionRecord[]>(productionRecords);
   const [masterBeneficiaries, setMasterBeneficiaries] = useState<any[]>([]);
-  const [masterHarvesters, setMasterHarvesters] = useState<any[]>([]);
+  const [masterHarvesters, setMasterHarvesters] = useState<any[] | null>(null);
   const [editingHarvest, setEditingHarvest] = useState<HarvestRecord | null>(null);
   const [editingProduction, setEditingProduction] = useState<ProductionRecord | null>(null);
+  const [requestedCorrection, setRequestedCorrection] = useState<{ id: number; record: ProductionRecord; request: any } | null>(null);
+  const [deletingHarvest, setDeletingHarvest] = useState<HarvestRecord | null>(null);
   const [deletingProduction, setDeletingProduction] = useState<ProductionRecord | null>(null);
   const [loadingHarvest, setLoadingHarvest] = useState(false);
   const [loadingProduction, setLoadingProduction] = useState(false);
   const [refreshingMasters, setRefreshingMasters] = useState(false);
+  const [deletingHarvestBusy, setDeletingHarvestBusy] = useState(false);
   const [deletingProductionBusy, setDeletingProductionBusy] = useState(false);
+  const deletingHarvestRequest = React.useRef(false);
+  const deletingProductionRequest = React.useRef(false);
 
   const buttonLabel = tab === "harvest" ? "New Harvest Record" : "New Production Record";
   const beneficiaryRows = masterBeneficiaries.length > 0 ? masterBeneficiaries : (data?.beneficiaries ?? []);
-  const harvesterRows = masterHarvesters.length > 0 ? masterHarvesters : (data?.harvesters ?? []);
+  const harvesterRows = masterHarvesters ?? data?.harvesters ?? [];
   const beneficiaryOptions = getBeneficiaryOptions(beneficiaryRows);
-  const harvesterOptions = getHarvesterOptions(harvesterRows, harvestData);
+  const harvesterOptions = getHarvesterOptions(harvesterRows);
 
   React.useEffect(() => {
     setMasterBeneficiaries(data?.beneficiaries ?? []);
@@ -335,8 +384,7 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
     try {
       const latest = await fetchAppData("production_clerk");
       setMasterBeneficiaries(latest.beneficiaries ?? []);
-      const harvesterUsers = (latest.users ?? []).filter((account: any) => account.role === "harvester");
-      setMasterHarvesters(harvesterUsers.length > 0 ? harvesterUsers : (latest.harvesters ?? []));
+      setMasterHarvesters(latest.harvesters ?? []);
     } catch (error) {
       if (showError) {
         toast.error(error instanceof Error ? error.message : "Unable to refresh beneficiary and harvester lists.");
@@ -350,8 +398,6 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
     let active = true;
     setLoadingHarvest(true);
     setLoadingProduction(true);
-
-    refreshMasterLists(false);
 
     Promise.allSettled([fetchHarvestRecords(), fetchProductionBoxRecords()])
       .then(([harvestResult, productionResult]) => {
@@ -381,6 +427,31 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
     };
   }, []);
 
+  React.useEffect(() => {
+    if (payrollCorrectionRequestId === null) return;
+    let active = true;
+    fetchPayrollSourceCorrectionRequest(payrollCorrectionRequestId)
+      .then((result) => {
+        if (active) {
+          setRequestedCorrection({
+            id: payrollCorrectionRequestId,
+            record: mapProductionRecord(result.source),
+            request: result.request,
+          });
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          toast.error(error instanceof Error ? error.message : "Unable to load the flagged production record.");
+          onPayrollCorrectionClosed();
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [payrollCorrectionRequestId, onPayrollCorrectionClosed]);
+
   const onNew = () => {
     if (tab === "harvest") setOpenHarvest(true);
     else if (tab === "production") setOpenProduction(true);
@@ -388,7 +459,7 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 production-clerk-cursor-scope">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="flex items-center gap-2"><Package className="h-6 w-6 text-emerald-700" />Production Records</h1>
         <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={onNew}>
@@ -412,6 +483,7 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
             loading={loadingHarvest}
             onView={setViewingHarvest}
             onEdit={setEditingHarvest}
+            onDelete={setDeletingHarvest}
           />
         </TabsContent>
         <TabsContent value="production">
@@ -420,6 +492,7 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
             loading={loadingProduction}
             onView={setViewingProduction}
             onEdit={setEditingProduction}
+            onDelete={setDeletingProduction}
           />
         </TabsContent>
       </Tabs>
@@ -456,10 +529,12 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
         open={openProduction}
         onOpenChange={setOpenProduction}
         beneficiaryOptions={beneficiaryOptions}
+        existingRecords={productionData}
+        onViewExisting={setViewingProduction}
         refreshingOptions={refreshingMasters}
         onRefreshOptions={() => refreshMasterLists(false)}
         onSave={async (record) => {
-          const saved = await createProductionBoxRecord(toProductionPayload(record, user));
+          const saved = await createProductionBoxRecord(toProductionPayload(record, user, false));
           setProductionData((current) => [mapProductionRecord(saved), ...current]);
           toast.success("Production record saved");
         }}
@@ -468,23 +543,126 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
         open={!!editingProduction}
         record={editingProduction}
         beneficiaryOptions={beneficiaryOptions}
+        existingRecords={productionData}
+        onViewExisting={setViewingProduction}
         refreshingOptions={refreshingMasters}
         onRefreshOptions={() => refreshMasterLists(false)}
         onOpenChange={(open) => !open && setEditingProduction(null)}
         onSave={async (record) => {
-          const saved = await updateProductionBoxRecord(record.id, toProductionPayload(record, user));
+          const saved = await updateProductionBoxRecord(record.id, toProductionPayload(record, user, true));
           setProductionData((current) => current.map((item) => item.id === record.id ? mapProductionRecord(saved) : item));
           setEditingProduction(null);
           toast.success("Production record updated");
         }}
       />
+      <ProductionBoxesDialog
+        open={requestedCorrection !== null}
+        record={requestedCorrection?.record}
+        correctionMode
+        correctionContext={requestedCorrection ? {
+          slipNo: String(requestedCorrection.request.slip_no ?? "Payroll slip"),
+          financeReason: String(requestedCorrection.request.finance_reason ?? ""),
+          beneficiaryName: String(requestedCorrection.request.beneficiary_name ?? requestedCorrection.record.beneficiary),
+        } : undefined}
+        beneficiaryOptions={beneficiaryOptions}
+        existingRecords={productionData}
+        onOpenChange={(open) => {
+          if (!open) {
+            setRequestedCorrection(null);
+            onPayrollCorrectionClosed();
+          }
+        }}
+        onSave={async (correctedRecord) => {
+          if (!requestedCorrection) return;
+          const result = await correctPayrollSourceRecord(requestedCorrection.id, {
+            quantities: {
+              class_a_big_hands: correctedRecord.classA_big,
+              class_a_small_hands: correctedRecord.classA_small,
+              class_a_cps: correctedRecord.classA_cp,
+              class_b_big_hands: correctedRecord.classB_big,
+              class_b_small_hands: correctedRecord.classB_small,
+              class_b_cps: correctedRecord.classB_cp,
+              special_product: correctedRecord.special,
+            },
+            reason: correctedRecord.editReason ?? "",
+          });
+          if (requestedCorrection.request.source_table === "production_box_records") {
+            setProductionData((current) => current.map((item) => item.id === correctedRecord.id ? mapProductionRecord(result.source) : item));
+          }
+          setRequestedCorrection(null);
+          onPayrollCorrectionClosed();
+          toast.success("Flagged production record corrected. Payroll Personnel has been notified.");
+        }}
+      />
       <HarvestDetailsDialog record={viewingHarvest} onOpenChange={(open) => !open && setViewingHarvest(null)} />
       <ProductionDetailsDialog record={viewingProduction} onOpenChange={(open) => !open && setViewingProduction(null)} />
-      <Dialog open={!!deletingProduction} onOpenChange={(open) => !open && !deletingProductionBusy && setDeletingProduction(null)}>
-        <DialogContent>
+      <Dialog open={!!deletingHarvest} onOpenChange={(open) => !open && !deletingHarvestBusy && setDeletingHarvest(null)}>
+        <DialogContent className="production-clerk-cursor-scope">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-red-700">
-              <Trash2 className="h-5 w-5" />Delete Production Record
+              <Trash2 className="h-5 w-5" />Delete Harvest Record?
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <p className="text-sm text-muted-foreground">
+              Are you sure you want to delete this harvest record? This action cannot be undone.
+            </p>
+            {deletingHarvest && (
+              <div className="rounded-md border bg-slate-50 p-3 text-sm">
+                <div className="mb-2">
+                  <div className="text-xs text-muted-foreground">Harvest Record ID</div>
+                  <div className="font-mono">#{deletingHarvest.id}</div>
+                </div>
+                <div className="font-medium">Beneficiary: {deletingHarvest.beneficiary || "Unavailable"}</div>
+                <div>Harvester: {deletingHarvest.harvester || "Unavailable"}</div>
+                <div className="text-muted-foreground">Harvest Date: {deletingHarvest.date || "Unavailable"}</div>
+                <div className="text-muted-foreground">Total Buligs: {deletingHarvest.total}</div>
+              </div>
+            )}
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
+              <Button variant="outline" onClick={() => setDeletingHarvest(null)} disabled={deletingHarvestBusy}>Cancel</Button>
+              <Button
+                className="bg-red-600 hover:bg-red-700"
+                disabled={deletingHarvestBusy}
+                onClick={async () => {
+                  if (!deletingHarvest || deletingHarvestRequest.current) return;
+                  const recordId = deletingHarvest.id;
+                  deletingHarvestRequest.current = true;
+                  setDeletingHarvestBusy(true);
+                  try {
+                    await deleteHarvestRecord(recordId, userAuditPayload(user));
+                    setDeletingHarvest(null);
+                    toast.success("Harvest record deleted successfully.");
+                    try {
+                      const latest = await fetchHarvestRecords();
+                      setHarvestData(latest.map(mapHarvestRecord));
+                    } catch {
+                      setHarvestData((current) => current.filter((item) => item.id !== recordId));
+                      toast.error("The record was deleted, but the Harvest Records list could not be refreshed.");
+                    }
+                  } catch (error) {
+                    toast.error(error instanceof Error ? error.message : "Unable to delete harvest record.");
+                  } finally {
+                    deletingHarvestRequest.current = false;
+                    setDeletingHarvestBusy(false);
+                  }
+                }}
+              >
+                {deletingHarvestBusy ? (
+                  <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Deleting...</>
+                ) : (
+                  "Delete Record"
+                )}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!deletingProduction} onOpenChange={(open) => !open && !deletingProductionBusy && setDeletingProduction(null)}>
+      <DialogContent className="production-clerk-cursor-scope">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-red-700">
+              <Trash2 className="h-5 w-5" />Delete Production Record?
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-4">
@@ -493,8 +671,12 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
             </p>
             {deletingProduction && (
               <div className="rounded-md border bg-slate-50 p-3 text-sm">
+                <div className="mb-2">
+                  <div className="text-xs text-muted-foreground">Production Record No.</div>
+                  <div className="break-all font-mono">{formatProductionBoxRecordReference(deletingProduction.recordNo, deletingProduction.id)}</div>
+                </div>
                 <div className="font-medium">{deletingProduction.beneficiary}</div>
-                <div className="text-muted-foreground">{deletingProduction.date}</div>
+                <div className="text-muted-foreground">Production Date: {deletingProduction.date}</div>
               </div>
             )}
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
@@ -503,16 +685,25 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
                 className="bg-red-600 hover:bg-red-700"
                 disabled={deletingProductionBusy}
                 onClick={async () => {
-                  if (!deletingProduction) return;
+                  if (!deletingProduction || deletingProductionRequest.current) return;
+                  const recordId = deletingProduction.id;
+                  deletingProductionRequest.current = true;
                   setDeletingProductionBusy(true);
                   try {
-                    await deleteProductionBoxRecord(deletingProduction.id, userAuditPayload(user));
-                    setProductionData((current) => current.filter((item) => item.id !== deletingProduction.id));
+                    await deleteProductionBoxRecord(recordId, userAuditPayload(user));
                     setDeletingProduction(null);
-                    toast.success("Production record deleted");
+                    toast.success("Production record deleted successfully.");
+                    try {
+                      const latest = await fetchProductionBoxRecords();
+                      setProductionData(latest.map(mapProductionRecord));
+                    } catch {
+                      setProductionData((current) => current.filter((item) => item.id !== recordId));
+                      toast.error("The record was deleted, but the Production Boxes list could not be refreshed.");
+                    }
                   } catch (error) {
                     toast.error(error instanceof Error ? error.message : "Unable to delete production record.");
                   } finally {
+                    deletingProductionRequest.current = false;
                     setDeletingProductionBusy(false);
                   }
                 }}
@@ -531,11 +722,12 @@ function ProductionRecords({ tab, setTab, user }: { tab: string; setTab: (t: str
   );
 }
 
-function HarvestRecordsPanel({ records, loading, onView, onEdit }: {
+function HarvestRecordsPanel({ records, loading, onView, onEdit, onDelete }: {
   records: HarvestRecord[];
   loading: boolean;
   onView: (record: HarvestRecord) => void;
   onEdit: (record: HarvestRecord) => void;
+  onDelete: (record: HarvestRecord) => void;
 }) {
   const [search, setSearch] = useState("");
   const filteredRecords = records.filter((record) => {
@@ -555,18 +747,29 @@ function HarvestRecordsPanel({ records, loading, onView, onEdit }: {
       </CardHeader>
       <CardContent>
         <TableToolbar search={search} onSearch={setSearch} />
-        <Table>
+        <Table className="table-fixed min-w-[1120px]">
+          <colgroup>
+            <col className="w-[20%]" />
+            <col className="w-[16%]" />
+            <col className="w-[16%]" />
+            <col className="w-[7%]" />
+            <col className="w-[7%]" />
+            <col className="w-[7%]" />
+            <col className="w-[7%]" />
+            <col className="w-[10%]" />
+            <col className="w-[10%]" />
+          </colgroup>
           <TableHeader>
             <TableRow>
-              <TableHead>Harvest Date</TableHead>
+              <TableHead>Harvest Date / Recorded At</TableHead>
               <TableHead>Beneficiary</TableHead>
               <TableHead>Harvester</TableHead>
-              <TableHead className="text-center">11 weeks</TableHead>
-              <TableHead className="text-center">12 weeks</TableHead>
-              <TableHead className="text-center">13 weeks</TableHead>
-              <TableHead className="text-center">14 weeks</TableHead>
-              <TableHead className="text-center">Total Buligs</TableHead>
-              <TableHead className="w-[88px] text-center">Actions</TableHead>
+              <TableHead className="text-right">11 weeks</TableHead>
+              <TableHead className="text-right">12 weeks</TableHead>
+              <TableHead className="text-right">13 weeks</TableHead>
+              <TableHead className="text-right">14 weeks</TableHead>
+              <TableHead className="text-right">Total Buligs</TableHead>
+              <TableHead className="text-center">Actions</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -581,17 +784,20 @@ function HarvestRecordsPanel({ records, loading, onView, onEdit }: {
               </TableRow>
             )}
             {!loading && filteredRecords.map((r) => (
-              <TableRow key={r.id}>
-                <TableCell>{r.date}</TableCell>
-                <TableCell className="font-medium">{r.beneficiary}</TableCell>
-                <TableCell>{r.harvester}</TableCell>
-                <TableCell className="text-center">{r.w11}</TableCell>
-                <TableCell className="text-center">{r.w12}</TableCell>
-                <TableCell className="text-center">{r.w13}</TableCell>
-                <TableCell className="text-center">{r.w14}</TableCell>
-                <TableCell className="text-center"><strong>{r.total}</strong></TableCell>
-                <TableCell className="w-[88px]">
-                  <ActionCell onView={() => onView(r)} onEdit={() => onEdit(r)} />
+              <TableRow key={r.id} className="h-12">
+                <TableCell>
+                  <div>{r.date || "Unavailable"}</div>
+                  <div className="text-xs text-muted-foreground">Recorded: {formatHarvestRecordedAt(r.createdAt)}</div>
+                </TableCell>
+                <TableCell className="whitespace-normal break-words font-medium">{r.beneficiary}</TableCell>
+                <TableCell className="whitespace-normal break-words">{r.harvester}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.w11}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.w12}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.w13}</TableCell>
+                <TableCell className="text-right tabular-nums">{r.w14}</TableCell>
+                <TableCell className="text-right tabular-nums"><strong>{r.total}</strong></TableCell>
+                <TableCell className="text-center">
+                  <ActionCell onView={() => onView(r)} onEdit={() => onEdit(r)} onDelete={() => onDelete(r)} />
                 </TableCell>
               </TableRow>
             ))}
@@ -603,20 +809,15 @@ function HarvestRecordsPanel({ records, loading, onView, onEdit }: {
   );
 }
 
-function ProductionBoxesPanel({ records, loading, onView, onEdit }: {
+function ProductionBoxesPanel({ records, loading, onView, onEdit, onDelete }: {
   records: ProductionRecord[];
   loading: boolean;
   onView: (record: ProductionRecord) => void;
   onEdit: (record: ProductionRecord) => void;
+  onDelete: (record: ProductionRecord) => void;
 }) {
   const [search, setSearch] = useState("");
-  const filteredRecords = records.filter((record) => {
-    const q = search.trim().toLowerCase();
-    if (!q) return true;
-    return record.beneficiary.toLowerCase().includes(q)
-      || record.date.toLowerCase().includes(q)
-      || String(record.id).includes(q);
-  });
+  const filteredRecords = records.filter((record) => matchesProductionBoxRecordSearch(record, search));
 
   return (
     <Card className="mt-3">
@@ -627,50 +828,64 @@ function ProductionBoxesPanel({ records, loading, onView, onEdit }: {
       </CardHeader>
       <CardContent>
         <TableToolbar search={search} onSearch={setSearch} />
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHeader>
+        <Table className="table-fixed min-w-[1120px]">
+          <colgroup>
+            <col className="w-[21%]" />
+            <col className="w-[12%]" />
+            <col className="w-[24%]" />
+            <col className="w-[8%]" />
+            <col className="w-[8%]" />
+            <col className="w-[8%]" />
+            <col className="w-[10%]" />
+            <col className="w-[9%]" />
+          </colgroup>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="whitespace-normal">Production Record No.</TableHead>
+              <TableHead>Date</TableHead>
+              <TableHead>Beneficiary Name</TableHead>
+              <TableHead className="text-right">Class A</TableHead>
+              <TableHead className="text-right">Class B</TableHead>
+              <TableHead className="text-right">Special</TableHead>
+              <TableHead className="text-right">Total Boxes</TableHead>
+              <TableHead className="text-center">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {loading && (
               <TableRow>
-                <TableHead>Date</TableHead>
-                <TableHead>Beneficiary Name</TableHead>
-                <TableHead className="text-center">Class A</TableHead>
-                <TableHead className="text-center">Class B</TableHead>
-                <TableHead className="text-center">Total Boxes</TableHead>
-                <TableHead className="w-[88px] text-center">Actions</TableHead>
+                <TableCell colSpan={8} className="text-center text-muted-foreground py-6">Loading production records...</TableCell>
               </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading && (
-                <TableRow>
-                  <TableCell colSpan={6} className="text-center text-muted-foreground py-6">Loading production records...</TableCell>
-                </TableRow>
-              )}
-              {!loading && filteredRecords.length === 0 && (
-                <TableRow>
-                  <TableCell colSpan={6} className="text-center text-muted-foreground py-6">No production records found.</TableCell>
-                </TableRow>
-              )}
-              {!loading && filteredRecords.map((r) => {
-                const classATotal = r.classA_big + r.classA_small + r.classA_cp;
-                const classBTotal = r.classB_big + r.classB_small + r.classB_cp;
-                const priorityTotal = classATotal + classBTotal;
+            )}
+            {!loading && filteredRecords.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={8} className="text-center text-muted-foreground py-6">No production records found.</TableCell>
+              </TableRow>
+            )}
+            {!loading && filteredRecords.map((r) => {
+              const classATotal = r.classA_big + r.classA_small + r.classA_cp;
+              const classBTotal = r.classB_big + r.classB_small + r.classB_cp;
+              const priorityTotal = classATotal + classBTotal;
 
-                return (
-                  <TableRow key={r.id}>
-                    <TableCell>{r.date}</TableCell>
-                    <TableCell className="font-medium">{r.beneficiary}</TableCell>
-                    <TableCell className="text-center font-semibold text-emerald-700">{classATotal}</TableCell>
-                    <TableCell className="text-center font-semibold text-amber-700">{classBTotal}</TableCell>
-                    <TableCell className="text-center font-semibold text-slate-900">{priorityTotal}</TableCell>
-                    <TableCell className="w-[88px]">
-                      <ProductionActionCell onView={() => onView(r)} onEdit={() => onEdit(r)} />
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </div>
+              return (
+                <TableRow key={r.id} className="h-12">
+                  <TableCell className="whitespace-normal break-all font-mono text-xs">
+                    {formatProductionBoxRecordReference(r.recordNo, r.id)}
+                  </TableCell>
+                  <TableCell>{r.date}</TableCell>
+                  <TableCell className="whitespace-normal break-words font-medium">{r.beneficiary}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums text-emerald-700">{classATotal}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums text-amber-700">{classBTotal}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums text-violet-700">{r.special}</TableCell>
+                  <TableCell className="text-right font-semibold tabular-nums text-slate-900">{priorityTotal}</TableCell>
+                  <TableCell className="text-center">
+                    <ProductionActionCell onView={() => onView(r)} onEdit={() => onEdit(r)} onDelete={() => onDelete(r)} />
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
         <Pager count={filteredRecords.length} total={records.length} />
       </CardContent>
     </Card>
@@ -883,6 +1098,91 @@ function BeneficiarySelect({ value, options, placeholder, searchPlaceholder, emp
   );
 }
 
+interface HarvesterOption {
+  id: number | null;
+  name: string;
+  code: string;
+  label?: string;
+}
+
+function HarvesterSelect({ value, options, placeholder, searchPlaceholder, emptyMessage, loading, onChange, onOpen }: {
+  value: number | null;
+  options: HarvesterOption[];
+  placeholder: string;
+  searchPlaceholder: string;
+  emptyMessage: string;
+  loading?: boolean;
+  onChange: (option: HarvesterOption) => void;
+  onOpen?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const selected = options.find((option) => option.id === value);
+  const filteredOptions = options.filter((option) => `${option.name} ${option.code} ${option.label ?? ""}`.toLowerCase().includes(query.toLowerCase().trim()));
+
+  React.useEffect(() => {
+    if (!open) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", closeOnOutsideClick);
+    return () => document.removeEventListener("mousedown", closeOnOutsideClick);
+  }, [open]);
+
+  return (
+    <div className="relative" ref={containerRef}>
+      <Button
+        type="button"
+        variant="outline"
+        role="combobox"
+        aria-expanded={open}
+        onClick={() => {
+          const nextOpen = !open;
+          setOpen(nextOpen);
+          if (nextOpen) {
+            setQuery("");
+            onOpen?.();
+          }
+        }}
+        className="h-9 w-full justify-between bg-white px-3 font-normal"
+      >
+        <span className={cn("truncate", !selected && "text-muted-foreground")}>{selected?.label ?? selected?.name ?? placeholder}</span>
+        <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+      </Button>
+      {open && (
+        <div className="absolute left-0 right-0 top-[calc(100%+0.25rem)] z-[120] rounded-md border bg-white p-2 shadow-lg">
+          <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={searchPlaceholder} className="h-9" autoFocus />
+          <div className="mt-2 max-h-56 overflow-y-auto">
+            {loading && filteredOptions.length === 0 ? (
+              <div className="px-3 py-4 text-center text-sm text-muted-foreground">Refreshing list...</div>
+            ) : filteredOptions.length === 0 ? (
+              <div className="px-3 py-4 text-center text-sm text-muted-foreground">{emptyMessage}</div>
+            ) : filteredOptions.map((option, index) => (
+              <button
+                type="button"
+                key={option.id === null ? `historical-${index}` : option.id}
+                className="flex w-full items-center gap-2 rounded-sm px-3 py-2 text-left text-sm hover:bg-emerald-50"
+                onClick={() => {
+                  onChange(option);
+                  setOpen(false);
+                  setQuery("");
+                }}
+              >
+                <Check className={cn("h-4 w-4 shrink-0", option.id === value ? "opacity-100" : "opacity-0")} />
+                <span className="min-w-0 flex-1 truncate">{option.label ?? option.name}</span>
+                {option.code && <span className="shrink-0 text-xs text-muted-foreground">{option.code}</span>}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function getBeneficiaryOptions(sourceRows: any[]): BeneficiaryOption[] {
   return sourceRows
     .filter(isActiveMasterRow)
@@ -907,14 +1207,49 @@ function withExistingBeneficiary(options: BeneficiaryOption[], record?: HarvestR
   }];
 }
 
-function getHarvesterOptions(sourceRows: any[], harvestData: HarvestRecord[]) {
-  const activeRows = sourceRows.filter(isActiveMasterRow);
-  const names = [
-    ...activeRows.map((row) => row.name ?? row.full_name ?? row.harvester_name ?? row.harvester ?? ""),
-    ...(activeRows.length === 0 ? harvestData.map((record) => record.harvester) : []),
-  ];
+function getHarvesterOptions(sourceRows: any[]): HarvesterOption[] {
+  return sourceRows
+    .filter(isActiveMasterRow)
+    .map((row) => ({
+      id: Number(row.id),
+      name: formatStructuredPersonName({
+        name: row.name,
+        full_name: row.full_name,
+        first_name: row.first_name,
+        middle_name: row.middle_name,
+        last_name: row.last_name,
+      }),
+      code: String(row.code ?? "").trim(),
+    }))
+    .filter((option) => option.id !== null && Number.isInteger(option.id) && option.id > 0 && option.code.length > 0 && option.name.trim().length > 0)
+    .sort((a, b) => a.name.localeCompare(b.name) || a.code.localeCompare(b.code) || (a.id ?? 0) - (b.id ?? 0));
+}
 
-  return Array.from(new Set(names.map((name) => String(name).trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+function withExistingHarvester(options: HarvesterOption[], record?: HarvestRecord | null): HarvesterOption[] {
+  if (!record) {
+    return options;
+  }
+
+  if (record.harvesterId === null) {
+    return [{
+      id: null,
+      name: record.harvester,
+      code: "",
+      label: record.harvester
+        ? `${record.harvester} (saved historical name — not linked)`
+        : "No linked Harvester (historical record)",
+    }, ...options];
+  }
+
+  const matchingOption = options.find((option) => option.id === record.harvesterId);
+  const existingOption: HarvesterOption = {
+    id: record.harvesterId,
+    name: record.harvester,
+    code: matchingOption?.code ?? "",
+    label: matchingOption ? record.harvester : `${record.harvester} (existing selection — not active)`,
+  };
+
+  return [existingOption, ...options.filter((option) => option.id !== record.harvesterId)];
 }
 
 function isActiveMasterRow(row: any) {
@@ -943,12 +1278,14 @@ function formatBeneficiaryDisplayName(name: string) {
 }
 
 function mapHarvestRecord(record: any): HarvestRecord {
-  const date = record.harvest_date || record.date || todayLocalDate();
+  const date = record.harvest_date || record.date || "";
   return {
     id: Number(record.id),
     date,
+    createdAt: record.created_at == null ? null : String(record.created_at),
     beneficiaryId: record.beneficiary_id == null ? null : Number(record.beneficiary_id),
     beneficiary: record.beneficiary_name || record.beneficiary || "",
+    harvesterId: record.harvester_id == null ? null : Number(record.harvester_id),
     harvester: record.harvester_name || record.harvester || "",
     w11: Number(record.buligs_11_weeks ?? record.w11 ?? 0),
     w12: Number(record.buligs_12_weeks ?? record.w12 ?? 0),
@@ -962,7 +1299,9 @@ function mapProductionRecord(record: any): ProductionRecord {
   const date = record.production_date || record.packing_date || record.harvest_date || record.date || todayLocalDate();
   return {
     id: Number(record.id),
+    recordNo: record.record_no == null ? null : String(record.record_no),
     date,
+    createdAt: record.created_at == null ? null : String(record.created_at),
     beneficiaryId: record.beneficiary_id == null ? null : Number(record.beneficiary_id),
     beneficiary: record.beneficiary_name || record.beneficiary || "",
     classA_big: Number(record.class_a_big_hands ?? record.classA_big ?? 0),
@@ -971,7 +1310,7 @@ function mapProductionRecord(record: any): ProductionRecord {
     classB_big: Number(record.class_b_big_hands ?? record.classB_big ?? 0),
     classB_small: Number(record.class_b_small_hands ?? record.classB_small ?? 0),
     classB_cp: Number(record.class_b_cps ?? record.classB_cp ?? 0),
-    special: Number(record.special_product ?? record.special_total ?? record.special ?? 0),
+    special: getProductionBoxSpecialProductQuantity(record),
   };
 }
 
@@ -985,10 +1324,9 @@ function userAuditPayload(user: User) {
 
 function toHarvestPayload(record: HarvestRecord, user: User): HarvestRecordInput {
   return {
-    harvest_date: parseDateInput(record.date),
     beneficiary_id: Number(record.beneficiaryId),
     beneficiary_name: record.beneficiary.trim(),
-    harvester_name: record.harvester.trim(),
+    harvester_id: record.harvesterId,
     buligs_11_weeks: record.w11,
     buligs_12_weeks: record.w12,
     buligs_13_weeks: record.w13,
@@ -997,9 +1335,9 @@ function toHarvestPayload(record: HarvestRecord, user: User): HarvestRecordInput
   };
 }
 
-function toProductionPayload(record: ProductionRecord, user: User): ProductionBoxRecordInput {
+function toProductionPayload(record: ProductionRecord, user: User, includeProductionDate: boolean): ProductionBoxRecordInput {
   return {
-    production_date: parseDateInput(record.date),
+    ...(includeProductionDate ? { production_date: parseDateInput(record.date) } : {}),
     beneficiary_id: Number(record.beneficiaryId),
     beneficiary_name: record.beneficiary.trim(),
     class_a_big_hands: record.classA_big,
@@ -1014,7 +1352,7 @@ function toProductionPayload(record: ProductionRecord, user: User): ProductionBo
   };
 }
 
-function ActionCell({ onView, onEdit }: { onView: () => void; onEdit: () => void }) {
+function ActionCell({ onView, onEdit, onDelete }: { onView: () => void; onEdit: () => void; onDelete: () => void }) {
   return (
     <div className="flex items-center justify-center gap-1 whitespace-nowrap">
       <button
@@ -1035,11 +1373,20 @@ function ActionCell({ onView, onEdit }: { onView: () => void; onEdit: () => void
       >
         <Edit className="h-3.5 w-3.5" />
       </button>
+      <button
+        type="button"
+        onClick={onDelete}
+        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200"
+        title="Delete Harvest Record"
+        aria-label="Delete harvest record"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }
 
-function ProductionActionCell({ onView, onEdit }: { onView: () => void; onEdit: () => void }) {
+function ProductionActionCell({ onView, onEdit, onDelete }: { onView: () => void; onEdit: () => void; onDelete: () => void }) {
   return (
     <div className="flex items-center justify-center gap-1 whitespace-nowrap">
       <button
@@ -1060,6 +1407,15 @@ function ProductionActionCell({ onView, onEdit }: { onView: () => void; onEdit: 
       >
         <Edit className="h-3.5 w-3.5" />
       </button>
+      <button
+        type="button"
+        onClick={onDelete}
+        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded bg-red-100 text-red-700 hover:bg-red-200"
+        title="Delete Production Record"
+        aria-label="Delete Production Record"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }
@@ -1070,6 +1426,49 @@ function nextId<T extends { id: number }>(records: T[]) {
 
 function formatDateLabel(value: string) {
   return formatSystemDate(value);
+}
+
+function parseHarvestRecordedAt(value: string | null) {
+  if (!value) return null;
+
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value)
+    ? value
+    : `${value.replace(" ", "T")}+08:00`;
+  const date = new Date(timestamp.replace(/(\.\d{3})\d+/, "$1"));
+
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function formatHarvestRecordedAt(value: string | null) {
+  const date = parseHarvestRecordedAt(value);
+  if (!date) return "Unavailable";
+
+  return new Intl.DateTimeFormat("en-PH", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "Asia/Manila",
+  }).format(date);
+}
+
+function getHarvestRecordedDate(value: string | null) {
+  const date = parseHarvestRecordedAt(value);
+  if (!date) return null;
+
+  const dateParts = new Intl.DateTimeFormat("en-CA", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    timeZone: "Asia/Manila",
+  }).formatToParts(date);
+  const year = dateParts.find((part) => part.type === "year")?.value;
+  const month = dateParts.find((part) => part.type === "month")?.value;
+  const day = dateParts.find((part) => part.type === "day")?.value;
+
+  return year && month && day ? `${year}-${month}-${day}` : null;
+}
+
+function getHarvestDateOnly(value: string) {
+  return value.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? null;
 }
 
 function parseDateInput(value: string) {
@@ -1095,9 +1494,14 @@ function HarvestDetailsDialog({ record, onOpenChange }: {
   record: HarvestRecord | null;
   onOpenChange: (open: boolean) => void;
 }) {
+  const recordedDate = getHarvestRecordedDate(record?.createdAt ?? null);
+  const harvestDate = getHarvestDateOnly(record?.date ?? "");
+  const hasDateDiscrepancy = Boolean(recordedDate && harvestDate && recordedDate !== harvestDate);
+  const hasRecordedAtWithoutHarvestDate = Boolean(recordedDate && !harvestDate);
+
   return (
     <Dialog open={!!record} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto rounded-xl sm:max-w-2xl">
+      <DialogContent className="production-clerk-cursor-scope w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader className="border-b border-slate-200 pb-4 pr-8 text-left">
           <div className="flex items-center gap-3">
             <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
@@ -1110,35 +1514,59 @@ function HarvestDetailsDialog({ record, onOpenChange }: {
           </div>
         </DialogHeader>
         {record && (
-          <div className="space-y-5">
-            <div className="rounded-xl border border-emerald-100 bg-emerald-50/70 p-4 sm:p-5">
-              <p className="text-xs font-medium uppercase tracking-wide text-emerald-800">Beneficiary</p>
-              <p className="mt-1 break-words text-lg font-semibold text-slate-900">{record.beneficiary}</p>
-            </div>
-
-            <section className="space-y-3" aria-labelledby="harvest-information-heading">
-              <DetailSectionHeading id="harvest-information-heading">Harvest Information</DetailSectionHeading>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <DetailValueCard label="Harvest Date" value={record.date} />
-                <DetailValueCard label="Harvester" value={record.harvester} />
+          <div className="space-y-4">
+            <section className="space-y-3 rounded-md border border-emerald-100 bg-emerald-50/70 p-4" aria-labelledby="harvest-information-heading">
+              <DetailSectionHeading id="harvest-information-heading">Record Information</DetailSectionHeading>
+              <div className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-500">Beneficiary</p>
+                  <p className="mt-1 break-words text-sm font-semibold text-slate-900">{record.beneficiary}</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-slate-500">Harvester</p>
+                  <p className="mt-1 break-words text-sm font-semibold text-slate-900">{record.harvester}</p>
+                </div>
+                {recordedDate && !hasDateDiscrepancy && !hasRecordedAtWithoutHarvestDate ? (
+                  <div className="min-w-0 sm:col-span-2">
+                    <p className="text-xs font-medium text-slate-500">Harvest Date &amp; Time</p>
+                    <p className="mt-1 break-words text-sm font-semibold text-slate-900">{formatHarvestRecordedAt(record.createdAt)}</p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium text-slate-500">Harvest Date</p>
+                      <p className="mt-1 break-words text-sm font-semibold text-slate-900">{record.date || "Unavailable"}</p>
+                    </div>
+                    {recordedDate && (
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-slate-500">Recorded At</p>
+                        <p className="mt-1 break-words text-sm font-semibold text-slate-900">{formatHarvestRecordedAt(record.createdAt)}</p>
+                      </div>
+                    )}
+                  </>
+                )}
               </div>
             </section>
 
-            <section className="space-y-3" aria-labelledby="buligs-by-age-heading">
+            <section className="space-y-3 rounded-md border border-slate-200 bg-white p-4" aria-labelledby="buligs-by-age-heading">
               <DetailSectionHeading id="buligs-by-age-heading">Buligs by Maturity Age</DetailSectionHeading>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <DetailValueCard label="11 weeks" value={record.w11} />
-                <DetailValueCard label="12 weeks" value={record.w12} />
-                <DetailValueCard label="13 weeks" value={record.w13} />
-                <DetailValueCard label="14 weeks" value={record.w14} />
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {[
+                  { label: "11 weeks", value: record.w11 },
+                  { label: "12 weeks", value: record.w12 },
+                  { label: "13 weeks", value: record.w13 },
+                  { label: "14 weeks", value: record.w14 },
+                ].map((item) => (
+                  <div key={item.label} className="min-h-16 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5">
+                    <p className="text-xs font-medium text-slate-500">{item.label}</p>
+                    <p className="mt-1 text-xl font-semibold leading-none tabular-nums text-slate-900">{item.value}</p>
+                  </div>
+                ))}
               </div>
             </section>
 
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3.5">
-              <div>
-                <p className="text-sm font-semibold text-emerald-900">Total Buligs</p>
-                <p className="text-xs text-emerald-800/80">Recorded across all maturity ages</p>
-              </div>
+            <div className="flex items-center justify-between gap-4 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3.5">
+              <p className="text-sm font-semibold text-emerald-900">Total Buligs</p>
               <p className="text-2xl font-bold tabular-nums text-emerald-700">{record.total}</p>
             </div>
           </div>
@@ -1157,7 +1585,7 @@ function ProductionDetailsDialog({ record, onOpenChange }: {
 }) {
   return (
     <Dialog open={!!record} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto rounded-xl sm:max-w-2xl">
+      <DialogContent className="production-clerk-cursor-scope w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader className="border-b border-slate-200 pb-4 pr-8 text-left">
           <div className="flex items-center gap-3">
             <span className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
@@ -1171,14 +1599,26 @@ function ProductionDetailsDialog({ record, onOpenChange }: {
         </DialogHeader>
         {record && (
           <div className="space-y-4">
-            <div className="flex flex-col gap-3 rounded-xl border border-emerald-100 bg-emerald-50/70 p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+            <div className="flex flex-col gap-3 rounded-md border border-emerald-100 bg-emerald-50/70 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
                 <p className="text-xs font-medium uppercase tracking-wide text-emerald-800">Beneficiary</p>
                 <p className="mt-1 break-words text-lg font-semibold text-slate-900">{record.beneficiary}</p>
+                <div className="mt-3 min-w-0">
+                  <p className="text-xs font-medium text-slate-500">Production Record Reference</p>
+                  <p className="mt-1 break-words text-sm font-semibold text-slate-900">
+                    {formatProductionBoxRecordReference(record.recordNo, record.id)}
+                  </p>
+                </div>
               </div>
-              <div className="shrink-0 border-t border-emerald-200 pt-3 sm:border-l sm:border-t-0 sm:pl-5 sm:pt-0">
-                <p className="text-xs font-medium text-slate-500">Production Date</p>
-                <p className="mt-1 text-sm font-semibold text-slate-900">{record.date}</p>
+              <div className="min-w-0 space-y-3 border-t border-emerald-200 pt-3 sm:border-l sm:border-t-0 sm:pl-5 sm:pt-0">
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Production Date</p>
+                  <p className="mt-1 break-words text-sm font-semibold text-slate-900">{record.date}</p>
+                </div>
+                <div>
+                  <p className="text-xs font-medium text-slate-500">Date &amp; Time Recorded</p>
+                  <p className="mt-1 break-words text-sm font-semibold text-slate-900">{formatProductionRecordCreatedAt(record.createdAt)}</p>
+                </div>
               </div>
             </div>
 
@@ -1198,7 +1638,7 @@ function ProductionDetailsDialog({ record, onOpenChange }: {
               <DetailValueCard label="Total Boxes / Quantity" value={record.special} className="border-violet-100 bg-white/80" />
             </DetailGroup>
 
-            <div className="flex items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3.5">
+            <div className="flex items-center justify-between gap-4 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-3.5">
               <div>
                 <p className="text-sm font-semibold text-emerald-900">Total Production</p>
                 <p className="text-xs text-emerald-800/80">Class A, Class B, and Special Product</p>
@@ -1221,7 +1661,7 @@ function DetailSectionHeading({ id, children }: { id: string; children: React.Re
 
 function DetailValueCard({ label, value, className }: { label: string; value: string | number; className?: string }) {
   return (
-    <div className={cn("min-w-0 rounded-xl border border-slate-200 bg-slate-50 p-3.5", className)}>
+    <div className={cn("min-w-0 rounded-md border border-slate-200 bg-slate-50 p-3.5", className)}>
       <p className="text-xs font-medium text-slate-500">{label}</p>
       <p className="mt-1 break-words text-sm font-semibold tabular-nums text-slate-900">{value}</p>
     </div>
@@ -1236,7 +1676,7 @@ function DetailGroup({ title, tone, children }: { title: string; tone: "emerald"
   };
 
   return (
-    <section className={cn("space-y-3 rounded-xl border p-4", toneStyles[tone])}>
+    <section className={cn("space-y-3 rounded-md border p-4", toneStyles[tone])}>
       <h3 className="text-sm font-semibold">{title}</h3>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">{children}</div>
     </section>
@@ -1248,17 +1688,18 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
   onOpenChange: (open: boolean) => void;
   record?: HarvestRecord | null;
   beneficiaryOptions: BeneficiaryOption[];
-  harvesterOptions: string[];
+  harvesterOptions: HarvesterOption[];
   refreshingOptions?: boolean;
   onRefreshOptions?: () => void;
   onSave: (record: HarvestRecord) => void | Promise<void>;
 }) {
-  const today = todayLocalDate();
   const [form, setForm] = useState<HarvestRecord>({
     id: record?.id ?? 0,
-    date: record?.date ?? formatDateLabel(today),
+    date: record?.date ?? "",
+    createdAt: record?.createdAt ?? null,
     beneficiaryId: record?.beneficiaryId ?? null,
     beneficiary: record?.beneficiary ?? "",
+    harvesterId: record?.harvesterId ?? null,
     harvester: record?.harvester ?? "",
     w11: record?.w11 ?? 0,
     w12: record?.w12 ?? 0,
@@ -1273,9 +1714,11 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
     setIsSaving(false);
     setForm({
       id: record?.id ?? 0,
-      date: record?.date ?? formatDateLabel(today),
+      date: record?.date ?? "",
+      createdAt: record?.createdAt ?? null,
       beneficiaryId: record?.beneficiaryId ?? null,
       beneficiary: record?.beneficiary ?? "",
+      harvesterId: record?.harvesterId ?? null,
       harvester: record?.harvester ?? "",
       w11: record?.w11 ?? 0,
       w12: record?.w12 ?? 0,
@@ -1293,7 +1736,7 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
 
   const submit = async () => {
     if (isSaving) return;
-    if (form.beneficiaryId === null || !form.harvester.trim()) {
+    if (form.beneficiaryId === null || (form.harvesterId === null && !record)) {
       toast.error("Select a registered beneficiary and harvester.");
       return;
     }
@@ -1310,7 +1753,7 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !isSaving && onOpenChange(nextOpen)}>
-      <DialogContent className="w-[calc(100vw-1rem)] sm:max-w-2xl">
+      <DialogContent className="production-clerk-cursor-scope w-[calc(100vw-1rem)] sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-emerald-700">
             <Plus className="h-5 w-5" />{record ? "Edit Harvest Record" : "New Harvest Record"}
@@ -1318,10 +1761,6 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
         </DialogHeader>
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <Label>Harvest Date <span className="text-red-500">*</span></Label>
-              <DateInput value={parseDateInput(form.date)} onChange={(e) => setForm({ ...form, date: formatDateLabel(e.target.value) })} />
-            </div>
             <div className="space-y-1">
               <Label>Beneficiary Name <span className="text-red-500">*</span></Label>
               <BeneficiarySelect
@@ -1335,17 +1774,17 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
                 onChange={(beneficiary) => setForm({ ...form, beneficiaryId: beneficiary.id, beneficiary: beneficiary.name })}
               />
             </div>
-            <div className="space-y-1 md:col-span-2">
+            <div className="space-y-1">
               <Label>Harvester Name <span className="text-red-500">*</span></Label>
-              <SearchableSelect
-                value={form.harvester}
-                options={harvesterOptions}
+              <HarvesterSelect
+                value={form.harvesterId}
+                options={withExistingHarvester(harvesterOptions, record)}
                 placeholder="Select harvester"
                 searchPlaceholder="Search harvesters..."
                 emptyMessage="No harvester found."
                 loading={refreshingOptions}
                 onOpen={onRefreshOptions}
-                onChange={(harvester) => setForm({ ...form, harvester })}
+                onChange={(harvester) => setForm({ ...form, harvesterId: harvester.id, harvester: harvester.name })}
               />
             </div>
           </div>
@@ -1388,19 +1827,24 @@ function HarvestDialog({ open, onOpenChange, record, beneficiaryOptions, harvest
   );
 }
 
-function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions, refreshingOptions, onRefreshOptions, onSave }: {
+function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions, existingRecords, onViewExisting, refreshingOptions, onRefreshOptions, onSave, correctionMode = false, correctionContext }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   record?: ProductionRecord | null;
   beneficiaryOptions: BeneficiaryOption[];
+  existingRecords?: ProductionRecord[];
+  onViewExisting?: (record: ProductionRecord) => void;
   refreshingOptions?: boolean;
   onRefreshOptions?: () => void;
   onSave: (record: ProductionRecord) => void | Promise<void>;
+  correctionMode?: boolean;
+  correctionContext?: { slipNo: string; financeReason: string; beneficiaryName: string };
 }) {
-  const today = todayLocalDate();
   const blank = (): ProductionRecord => ({
     id: record?.id ?? 0,
-    date: record?.date ?? formatDateLabel(today),
+    recordNo: record?.recordNo ?? null,
+    date: record?.date ?? "",
+    createdAt: record?.createdAt ?? null,
     beneficiaryId: record?.beneficiaryId ?? null,
     beneficiary: record?.beneficiary ?? "",
     classA_big: record?.classA_big ?? 0,
@@ -1414,27 +1858,38 @@ function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions,
   });
   const [form, setForm] = useState<ProductionRecord>(blank);
   const [isSaving, setIsSaving] = useState(false);
+  const [possibleDuplicates, setPossibleDuplicates] = useState<ProductionRecord[]>([]);
 
   React.useEffect(() => {
     if (open) {
       setIsSaving(false);
       setForm(blank());
+      setPossibleDuplicates([]);
     }
   }, [open, record]);
 
   const setNumber = (key: keyof ProductionRecord, value: string) => {
     setForm({ ...form, [key]: Math.max(0, Number(value) || 0) });
   };
+  const quantityInputValue = (quantity: number): number | "" => correctionMode ? quantity : quantity || "";
 
   const submit = async () => {
     if (isSaving) return;
-    if (form.beneficiaryId === null) {
+    if (!correctionMode && form.beneficiaryId === null) {
       toast.error("Select a registered beneficiary.");
       return;
     }
     if (record && !form.editReason?.trim()) {
-      toast.error("Reason for editing is required");
+      toast.error(correctionMode ? "Correction reason is required." : "Reason for editing is required.");
       return;
+    }
+
+    if (!record) {
+      const matches = findPossibleProductionDuplicates(existingRecords ?? [], form.beneficiaryId, todaySystemDate());
+      if (matches.length > 0) {
+        setPossibleDuplicates(matches);
+        return;
+      }
     }
 
     try {
@@ -1442,6 +1897,11 @@ function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions,
       await onSave({ ...form });
       onOpenChange(false);
     } catch (error) {
+      if (error instanceof DuplicateProductionRecordError) {
+        setPossibleDuplicates(error.possibleDuplicates.map(mapProductionRecord));
+        return;
+      }
+
       toast.error(error instanceof Error ? error.message : "Unable to save production record.");
     } finally {
       setIsSaving(false);
@@ -1450,47 +1910,85 @@ function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions,
 
   return (
     <Dialog open={open} onOpenChange={(nextOpen) => !isSaving && onOpenChange(nextOpen)}>
-      <DialogContent className="w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto sm:max-w-4xl">
+      <DialogContent className="production-clerk-cursor-scope w-[calc(100vw-1rem)] max-h-[90dvh] overflow-y-auto sm:max-w-4xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-emerald-700">
-            <Plus className="h-5 w-5" />{record ? "Edit Production Boxes Record" : "New Production Boxes Record"}
+            <Plus className="h-5 w-5" />{correctionMode ? "Correct Flagged Production Record" : record ? "Edit Production Boxes Record" : "New Production Boxes Record"}
           </DialogTitle>
         </DialogHeader>
         <div className="space-y-4">
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div className="space-y-1">
-              <Label>Harvest Beneficiary <span className="text-red-500">*</span></Label>
-              <BeneficiarySelect
-                value={form.beneficiaryId}
-                options={withExistingBeneficiary(beneficiaryOptions, record)}
-                placeholder="Select beneficiary"
-                searchPlaceholder="Search beneficiaries..."
-                emptyMessage="No beneficiary found."
-                loading={refreshingOptions}
-                onOpen={onRefreshOptions}
-                onChange={(beneficiary) => setForm({ ...form, beneficiaryId: beneficiary.id, beneficiary: beneficiary.name })}
-              />
+          {correctionMode && correctionContext && (
+            <div className="space-y-2 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
+              <p><span className="font-medium">Payroll:</span> {correctionContext.slipNo} · {correctionContext.beneficiaryName}</p>
+              <p><span className="font-medium">Finance correction remarks:</span> {correctionContext.financeReason}</p>
+              <p className="text-xs text-amber-900">Beneficiary and production date are locked. Only the flagged record quantities can be corrected here.</p>
             </div>
-            <div className="space-y-1">
-              <Label>Production Date <span className="text-red-500">*</span></Label>
-              <DateInput value={parseDateInput(form.date)} onChange={(e) => setForm({ ...form, date: formatDateLabel(e.target.value) })} />
+          )}
+
+          {correctionMode ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="space-y-1">
+                <Label>Harvest Beneficiary</Label>
+                <div className="flex min-h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-slate-700">{form.beneficiary || correctionContext?.beneficiaryName || "Unavailable"}</div>
+              </div>
+              <div className="space-y-1">
+                <Label>Production Date</Label>
+                <div className="flex min-h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-slate-700">{form.date || "Unavailable"}</div>
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="space-y-1">
+                <Label>Harvest Beneficiary <span className="text-red-500">*</span></Label>
+                <BeneficiarySelect
+                  value={form.beneficiaryId}
+                  options={withExistingBeneficiary(beneficiaryOptions, record)}
+                  placeholder="Select beneficiary"
+                  searchPlaceholder="Search beneficiaries..."
+                  emptyMessage="No beneficiary found."
+                  loading={refreshingOptions}
+                  onOpen={onRefreshOptions}
+                  onChange={(beneficiary) => {
+                    setForm({ ...form, beneficiaryId: beneficiary.id, beneficiary: beneficiary.name });
+                    setPossibleDuplicates([]);
+                  }}
+                />
+              </div>
+              <div className="space-y-1">
+                {record ? (
+                  <>
+                    <Label>Production Date <span className="text-red-500">*</span></Label>
+                    <DateInput value={parseDateInput(form.date)} onChange={(e) => {
+                      setForm({ ...form, date: formatDateLabel(e.target.value) });
+                      setPossibleDuplicates([]);
+                    }} />
+                  </>
+                ) : (
+                  <>
+                    <Label>Production Record Reference</Label>
+                    <div className="flex min-h-9 items-center rounded-md border border-slate-200 bg-slate-50 px-3 text-sm text-slate-600">
+                      Generated automatically after saving
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="border rounded-md p-4 space-y-3 bg-emerald-50">
             <Label className="text-base text-emerald-700">Class A Boxes</Label>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
                 <Label className="text-sm">Big Hands</Label>
-                <Input type="number" value={form.classA_big || ""} onChange={(e) => setNumber("classA_big", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classA_big)} onChange={(e) => setNumber("classA_big", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
               <div className="space-y-1">
                 <Label className="text-sm">Small Hands</Label>
-                <Input type="number" value={form.classA_small || ""} onChange={(e) => setNumber("classA_small", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classA_small)} onChange={(e) => setNumber("classA_small", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
               <div className="space-y-1">
                 <Label className="text-sm">CPs</Label>
-                <Input type="number" value={form.classA_cp || ""} onChange={(e) => setNumber("classA_cp", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classA_cp)} onChange={(e) => setNumber("classA_cp", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
             </div>
           </div>
@@ -1500,15 +1998,15 @@ function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions,
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
                 <Label className="text-sm">Big Hands</Label>
-                <Input type="number" value={form.classB_big || ""} onChange={(e) => setNumber("classB_big", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classB_big)} onChange={(e) => setNumber("classB_big", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
               <div className="space-y-1">
                 <Label className="text-sm">Small Hands</Label>
-                <Input type="number" value={form.classB_small || ""} onChange={(e) => setNumber("classB_small", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classB_small)} onChange={(e) => setNumber("classB_small", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
               <div className="space-y-1">
                 <Label className="text-sm">CPs</Label>
-                <Input type="number" value={form.classB_cp || ""} onChange={(e) => setNumber("classB_cp", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+                <Input type="number" value={quantityInputValue(form.classB_cp)} onChange={(e) => setNumber("classB_cp", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
               </div>
             </div>
           </div>
@@ -1517,28 +2015,66 @@ function ProductionBoxesDialog({ open, onOpenChange, record, beneficiaryOptions,
             <Label className="text-base text-violet-700">Special Product</Label>
             <div className="space-y-1">
               <Label className="text-sm">Total Boxes / Quantity</Label>
-              <Input type="number" value={form.special || ""} onChange={(e) => setNumber("special", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
+              <Input type="number" value={quantityInputValue(form.special)} onChange={(e) => setNumber("special", e.target.value)} placeholder="0" className="bg-white production-clerk-number-input" />
             </div>
           </div>
 
           {record && (
             <div className="space-y-1">
-              <Label>Reason for Editing <span className="text-red-500">*</span></Label>
+              <Label>{correctionMode ? "Correction Reason" : "Reason for Editing"} <span className="text-red-500">*</span></Label>
               <Input
                 value={form.editReason ?? ""}
                 onChange={(event) => setForm({ ...form, editReason: event.target.value })}
-                placeholder="State why this production record needs correction"
+                placeholder={correctionMode ? "Explain the correction made to the flagged quantities" : "State why this production record needs correction"}
               />
+            </div>
+          )}
+
+          {possibleDuplicates.length > 0 && (
+            <div role="alert" className="space-y-3 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+              <div>
+                <p className="font-semibold">Duplicate Production Record</p>
+                <p className="mt-1 text-amber-900">
+                  A Production Boxes record already exists for this beneficiary and production date. Please edit the existing record instead of creating another.
+                </p>
+              </div>
+              <div className="max-h-40 space-y-2 overflow-y-auto">
+                {possibleDuplicates.map((duplicate) => (
+                  <div key={duplicate.id} className="rounded border border-amber-200 bg-white p-2">
+                    <div className="font-medium">
+                      {formatProductionBoxRecordReference(duplicate.recordNo, duplicate.id)}
+                    </div>
+                    <div className="text-xs text-slate-600">
+                      {duplicate.beneficiary} · {duplicate.date}
+                    </div>
+                    <div className="mt-1 text-xs text-slate-700">
+                      Class A: {duplicate.classA_big} / {duplicate.classA_small} / {duplicate.classA_cp}
+                      <span className="px-1">·</span>
+                      Class B: {duplicate.classB_big} / {duplicate.classB_small} / {duplicate.classB_cp}
+                      <span className="px-1">·</span>
+                      Special: {duplicate.special}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="mt-2 h-8 border-amber-300 px-2 text-xs text-amber-900 hover:bg-amber-100"
+                      onClick={() => onViewExisting?.(duplicate)}
+                    >
+                      <Eye className="mr-1 h-3.5 w-3.5" />View Existing Record
+                    </Button>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
           <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto">
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isSaving}>Cancel</Button>
-            <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submit} disabled={isSaving}>
+            <Button className="bg-emerald-600 hover:bg-emerald-700" onClick={submit} disabled={isSaving || possibleDuplicates.length > 0}>
               {isSaving ? (
                 <><Loader2 className="h-4 w-4 mr-1 animate-spin" />Saving</>
               ) : (
-                <><Save className="h-4 w-4 mr-1" />Save Record</>
+                <><Save className="h-4 w-4 mr-1" />{correctionMode ? "Save Correction" : "Save Record"}</>
               )}
             </Button>
           </div>

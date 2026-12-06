@@ -2,10 +2,10 @@
 
 namespace App\Http\Middleware;
 
+use App\Http\RequestSchemaMetadata;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Symfony\Component\HttpFoundation\Response;
 
 class EnsureUserHasRole
@@ -15,32 +15,34 @@ class EnsureUserHasRole
         $authenticatedUser = $request->user();
         abort_unless($authenticatedUser, 401, 'Authentication is required.');
 
-        if (! Schema::hasTable('users')) {
+        $schemaMetadata = RequestSchemaMetadata::forRequest($request);
+
+        if (! $schemaMetadata->hasTable('users')) {
             abort(403, 'User authorization could not be verified.');
         }
 
         $query = DB::table('users as users')
             ->where('users.id', $authenticatedUser->getAuthIdentifier());
 
-        if (Schema::hasColumn('users', 'role_id') && Schema::hasTable('roles')) {
+        if ($schemaMetadata->hasColumn('users', 'role_id') && $schemaMetadata->hasTable('roles')) {
             $query->leftJoin('roles', 'roles.id', '=', 'users.role_id');
             $roleSelect = 'roles.code as role';
-        } elseif (Schema::hasColumn('users', 'role')) {
+        } elseif ($schemaMetadata->hasColumn('users', 'role')) {
             $roleSelect = 'users.role as role';
         } else {
             abort(403, 'User authorization could not be verified.');
         }
 
-        if (Schema::hasColumn('users', 'is_active')) {
+        if ($schemaMetadata->hasColumn('users', 'is_active')) {
             $activeSelect = 'users.is_active as active';
-        } elseif (Schema::hasColumn('users', 'active')) {
+        } elseif ($schemaMetadata->hasColumn('users', 'active')) {
             $activeSelect = 'users.active as active';
         } else {
             abort(403, 'User account status could not be verified.');
         }
 
-        $nameColumn = Schema::hasColumn('users', 'full_name') ? 'full_name' : 'name';
-        abort_unless(Schema::hasColumn('users', $nameColumn), 403, 'User identity could not be verified.');
+        $nameColumn = $schemaMetadata->hasColumn('users', 'full_name') ? 'full_name' : 'name';
+        abort_unless($schemaMetadata->hasColumn('users', $nameColumn), 403, 'User identity could not be verified.');
 
         $query->selectRaw("users.id, users.{$nameColumn} as authenticated_name, {$roleSelect}, {$activeSelect}");
         $account = $query->first();
