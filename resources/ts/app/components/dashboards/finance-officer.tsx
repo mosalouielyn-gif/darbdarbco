@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { DarbcoLayout } from "../darbco-layout";
+import { DarbcoLayout, NotificationBellSlot } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -464,9 +464,12 @@ export function FinanceOfficerDashboard({ user, onLogout }: Props) {
       {active === "dashboard" && <Dashboard slips={slips} activities={validationActivities} goTo={setActive} onReview={(slip) => openReview(slip)} />}
       {payrollManagementActive && (
         <div className="space-y-4">
-          <div>
-            <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
-            <p className="text-muted-foreground">Validate submitted payrolls, review completed validations, and access payroll history.</p>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+              <p className="text-muted-foreground">Validate submitted payrolls, review completed validations, and access payroll history.</p>
+            </div>
+            <NotificationBellSlot />
           </div>
           <Tabs value={getFinancePayrollTab(active)} onValueChange={setActive}>
             <div className="overflow-x-auto pb-1">
@@ -522,7 +525,7 @@ function Dashboard({ slips, activities, goTo, onReview }: { slips: FoSlip[]; act
     <div className="space-y-6">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="flex items-center gap-2"><ShieldCheck className="h-6 w-6 text-emerald-700" />Finance Officer Dashboard</h1>
-        <div className="text-muted-foreground">{formatSystemDate()} • Period: {currentPeriod}</div>
+        <div className="flex items-center gap-3 text-muted-foreground"><span>{formatSystemDate()} • Period: {currentPeriod}</span><NotificationBellSlot /></div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
@@ -1508,9 +1511,12 @@ function Reports({ user, slips, activities }: { user: User; slips: FoSlip[]; act
 
   return (
     <div className="space-y-4">
-      <div>
+      <div className="flex items-start justify-between gap-4">
+        <div>
         <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Validation Reports</h1>
         <p className="text-muted-foreground">Filter reports by type and date range before previewing or downloading.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
       {!allowReportGeneration && (
         <Card className="border-amber-200 bg-amber-50">

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Toaster } from "./components/ui/sonner";
 import { Login } from "./components/login";
@@ -11,9 +11,11 @@ import { ROLE_LABELS, Role, User } from "./components/types";
 import { AppData, fetchAppData, fetchCurrentSession, logout } from "./lib/api";
 import { AppDataProvider } from "./lib/app-data-context";
 import { usePersistentState } from "./lib/use-persistent-state";
+import { clearAllSalesCartDrafts } from "./lib/sales-cart";
 
 export default function App() {
   const [user, setUser] = usePersistentState<User | null>("darbco.currentUser", null);
+  const previousUserIdRef = useRef<string | null | undefined>(undefined);
   const [data, setData] = useState<AppData | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
@@ -30,6 +32,17 @@ export default function App() {
 
     return () => window.removeEventListener("darbco:session-expired", handleSessionExpired);
   }, [setUser]);
+
+  useEffect(() => {
+    const currentUserId = user?.id ?? null;
+    const previousUserId = previousUserIdRef.current;
+
+    if (previousUserId !== undefined && previousUserId !== null && previousUserId !== currentUserId) {
+      clearAllSalesCartDrafts();
+    }
+
+    previousUserIdRef.current = currentUserId;
+  }, [user?.id]);
 
   useEffect(() => {
     let active = true;
@@ -84,6 +97,7 @@ export default function App() {
     } catch {
       // Clear the local dashboard state even if the server session has expired.
     } finally {
+      clearAllSalesCartDrafts();
       setUser(null);
       setData(null);
     }
@@ -99,7 +113,7 @@ export default function App() {
       {sessionReady && normalizedUser && (
         <AppDataProvider value={{ data, loading: loadingData, error: dataError }}>
           {normalizedUser.role === "production_clerk" && <ProductionClerkDashboard user={normalizedUser} onLogout={handleLogout} />}
-          {normalizedUser.role === "inventory_bookkeeper" && <InventoryBookkeeperDashboard user={normalizedUser} onLogout={handleLogout} />}
+          {normalizedUser.role === "inventory_bookkeeper" && <InventoryBookkeeperDashboard key={normalizedUser.id} user={normalizedUser} onLogout={handleLogout} />}
           {normalizedUser.role === "payroll_personnel" && <PayrollPersonnelDashboard user={normalizedUser} onLogout={handleLogout} />}
           {normalizedUser.role === "finance_officer" && <FinanceOfficerDashboard user={normalizedUser} onLogout={handleLogout} />}
           {normalizedUser.role === "manager_admin" && <ManagerAdminDashboard user={normalizedUser} onLogout={handleLogout} />}

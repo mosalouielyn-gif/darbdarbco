@@ -30,7 +30,7 @@ test("counts eligible beneficiaries once regardless of their production record c
   assert.equal(getAwaitingPreparationBeneficiaryCount(rows, "ready"), 2);
 });
 
-test("excludes beneficiaries with an existing payroll slip or a source requiring review", () => {
+test("matches preparation eligibility and includes approved beneficiaries with new sources", () => {
   const rows = [
     availabilityRow(1, 2),
     availabilityRow(2, 1, {
@@ -49,7 +49,7 @@ test("excludes beneficiaries with an existing payroll slip or a source requiring
     availabilityRow(7, 0),
   ];
 
-  assert.equal(getAwaitingPreparationBeneficiaryCount(rows, "ready"), 1);
+  assert.equal(getAwaitingPreparationBeneficiaryCount(rows, "ready"), 4);
 });
 
 test("keeps selected-period count unavailable while data loads or fails", () => {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import type { PayrollPricingPreview } from "../lib/api";
 import { formatPayrollPricingAmount, formatPayrollQuantity } from "../lib/payroll-pricing-display";
 import type { PayrollPricingSummaryDisplay } from "../lib/payroll-pricing-summary-display";
@@ -122,6 +123,25 @@ export function PayrollPricingBreakdown({
   onViewExistingPayroll?: () => void;
 }) {
   const hasLoadedEligibleSources = hasEligibleSources ?? preview !== null;
+  const productionSourceKeys = preview?.sources.map((source) => `${source.source_table}:${source.source_record_id}`) ?? [];
+  const [expandedSourceKeys, setExpandedSourceKeys] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    setExpandedSourceKeys(new Set(productionSourceKeys.length === 1 ? productionSourceKeys : []));
+  }, [preview?.sources, compactCorrectionView]);
+
+  const productionSourceCount = preview?.sources.length ?? 0;
+  const hasMultipleProductionSources = productionSourceCount > 1;
+  const allProductionSourcesExpanded = hasMultipleProductionSources
+    && productionSourceKeys.every((sourceKey) => expandedSourceKeys.has(sourceKey));
+  const totalProductionBoxes = preview?.sources.reduce((total, source) => (
+    total + categories.reduce((sourceTotal, [key]) => sourceTotal + (source.categories[key]?.quantity ?? 0), 0)
+  ), 0) ?? 0;
+
+  const setAllProductionSourcesExpanded = (expanded: boolean) => {
+    setExpandedSourceKeys(new Set(expanded ? productionSourceKeys : []));
+  };
+
   return (
     <div className="space-y-3">
       {existingSubmittedPayrollSlipNo && (
@@ -154,7 +174,7 @@ export function PayrollPricingBreakdown({
       )}
       {!existingSubmittedPayrollSlipNo && !productionLoading && !productionError && hasProductionContext && !hasLoadedEligibleSources && (
         <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-          No available production records for this beneficiary and payroll period.
+          No production records are available for this beneficiary and payroll period.
         </p>
       )}
       {!existingSubmittedPayrollSlipNo && !productionLoading && !productionError && hasLoadedEligibleSources && loading && (
@@ -175,8 +195,53 @@ export function PayrollPricingBreakdown({
       )}
       {!existingSubmittedPayrollSlipNo && !productionLoading && !productionError && hasLoadedEligibleSources && preview && (
         <>
-          <div className="overflow-hidden rounded-md border border-slate-200 divide-y divide-slate-200">
-            {preview.sources.map((source) => {
+          {productionSourceCount === 0 ? (
+            <p role="status" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+              No production records are available for this beneficiary and payroll period.
+            </p>
+          ) : (
+            <>
+              {hasMultipleProductionSources && (
+                <div aria-label="Production summary" className="grid grid-cols-1 gap-px overflow-hidden rounded-md border border-slate-200 bg-slate-200 sm:grid-cols-3">
+                  <div className="bg-slate-50 px-3 py-2.5">
+                    <p className="text-xs font-medium text-slate-500">Included Production Records</p>
+                    <p className="mt-1 text-base font-semibold tabular-nums text-slate-900">{formatPayrollQuantity(productionSourceCount)}</p>
+                  </div>
+                  <div className="bg-slate-50 px-3 py-2.5 sm:text-right">
+                    <p className="text-xs font-medium text-slate-500">Total Boxes</p>
+                    <p className="mt-1 text-base font-semibold tabular-nums text-slate-900">{formatPayrollQuantity(totalProductionBoxes)}</p>
+                  </div>
+                  <div className="bg-emerald-50/70 px-3 py-2.5 sm:text-right">
+                    <p className="text-xs font-medium text-emerald-800">Total Gross Income</p>
+                    <p className="mt-1 text-base font-semibold tabular-nums text-emerald-900">
+                      {formatPayrollPricingAmount(preview.settlement.gross_php, "PHP")}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {hasMultipleProductionSources && (
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <Button type="button" variant="ghost" size="sm" disabled={allProductionSourcesExpanded} onClick={() => setAllProductionSourcesExpanded(true)}>
+                    <ChevronDown className="mr-1 h-4 w-4" />
+                    Expand all
+                  </Button>
+                  <Button type="button" variant="ghost" size="sm" disabled={expandedSourceKeys.size === 0} onClick={() => setAllProductionSourcesExpanded(false)}>
+                    <ChevronUp className="mr-1 h-4 w-4" />
+                    Collapse all
+                  </Button>
+                </div>
+              )}
+
+              <div className="overflow-hidden rounded-md border border-slate-200 divide-y divide-slate-200">
+                {preview.sources.map((source) => {
+                  const sourceKey = `${source.source_table}:${source.source_record_id}`;
+                  const sourceIsExpanded = productionSourceCount === 1 || expandedSourceKeys.has(sourceKey);
+                  const sourceTotalBoxes = categories.reduce(
+                    (total, [key]) => total + (source.categories[key]?.quantity ?? 0),
+                    0,
+                  );
+                  const sourceDetailsId = `payroll-production-details-${source.source_table}-${source.source_record_id}`;
               const shortVersionId = source.applied_rate_version_id.length > 14
                 ? `${source.applied_rate_version_id.slice(0, 8)}…${source.applied_rate_version_id.slice(-4)}`
                 : source.applied_rate_version_id;
@@ -191,33 +256,66 @@ export function PayrollPricingBreakdown({
                 : false;
 
               return (
-                <section key={`${source.source_table}:${source.source_record_id}`} className="min-w-0">
-                  <header className="flex flex-col gap-1.5 bg-slate-50 px-3 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                    <div className="min-w-0">
-                      {compactCorrectionView && <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">Production Reference</p>}
-                      <h4 className="break-words text-sm font-semibold text-slate-900">
-                        {source.source_reference}
-                      </h4>
-                      <p className="text-xs text-muted-foreground">
-                        Production Date · {source.production_date}
+                <section key={sourceKey} className="min-w-0">
+                  {hasMultipleProductionSources ? (
+                    <button
+                      type="button"
+                      aria-expanded={sourceIsExpanded}
+                      aria-controls={sourceDetailsId}
+                      onClick={() => setExpandedSourceKeys((current) => {
+                        const next = new Set(current);
+                        if (next.has(sourceKey)) {
+                          next.delete(sourceKey);
+                        } else {
+                          next.add(sourceKey);
+                        }
+                        return next;
+                      })}
+                      className="grid w-full grid-cols-1 items-center gap-3 bg-slate-50 px-3 py-3 text-left transition-colors hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 sm:grid-cols-[minmax(0,1.15fr)_repeat(3,minmax(7rem,auto))] sm:gap-4"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        {sourceIsExpanded ? <ChevronUp className="h-4 w-4 shrink-0 text-emerald-700" /> : <ChevronDown className="h-4 w-4 shrink-0 text-emerald-700" />}
+                        <div className="min-w-0">
+                          <h4 className="break-words text-sm font-semibold text-slate-900">{source.production_date}</h4>
+                          <p className="break-all text-xs text-muted-foreground">{source.source_reference}</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 sm:block sm:text-right">
+                        <span className="text-xs text-muted-foreground sm:block">Total Boxes</span>
+                        <span className="text-sm font-semibold tabular-nums text-slate-900">{formatPayrollQuantity(sourceTotalBoxes)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 sm:block sm:text-right">
+                        <span className="text-xs text-muted-foreground sm:block">USD-to-PHP</span>
+                        <span className="whitespace-nowrap text-sm font-medium tabular-nums text-slate-800">1 USD = {formatPayrollPricingAmount(source.usd_to_php_rate, "PHP")}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 sm:block sm:text-right">
+                        <span className="text-xs text-muted-foreground sm:block">Gross Income</span>
+                        <span className="whitespace-nowrap text-sm font-semibold tabular-nums text-emerald-800">{formatPayrollPricingAmount(source.source_gross_php_exact, "PHP")}</span>
+                      </div>
+                    </button>
+                  ) : (
+                    <header className="flex flex-col gap-2 bg-slate-50 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                      <div className="min-w-0">
+                        <h4 className="break-words text-sm font-semibold text-slate-900">{source.production_date}</h4>
+                        <p className="break-all text-xs text-muted-foreground">{source.source_reference}</p>
+                      </div>
+                      <p className="shrink-0 text-sm font-medium tabular-nums text-slate-800">
+                        1 USD = {formatPayrollPricingAmount(source.usd_to_php_rate, "PHP")}
                       </p>
-                      {!compactCorrectionView && (
-                        <p className="text-xs text-muted-foreground">
-                          <span
-                            className="payroll-pricing-rate-version ml-2 inline-block max-w-full truncate align-bottom"
-                            title={`Rate version ${source.applied_rate_version_id}`}
-                            aria-label={`Rate version ${source.applied_rate_version_id}`}
-                          >
-                            · Rate version {shortVersionId}
-                          </span>
-                          <span> · Effective {source.rate_effective_date}</span>
-                        </p>
-                      )}
-                    </div>
-                    <p className="shrink-0 text-sm font-medium tabular-nums text-slate-800">
-                      1 USD = {formatPayrollPricingAmount(source.usd_to_php_rate, "PHP")}
-                    </p>
-                  </header>
+                    </header>
+                  )}
+                  {sourceIsExpanded && (
+                    <div id={sourceDetailsId}>
+                      <div className="flex flex-col gap-1 border-b border-slate-200 bg-white px-3 py-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                        <span
+                          className="payroll-pricing-rate-version break-all"
+                          title={`Rate version ${source.applied_rate_version_id}`}
+                          aria-label={`Rate version ${source.applied_rate_version_id}`}
+                        >
+                          Rate version {shortVersionId}
+                        </span>
+                        <span>Effective {source.rate_effective_date}</span>
+                      </div>
                   {sourceCorrection && (
                     <div
                       aria-label={`Correction details for ${source.source_reference}`}
@@ -298,16 +396,22 @@ export function PayrollPricingBreakdown({
                       </tbody>
                     </table>
                   </div>
-                  <div className="flex items-center justify-between gap-4 border-t border-slate-200 px-3 py-2 text-sm">
-                    <span className="font-medium text-slate-700">Harvest Gross</span>
-                    <span className="whitespace-nowrap text-right font-semibold tabular-nums text-emerald-800">
-                      {formatPayrollPricingAmount(source.source_gross_php_exact, "PHP")}
-                    </span>
-                  </div>
+                  {!hasMultipleProductionSources && (
+                    <div className="flex items-center justify-between gap-4 border-t border-slate-200 px-3 py-2 text-sm">
+                      <span className="font-medium text-slate-700">Harvest Gross</span>
+                      <span className="whitespace-nowrap text-right font-semibold tabular-nums text-emerald-800">
+                        {formatPayrollPricingAmount(source.source_gross_php_exact, "PHP")}
+                      </span>
+                    </div>
+                  )}
+                    </div>
+                  )}
                 </section>
               );
             })}
-          </div>
+              </div>
+            </>
+          )}
         </>
       )}
     </div>
@@ -396,16 +500,9 @@ export function PayrollPricingSummary({
               {formatPayrollPricingAmount(summary.netPhp, "PHP")}
             </span>
           </div>
-          {compactCorrectionView ? (
+          {compactCorrectionView && (
             <div className="text-xs leading-4 text-amber-800">
               Provisional HALF_UP demo calculation only; not official DARBCO settlement policy. Saved payrolls are recalculated and validated by the server.
-            </div>
-          ) : (
-            <div className="space-y-0.5 text-xs leading-4">
-              <p className="text-amber-800">
-                This uses the proposed HALF_UP demo policy for dummy-data testing; it is not official DARBCO settlement policy.
-              </p>
-              <p className="text-muted-foreground">The saved payroll is recalculated and validated by the server.</p>
             </div>
           )}
         </>

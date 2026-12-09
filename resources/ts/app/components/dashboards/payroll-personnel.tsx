@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo, type Dispatch, type SetStateAction } from "react";
-import { DarbcoLayout } from "../darbco-layout";
+import { useState, useEffect, useMemo, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { DarbcoLayout, NotificationBellSlot } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -24,13 +24,13 @@ import {
   fetchAllPayrollProductionSources,
   fetchPayrollProductionAvailability,
   fetchPayrollSlip,
-  fetchPayrollSlipStatistics,
+  fetchPayrollPersonnelDashboard,
   fetchPayrollPricingPreview,
   submitPayrollSlip,
   updatePayrollSlip,
   type AppNotification,
   type PayrollProductionAvailabilityRow,
-  type PayrollSlipStatistics,
+  type PayrollPersonnelDashboardResponse,
 } from "../../lib/api";
 import { getAwaitingPreparationBeneficiaryCount } from "../../lib/payroll-preparation-count";
 import { getPayrollManagementSlipDisplay } from "../../lib/payroll-management-display";
@@ -208,13 +208,17 @@ export function PayrollPersonnelDashboard({ user, onLogout }: Props) {
           availabilityLoading={availabilityLoading}
           availabilityError={availabilityError}
           onRefreshAvailability={() => setAvailabilityReloadKey((current) => current + 1)}
+          onOpenPayroll={(slipId, action) => void openExistingPayroll(slipId, action)}
         />
       )}
       {isPayrollPersonnelPageId(active) && (
         <div className="space-y-4">
-          <div>
-            <h1 className="flex items-center gap-2"><Calculator className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
-            <p className="text-muted-foreground text-sm">Prepare payrolls, address returned corrections, and view payroll history.</p>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h1 className="flex items-center gap-2"><Calculator className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+              <p className="text-muted-foreground text-sm">Prepare payrolls, address returned corrections, and view payroll history.</p>
+            </div>
+            <NotificationBellSlot />
           </div>
           <Tabs value={getPayrollPersonnelTab(active)} onValueChange={(tab) => setActive(getPayrollPersonnelPageId(tab))}>
             <TabsList className="grid w-full grid-cols-1 items-stretch gap-2 rounded-none bg-transparent p-0 sm:grid-cols-2 xl:grid-cols-4">
@@ -272,8 +276,7 @@ export function PayrollPersonnelDashboard({ user, onLogout }: Props) {
   );
 }
 
-function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriods, availabilityRows, availabilityLoading, availabilityError, onRefreshAvailability }: {
-  onNavigate: (id: string) => void;
+function Dashboard({ selectedPeriod, onPeriodChange, supportedPeriods, availabilityRows, availabilityLoading, availabilityError, onRefreshAvailability, onOpenPayroll }: {
   selectedPeriod: string;
   onPeriodChange: (period: string) => void;
   supportedPeriods: string[];
@@ -281,43 +284,56 @@ function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriod
   availabilityLoading: boolean;
   availabilityError: string;
   onRefreshAvailability: () => void;
+  onOpenPayroll: (slipId: number, action: "edit" | "view") => void;
 }) {
-  const [statistics, setStatistics] = useState<PayrollSlipStatistics | null>(null);
+  const [dashboardData, setDashboardData] = useState<PayrollPersonnelDashboardResponse | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
+    const abortController = new AbortController();
     let active = true;
     let refreshing = false;
+    setDashboardData(null);
+    setDashboardError("");
+    setDashboardLoading(true);
 
-    const refreshStatistics = async () => {
-      if (refreshing || document.visibilityState === "hidden") {
+    const refreshDashboard = async () => {
+      if (!active || refreshing || document.visibilityState === "hidden") {
         return;
       }
 
       refreshing = true;
       try {
-        const nextStatistics = await fetchPayrollSlipStatistics();
+        const nextDashboardData = await fetchPayrollPersonnelDashboard(selectedPeriod, abortController.signal);
         if (active) {
-          setStatistics(nextStatistics);
+          setDashboardData(nextDashboardData);
+          setDashboardError("");
         }
-      } catch {
-        // Keep the last successful database snapshot displayed when a refresh fails.
+      } catch (error) {
+        if (active && !abortController.signal.aborted) {
+          setDashboardError(error instanceof Error ? error.message : "Unable to load the payroll dashboard.");
+        }
       } finally {
+        if (active) setDashboardLoading(false);
         refreshing = false;
       }
     };
 
-    void refreshStatistics();
-    const intervalId = window.setInterval(() => void refreshStatistics(), 15000);
-    window.addEventListener("focus", refreshStatistics);
-    document.addEventListener("visibilitychange", refreshStatistics);
+    void refreshDashboard();
+    const intervalId = window.setInterval(() => void refreshDashboard(), 30000);
+    window.addEventListener("focus", refreshDashboard);
+    document.addEventListener("visibilitychange", refreshDashboard);
 
     return () => {
       active = false;
+      abortController.abort();
       window.clearInterval(intervalId);
-      window.removeEventListener("focus", refreshStatistics);
-      document.removeEventListener("visibilitychange", refreshStatistics);
+      window.removeEventListener("focus", refreshDashboard);
+      document.removeEventListener("visibilitychange", refreshDashboard);
     };
-  }, []);
+  }, [selectedPeriod, refreshKey]);
 
   const availabilitySummaryState = availabilityError
     ? "error"
@@ -328,17 +344,27 @@ function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriod
     availabilityRows,
     availabilitySummaryState,
   );
+  const handleRefresh = () => {
+    onRefreshAvailability();
+    setRefreshKey((current) => current + 1);
+  };
+  const financialSummary = dashboardData?.financial_summary;
+  const returnedPayrolls = dashboardData?.action_required ?? [];
+  const recentPayrolls = dashboardData?.recent_payrolls ?? [];
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <h1 className="flex items-center gap-2">
-          <LayoutDashboard className="h-6 w-6 text-emerald-700" />Payroll Dashboard
-        </h1>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+      <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+        <div className="min-w-0">
+          <h1 className="flex items-center gap-2">
+            <LayoutDashboard className="h-6 w-6 text-emerald-700" />Payroll Dashboard
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">Monitor payroll preparation, corrections, and processing progress.</p>
+        </div>
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center xl:justify-end">
           <span className="text-sm text-muted-foreground">{formatSystemDate()}</span>
           <Select value={selectedPeriod} onValueChange={onPeriodChange}>
-            <SelectTrigger aria-label="Payroll period for awaiting preparation" className="h-9 w-full sm:w-52">
+            <SelectTrigger aria-label="Payroll period" className="h-9 w-full sm:w-52">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -347,12 +373,10 @@ function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriod
               ))}
             </SelectContent>
           </Select>
-          <Button type="button" variant="outline" size="sm" className="h-9" onClick={onRefreshAvailability} disabled={availabilityLoading}>
-            {availabilityLoading ? "Refreshing…" : "Refresh"}
+          <Button type="button" variant="outline" size="sm" className="h-9" onClick={handleRefresh} disabled={availabilityLoading || dashboardLoading}>
+            {availabilityLoading || dashboardLoading ? "Refreshing…" : "Refresh"}
           </Button>
-          <Button type="button" variant="outline" className="h-9 border-emerald-200 text-emerald-700 hover:bg-emerald-50" onClick={() => onNavigate("work")}>
-            Go to Payroll Management
-          </Button>
+          <NotificationBellSlot />
         </div>
       </div>
 
@@ -366,42 +390,190 @@ function Dashboard({ onNavigate, selectedPeriod, onPeriodChange, supportedPeriod
               ? "Selected period unavailable"
               : `Eligible beneficiaries · ${selectedPeriod}`}
           color="amber"
+          icon={<Calculator className="h-5 w-5" />}
         />
         <KpiCard
           label="Draft Payroll"
-          value={statistics ? String(statistics.pending) : "—"}
-          subtext="Saved draft slips · all periods"
+          value={dashboardData ? String(dashboardData.counts.draft) : "—"}
+          subtext={`Saved draft slips · ${selectedPeriod}`}
           color="violet"
+          icon={<FileText className="h-5 w-5" />}
         />
         <KpiCard
           label="For Validation"
-          value={statistics ? String(statistics.for_validation) : "—"}
-          subtext="Submitted to Finance · all periods"
-          color="violet"
+          value={dashboardData ? String(dashboardData.counts.for_validation) : "—"}
+          subtext={`Submitted to Finance · ${selectedPeriod}`}
+          color="sky"
+          icon={<Send className="h-5 w-5" />}
         />
         <KpiCard
           label="Approved Payroll"
-          value={statistics ? String(statistics.approved) : "—"}
-          subtext="Ready for release · all periods"
+          value={dashboardData ? String(dashboardData.counts.approved) : "—"}
+          subtext={`Final approval complete · ${selectedPeriod}`}
           color="emerald"
+          icon={<Wallet className="h-5 w-5" />}
         />
       </div>
+
+      <div className="grid grid-cols-1 items-stretch gap-4 xl:grid-cols-2">
+        <Card className="h-full border-slate-200 shadow-sm">
+          <div className="px-5 pt-5">
+            <h2 className="font-semibold">Payroll Financial Summary</h2>
+            <p className="mt-1 text-sm text-muted-foreground">Approved payrolls · {selectedPeriod}</p>
+          </div>
+          <div className="grid grid-cols-1 gap-3 p-5 sm:grid-cols-3">
+            <FinancialSummaryMetric
+              label="Total Gross Income"
+              value={financialSummary ? formatPayrollCurrencyAmount(financialSummary.gross_income, "PHP") : "—"}
+            />
+            <FinancialSummaryMetric
+              label="Total Deductions"
+              value={financialSummary ? formatPayrollCurrencyAmount(financialSummary.total_deductions, "PHP") : "—"}
+            />
+            <FinancialSummaryMetric
+              label="Total Net Payroll"
+              value={financialSummary ? formatPayrollCurrencyAmount(financialSummary.net_payroll, "PHP") : "—"}
+              emphasize
+            />
+          </div>
+        </Card>
+
+        <Card className="h-full border-slate-200 shadow-sm">
+          <div className="px-5 pt-5">
+            <h2 className="font-semibold">Payrolls Requiring Correction</h2>
+            <p className="mt-1 text-sm text-muted-foreground">Returned payroll slips · {selectedPeriod}</p>
+          </div>
+          <div className="p-5 pt-4">
+            {dashboardError && !dashboardData ? (
+              <p className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">{dashboardError}</p>
+            ) : dashboardLoading && !dashboardData ? (
+              <p className="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-sm text-muted-foreground">Loading payroll records…</p>
+            ) : returnedPayrolls.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-emerald-200 bg-emerald-50/60 px-4 py-7 text-center">
+                <p className="font-semibold text-emerald-900">No returned payrolls</p>
+                <p className="mt-1 text-sm text-muted-foreground">No payroll slips require correction at this time.</p>
+              </div>
+            ) : (
+              <div className="max-h-[360px] space-y-3 overflow-y-auto pr-1">
+                {returnedPayrolls.map((record) => (
+                  <div key={record.id} className="flex flex-col gap-3 rounded-lg border border-amber-200/80 bg-amber-50/50 p-3 sm:flex-row sm:items-start sm:justify-between">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="font-semibold text-slate-900">{record.slip_no}</span>
+                        <Badge className="border-transparent bg-amber-100 text-amber-800">Returned for Correction</Badge>
+                      </div>
+                      <p className="mt-1 text-sm text-slate-700">{record.beneficiary_name}</p>
+                      <p className="mt-1 text-xs text-muted-foreground">Returned Date: {formatDashboardDate(record.returned_at)}</p>
+                      <p className="mt-2 break-words text-sm text-slate-600">{record.return_remarks?.trim() || record.return_reason?.trim() || "Review the requested corrections in this payroll slip."}</p>
+                    </div>
+                    <Button type="button" size="sm" className="shrink-0 self-start" onClick={() => onOpenPayroll(record.id, "edit")}>
+                      <Edit className="h-4 w-4" />Review &amp; Correct
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      <Card className="border-slate-200 shadow-sm">
+        <div className="px-5 pt-5">
+          <h2 className="font-semibold">Recent Payroll Activities</h2>
+          <p className="mt-1 text-sm text-muted-foreground">Latest payroll records · {selectedPeriod}</p>
+        </div>
+        <div className="overflow-x-auto p-5 pt-4">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Payroll Slip No.</TableHead>
+                <TableHead>Beneficiary Name</TableHead>
+                <TableHead className="whitespace-nowrap">Last Updated</TableHead>
+                <TableHead className="whitespace-nowrap text-right">Net Income</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {dashboardError && !dashboardData ? (
+                <TableRow><TableCell colSpan={6} className="h-24 text-center text-rose-700">{dashboardError}</TableCell></TableRow>
+              ) : dashboardLoading && !dashboardData ? (
+                <TableRow><TableCell colSpan={6} className="h-24 text-center text-muted-foreground">Loading payroll records…</TableCell></TableRow>
+              ) : recentPayrolls.length === 0 ? (
+                <TableRow><TableCell colSpan={6} className="h-24 text-center text-muted-foreground">No payroll records for {selectedPeriod}.</TableCell></TableRow>
+              ) : (
+                recentPayrolls.map((record) => (
+                  <TableRow key={record.id}>
+                    <TableCell className="font-medium">{record.slip_no}</TableCell>
+                    <TableCell>{record.beneficiary_name}</TableCell>
+                    <TableCell className="whitespace-nowrap">{record.updated_at ? formatDatabaseDateTime(record.updated_at, { month: "short" }) : "—"}</TableCell>
+                    <TableCell className="whitespace-nowrap text-right font-medium">{formatPayrollCurrencyAmount(record.net_income, "PHP")}</TableCell>
+                    <TableCell><PayrollDashboardStatusBadge validationStatus={record.validation_status} approvalStatus={record.approval_status} /></TableCell>
+                    <TableCell className="text-right">
+                      <Button type="button" size="sm" variant="outline" onClick={() => onOpenPayroll(record.id, "view")}>
+                        <Eye className="h-4 w-4" />View
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      </Card>
     </div>
   );
 }
-function KpiCard({ label, value, subtext, color }: any) {
-  const bgColor = color === "emerald" ? "bg-emerald-100" : color === "amber" ? "bg-amber-100" : "bg-violet-100";
-  const textColor = color === "emerald" ? "text-emerald-700" : color === "amber" ? "text-amber-700" : "text-violet-700";
+function KpiCard({ label, value, subtext, color, icon }: { label: string; value: string; subtext: string; color: "amber" | "violet" | "sky" | "emerald"; icon: ReactNode }) {
+  const colorClasses = {
+    amber: { background: "bg-amber-100", text: "text-amber-700" },
+    violet: { background: "bg-violet-100", text: "text-violet-700" },
+    sky: { background: "bg-sky-100", text: "text-sky-700" },
+    emerald: { background: "bg-emerald-100", text: "text-emerald-700" },
+  }[color];
 
   return (
-    <Card>
-      <CardContent className="p-5">
-        <div className="text-muted-foreground text-xs mb-1">{label}</div>
-        <div className={`break-words text-2xl font-bold sm:text-3xl ${textColor}`}>{value}</div>
-        <div className="text-xs text-muted-foreground mt-1">{subtext}</div>
+    <Card className="h-full border-slate-200 shadow-sm">
+      <CardContent className="flex h-full items-start gap-4 p-5">
+        <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full ${colorClasses.background} ${colorClasses.text}`} aria-hidden="true">
+          {icon}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 text-xs text-muted-foreground">{label}</div>
+          <div className={`break-words text-2xl font-bold sm:text-3xl ${colorClasses.text}`}>{value}</div>
+          <div className="mt-1 text-xs text-muted-foreground">{subtext}</div>
+        </div>
       </CardContent>
     </Card>
   );
+}
+
+function FinancialSummaryMetric({ label, value, emphasize = false }: { label: string; value: string; emphasize?: boolean }) {
+  return (
+    <div className={emphasize ? "rounded-lg border border-emerald-200 bg-emerald-50 p-4" : "rounded-lg border border-slate-200 bg-slate-50/70 p-4"}>
+      <p className={emphasize ? "text-xs font-medium text-emerald-800" : "text-xs font-medium text-muted-foreground"}>{label}</p>
+      <p className={emphasize ? "mt-2 break-words text-xl font-bold text-emerald-800 sm:text-2xl" : "mt-2 break-words text-lg font-semibold text-slate-900"}>{value}</p>
+    </div>
+  );
+}
+
+function PayrollDashboardStatusBadge({ validationStatus, approvalStatus }: { validationStatus: string; approvalStatus: string }) {
+  const status = getPayrollWorkflowStatusDisplay(validationStatus, approvalStatus);
+  const toneClass = {
+    draft: "bg-violet-100 text-violet-800",
+    finance: "bg-sky-100 text-sky-800",
+    manager: "bg-amber-100 text-amber-800",
+    approved: "bg-emerald-100 text-emerald-800",
+    returned: "bg-rose-100 text-rose-800",
+    rejected: "bg-slate-100 text-slate-700",
+    unknown: "bg-slate-100 text-slate-700",
+  }[status.tone];
+
+  return <Badge className={`border-transparent ${toneClass}`}>{status.label}</Badge>;
+}
+
+function formatDashboardDate(value: string | null): string {
+  return value ? formatSystemDate(databaseDateKey(value), { month: "short" }) : "—";
 }
 
 function CurrencyInput({ value, onChange, label }: { value: string; onChange: (value: string) => void; label: string }) {
@@ -1276,6 +1448,7 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
             </h1>
             <p className="text-muted-foreground text-sm">{mode === "history" ? "Approved beneficiary payroll records." : mode === "returned" ? "Payroll slips returned by Finance that require correction." : "Create drafts and submit payroll records for validation."}</p>
           </div>
+          <NotificationBellSlot />
         </div>
       ) : null}
 
@@ -2179,12 +2352,15 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSel
             className={`scroll-mt-8 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${correctionSectionClassName("payroll-correction-production-section")}`}
           >
             <CardHeader className="p-4 pb-2">
-              <div className="flex items-center justify-between">
-                <div className="flex flex-wrap items-center gap-2">
-                  <CardTitle className="text-base text-emerald-700">{isReturnedCorrection ? "Production Records" : "Production Records from Production Clerk"}</CardTitle>
-                  {correctionNeedsReviewBadge("payroll-correction-production-section")}
+              <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <CardTitle className="text-base text-emerald-700">Production Records</CardTitle>
+                    {correctionNeedsReviewBadge("payroll-correction-production-section")}
+                  </div>
+                  <p className="mt-1 text-sm text-muted-foreground">Production records included in this beneficiary&apos;s payroll preparation.</p>
                 </div>
-                <p className="text-xs text-muted-foreground">Read-only</p>
+                <p className="shrink-0 text-xs text-muted-foreground">Read-only</p>
               </div>
             </CardHeader>
             <CardContent className="p-4 pt-2 space-y-3">

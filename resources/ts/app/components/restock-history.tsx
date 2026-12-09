@@ -24,6 +24,8 @@ export interface RestockHistoryRecord {
   reviewedBy: string;
   dateRequested: string;
   dateFinalized: string;
+  decisionDate?: string;
+  deliveryDate?: string;
   finalStatus: RestockHistoryStatus;
   reason: string;
   notes: string;
@@ -181,74 +183,32 @@ export function RestockHistory({ records, compact = false, showPageHeader = true
         {compact ? (
           viewing && <CompactRestockHistoryDetails record={viewing} onClose={() => setViewing(null)} />
         ) : (
-          <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col gap-4 overflow-hidden sm:!max-w-[760px]">
-            <DialogHeader className="shrink-0 pr-8">
-              <DialogTitle className="flex items-center gap-2 text-emerald-800"><History className="h-5 w-5" />Restock History Details</DialogTitle>
-              <DialogDescription>Read-only historical restock record.</DialogDescription>
-            </DialogHeader>
-            {viewing && (
-              <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
-                <section aria-labelledby="restock-request-overview" className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-4">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="min-w-0">
-                      <h3 id="restock-request-overview" className="text-xs font-semibold uppercase tracking-wide text-emerald-800">Request Overview</h3>
-                      <h2 className="mt-1 break-words text-xl font-semibold text-slate-950">{historyValue(viewing.materialName)}</h2>
-                      <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-1 text-sm sm:grid-cols-2">
-                        <HistoryField label="Request ID" value={viewing.id} />
-                        <HistoryField label="Category" value={viewing.category} />
-                      </dl>
-                    </div>
-                    <RestockHistoryBadge status={viewing.finalStatus} />
-                  </div>
-                </section>
-
-                <section aria-labelledby="restock-quantity-summary" className="space-y-2 border-b border-slate-200 pb-4">
-                  <h3 id="restock-quantity-summary" className="text-sm font-semibold text-slate-900">Quantity Summary</h3>
-                  <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                    <QuantitySummaryField label="Requested Quantity" value={displayHistoryQuantity(viewing.requestedQuantity)} />
-                    <QuantitySummaryField label="Actual Quantity Received" value={viewing.finalStatus === "Delivered" ? displayHistoryQuantity(viewing.actualQuantityReceived) : "N/A"} />
-                    <QuantitySummaryField label="Quantity Difference" value={viewing.finalStatus === "Delivered" ? displayQuantityDifference(viewing.requestedQuantity, viewing.actualQuantityReceived) : "N/A"} />
-                  </dl>
-                  <p className="text-xs text-muted-foreground">Difference is actual received minus requested quantity.</p>
-                </section>
-
-                <section aria-labelledby="restock-request-information" className="space-y-2 border-b border-slate-200 pb-4">
-                  <h3 id="restock-request-information" className="text-sm font-semibold text-slate-900">Request Information</h3>
-                  <dl className="grid grid-cols-1 gap-x-8 gap-y-2 sm:grid-cols-2">
-                    <HistoryField label="Initial Stock" value={displayHistoryQuantity(viewing.currentQuantityAtRequest)} />
-                    <HistoryField label="Minimum Stock at Request" value={displayHistoryQuantity(viewing.minimumStockAtRequest)} />
-                    <HistoryField label="Requested By" value={viewing.requestedBy} />
-                    <HistoryField label="Reviewed By" value={viewing.reviewedBy} />
-                    <HistoryField label="Date Requested" value={viewing.dateRequested} />
-                    <HistoryField label="Date Finalized" value={viewing.dateFinalized} />
-                    <HistoryField label="Priority" value={`${viewing.priority || "Normal"} Priority`} />
-                  </dl>
-                </section>
-
-                <section aria-labelledby="restock-remarks" className="space-y-3">
-                  <h3 id="restock-remarks" className="text-sm font-semibold text-slate-900">Remarks and Supporting Details</h3>
-                  <div className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
-                    <HistoryNote label="Reason for Restock" value={viewing.reason} />
-                    <HistoryNote label="Additional Notes" value={viewing.notes} />
-                    <HistoryNote label="Decision Notes" value={viewing.decisionNotes} />
-                    {viewing.managerDecision && (
-                      <>
-                        <HistoryField label="Manager Decision" value={viewing.managerDecision.decision} />
-                        <HistoryField label="Returned By" value={viewing.managerDecision.returnedBy} />
-                        <HistoryField label="Date Returned" value={viewing.managerDecision.dateReturned} />
-                        {viewing.managerDecision.reason !== viewing.decisionNotes && (
-                          <HistoryNote label="Manager Decision Reason" value={viewing.managerDecision.reason} />
-                        )}
-                      </>
-                    )}
-                    <HistoryField label="Delivery Reference" value={viewing.deliveryReference} />
-                    <HistoryNote label="Delivery Notes" value={viewing.deliveryNotes} />
-                  </div>
-                </section>
-              </div>
-            )}
-            <DialogFooter className="shrink-0 border-t border-slate-200 pt-3"><Button type="button" variant="outline" onClick={() => setViewing(null)}>Close</Button></DialogFooter>
-          </DialogContent>
+          viewing && <RestockDetailsModal
+            title="Restock History Details"
+            record={{
+              requestId: viewing.id,
+              materialName: viewing.materialName,
+              category: viewing.category,
+              status: viewing.finalStatus,
+              requestedQuantity: viewing.requestedQuantity,
+              actualQuantityReceived: viewing.actualQuantityReceived,
+              initialStock: viewing.currentQuantityAtRequest,
+              minimumStock: viewing.minimumStockAtRequest,
+              requestedBy: viewing.requestedBy,
+              dateRequested: viewing.dateRequested,
+              priority: viewing.priority,
+              reason: viewing.reason,
+              additionalNotes: viewing.notes,
+              reviewedBy: viewing.reviewedBy,
+              decisionDate: viewing.decisionDate ?? (viewing.finalStatus === "Delivered" ? undefined : viewing.dateFinalized),
+              decisionDateLabel: viewing.finalStatus === "Declined" ? "Date Declined" : viewing.finalStatus === "Cancelled" ? "Date Cancelled" : "Date Approved",
+              decisionNotes: viewing.decisionNotes,
+              deliveryReference: viewing.deliveryReference,
+              deliveryDate: viewing.deliveryDate ?? (viewing.finalStatus === "Delivered" ? viewing.dateFinalized : undefined),
+              deliveryNotes: viewing.deliveryNotes,
+            }}
+            onClose={() => setViewing(null)}
+          />
         )}
       </Dialog>
     </div>
@@ -260,31 +220,196 @@ function RestockHistoryBadge({ status }: { status: RestockHistoryStatus }) {
   return <Badge className={className}>{status}</Badge>;
 }
 
-function HistoryField({ label, value }: { label: string; value: string }) {
+export interface RestockDetailModalRecord {
+  requestId: string;
+  materialName: string;
+  category?: string | null;
+  status: string;
+  requestedQuantity?: number | null;
+  actualQuantityReceived?: number | null;
+  initialStock?: number | null;
+  minimumStock?: number | null;
+  requestedBy?: string | null;
+  dateRequested?: string | null;
+  priority?: string | null;
+  reason?: string | null;
+  additionalNotes?: string | null;
+  reviewedBy?: string | null;
+  decisionDate?: string | null;
+  decisionDateLabel?: string | null;
+  decisionNotes?: string | null;
+  deliveryReference?: string | null;
+  deliveryDate?: string | null;
+  deliveryNotes?: string | null;
+}
+
+export function RestockDetailsModal({ title, record, onClose }: {
+  title: "Restock Request Details" | "Restock History Details";
+  record: RestockDetailModalRecord;
+  onClose: () => void;
+}) {
+  const isDelivered = ["delivered", "completed"].includes(record.status.toLowerCase());
+  const isPending = ["pending", "pending review", "pending approval"].includes(record.status.toLowerCase());
+  const statusLabel = getRestockDetailStatusLabel(record.status);
+  const stockGap = record.initialStock == null || record.minimumStock == null
+    ? "N/A"
+    : displayHistoryQuantity(Math.max(0, record.minimumStock - record.initialStock));
+  const showDecisionInformation = !isPending;
+
   return (
-    <div className="grid min-w-0 grid-cols-[minmax(110px,0.8fr)_minmax(0,1fr)] gap-2 border-b border-slate-100 py-1.5 last:border-0">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="break-words text-right text-sm font-medium text-slate-900">{historyValue(value)}</dd>
+    <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-1rem)] flex-col gap-4 overflow-hidden sm:!max-w-[680px]">
+      <DialogHeader className="shrink-0 pr-8">
+        <DialogTitle className="flex items-center gap-2 text-emerald-800">
+          <History className="h-5 w-5 shrink-0" />
+          {title}
+        </DialogTitle>
+        <DialogDescription className="break-all">Request ID {record.requestId}</DialogDescription>
+      </DialogHeader>
+
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+        <section aria-label="Request summary" className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-4">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold uppercase tracking-wide text-emerald-800">Material</div>
+              <h2 className="mt-1 break-words text-lg font-semibold text-slate-950">{historyValue(record.materialName)}</h2>
+              <p className="mt-1 break-words text-sm text-slate-600">{record.category?.trim().toLowerCase() === "not specified" ? "N/A" : historyValue(record.category)}</p>
+            </div>
+            <RestockDetailsStatusBadge status={statusLabel} />
+          </div>
+
+          <dl className={`mt-4 grid grid-cols-2 gap-x-5 gap-y-3 border-t border-emerald-200/80 pt-3 ${isDelivered ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
+            <RestockSummaryValue label="Requested Quantity" value={displayHistoryQuantity(record.requestedQuantity)} prominent />
+            {isDelivered && (
+              <>
+                <RestockSummaryValue label="Actual Quantity Received" value={displayHistoryQuantity(record.actualQuantityReceived)} prominent />
+                <RestockSummaryValue label="Quantity Difference" value={displayQuantityDifference(record.requestedQuantity ?? Number.NaN, record.actualQuantityReceived)} prominent />
+              </>
+            )}
+          </dl>
+        </section>
+
+        <section aria-labelledby="restock-details-information" className="space-y-2 border-b border-slate-200 pb-3">
+          <h3 id="restock-details-information" className="text-sm font-semibold text-slate-900">Request Information</h3>
+          <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
+            <RestockDetailValue label="Initial Stock" value={displayHistoryQuantity(record.initialStock)} />
+            <RestockDetailValue label="Minimum Stock at Request" value={displayHistoryQuantity(record.minimumStock)} />
+            <RestockDetailValue label="Requested By" value={historyValue(record.requestedBy)} />
+            <RestockDetailValue label="Date Requested" value={historyValue(record.dateRequested)} />
+            <RestockDetailValue label="Priority" value={formatRestockPriority(record.priority)} />
+            <RestockDetailValue label="Stock Gap" value={stockGap} />
+          </dl>
+        </section>
+
+        <section aria-labelledby="restock-details-remarks" className="space-y-2 border-b border-slate-200 pb-3">
+          <h3 id="restock-details-remarks" className="text-sm font-semibold text-slate-900">Request Remarks</h3>
+          <dl className="grid grid-cols-1 gap-x-8 gap-y-3 sm:grid-cols-2">
+            <RestockDetailNote label="Reason for Restock" value={record.reason} />
+            <RestockDetailNote label="Additional Notes" value={record.additionalNotes} />
+          </dl>
+        </section>
+
+        {showDecisionInformation && (
+          <section aria-labelledby="restock-details-decision" className={`${isDelivered ? "border-b border-slate-200 pb-3" : ""} space-y-2`}>
+            <h3 id="restock-details-decision" className="text-sm font-semibold text-slate-900">Decision Information</h3>
+            <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
+              <RestockDetailValue label="Reviewed By" value={historyValue(record.reviewedBy)} />
+              <RestockDetailValue label={historyValue(record.decisionDateLabel) === "N/A" ? "Decision Date" : record.decisionDateLabel!} value={historyValue(record.decisionDate)} />
+              <RestockDetailNote label="Decision Notes" value={record.decisionNotes} className="sm:col-span-2" />
+            </dl>
+          </section>
+        )}
+
+        {isDelivered && (
+          <section aria-labelledby="restock-details-delivery" className="space-y-2">
+            <h3 id="restock-details-delivery" className="text-sm font-semibold text-slate-900">Delivery Information</h3>
+            <dl className="grid grid-cols-1 gap-x-8 sm:grid-cols-2">
+              <RestockDetailValue label="Delivery Reference" value={historyValue(record.deliveryReference)} />
+              <RestockDetailValue label="Delivery Date" value={historyValue(record.deliveryDate)} />
+              <RestockDetailNote label="Delivery Notes" value={record.deliveryNotes} className="sm:col-span-2" />
+            </dl>
+          </section>
+        )}
+      </div>
+
+      <DialogFooter className="shrink-0 border-t border-slate-200 pt-3">
+        <Button type="button" variant="outline" onClick={onClose}>Close</Button>
+      </DialogFooter>
+    </DialogContent>
+  );
+}
+
+function getRestockDetailStatusLabel(status: string): string {
+  switch (status.toLowerCase()) {
+    case "pending":
+    case "pending review":
+    case "pending approval":
+      return "Pending Approval";
+    case "approved":
+    case "awaiting delivery":
+      return "Approved — Awaiting Delivery";
+    case "completed":
+    case "delivered":
+      return "Delivered";
+    case "returned":
+    case "rejected":
+    case "declined":
+      return "Declined";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status;
+  }
+}
+
+function RestockDetailsStatusBadge({ status }: { status: string }) {
+  const normalizedStatus = status.toLowerCase();
+  const className = normalizedStatus.includes("pending")
+    ? "bg-amber-100 text-amber-800"
+    : normalizedStatus.includes("awaiting")
+      ? "bg-emerald-100 text-emerald-800"
+      : normalizedStatus === "delivered"
+        ? "bg-emerald-100 text-emerald-800"
+        : normalizedStatus === "declined"
+          ? "bg-red-100 text-red-800"
+          : "bg-slate-100 text-slate-700";
+
+  return <Badge className={className}>{status}</Badge>;
+}
+
+function RestockSummaryValue({ label, value, prominent = false }: { label: string; value: string; prominent?: boolean }) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-xs text-slate-600">{label}</dt>
+      <dd className={`mt-0.5 break-words tabular-nums ${prominent ? "text-xl font-semibold text-emerald-800" : "text-sm font-medium text-slate-900"}`}>{value}</dd>
     </div>
   );
 }
 
-function QuantitySummaryField({ label, value }: { label: string; value: string }) {
+function RestockDetailValue({ label, value }: { label: string; value: string }) {
   return (
-    <div className="min-w-0 rounded-md bg-slate-50 px-3 py-2">
+    <div className="min-w-0 border-b border-slate-100 py-2">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="mt-1 break-words text-lg font-semibold tabular-nums text-slate-900">{value}</dd>
+      <dd className="mt-0.5 break-words text-sm font-medium text-slate-900">{historyValue(value)}</dd>
     </div>
   );
 }
 
-function HistoryNote({ label, value }: { label: string; value: string }) {
+function RestockDetailNote({ label, value, className = "" }: { label: string; value?: string | null; className?: string }) {
   return (
-    <div className="min-w-0 border-l-2 border-slate-200 pl-3">
+    <div className={`min-w-0 border-l-2 border-emerald-200 pl-3 ${className}`}>
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
       <dd className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-800">{historyValue(value)}</dd>
     </div>
   );
+}
+
+function formatRestockPriority(priority?: string | null): string {
+  const value = historyValue(priority);
+  if (value === "N/A") {
+    return "Normal Priority";
+  }
+
+  return value.toLowerCase().endsWith("priority") ? value : `${value} Priority`;
 }
 
 function historyValue(value?: string | null): string {

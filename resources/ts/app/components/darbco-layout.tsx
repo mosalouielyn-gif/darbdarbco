@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { createContext, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Avatar, AvatarFallback } from "./ui/avatar";
 import { Bell, Check, CheckCheck, ExternalLink, Leaf, Loader2, LogOut, Menu, RefreshCw, X } from "lucide-react";
 import { ROLE_LABELS, User } from "./types";
@@ -28,6 +28,8 @@ interface Props {
   onNotificationNavigate?: (notification: AppNotification) => void | Promise<boolean>;
 }
 
+const NotificationContext = createContext<{ user: User; onNavigate?: Props["onNotificationNavigate"] } | null>(null);
+
 export function DarbcoLayout({ user, onLogout, navItems, active, onChange, children, onNotificationNavigate }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const { loading, error } = useAppData();
@@ -38,7 +40,7 @@ export function DarbcoLayout({ user, onLogout, navItems, active, onChange, child
   };
 
   return (
-    <div className="min-h-screen overflow-x-hidden bg-slate-50 xl:flex">
+    <div className="min-h-screen overflow-x-clip bg-slate-50 xl:flex">
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col bg-gradient-to-b from-emerald-900 to-emerald-950 text-emerald-50 xl:flex 2xl:w-72">
         <div className="p-5 border-b border-emerald-800">
           <div className="flex items-center gap-2">
@@ -101,8 +103,8 @@ export function DarbcoLayout({ user, onLogout, navItems, active, onChange, child
         </div>
       </aside>
 
-      <main className="min-w-0 flex-1 overflow-x-hidden xl:ml-64 2xl:ml-72">
-        <header className="sticky top-0 z-30 relative border-b border-emerald-900/10 bg-white/95 backdrop-blur">
+      <main className="min-w-0 flex-1 overflow-x-clip xl:ml-64 2xl:ml-72">
+        <header className="sticky top-0 z-30 relative border-b border-emerald-900/10 bg-white/95 backdrop-blur xl:hidden">
           <div className="flex items-center gap-3 px-3 py-3 sm:px-4 xl:h-14 xl:justify-end xl:px-5 xl:py-0 2xl:px-8">
             <button
               type="button"
@@ -120,7 +122,6 @@ export function DarbcoLayout({ user, onLogout, navItems, active, onChange, child
               <div className="truncate text-sm font-medium">DARBCO</div>
               <div className="truncate text-xs text-muted-foreground">{ROLE_LABELS[user.role]}</div>
             </div>
-            <NotificationBell user={user} onNavigate={onNotificationNavigate} />
             <button
               onClick={onLogout}
               className="shrink-0 rounded-md border px-2.5 py-2 text-sm hover:bg-slate-50 xl:hidden"
@@ -217,8 +218,21 @@ export function DarbcoLayout({ user, onLogout, navItems, active, onChange, child
             {error}
           </div>
         )}
-        <div className="mx-auto w-full max-w-[1920px] p-3 sm:p-4 md:p-5 lg:p-6 2xl:p-8">{children}</div>
+        <NotificationContext.Provider value={{ user, onNavigate: onNotificationNavigate }}>
+          <div className="mx-auto w-full max-w-[1920px] p-3 sm:p-4 md:p-5 lg:p-6 2xl:p-8">{children}</div>
+        </NotificationContext.Provider>
       </main>
+    </div>
+  );
+}
+
+export function NotificationBellSlot() {
+  const context = useContext(NotificationContext);
+  if (!context) return null;
+
+  return (
+    <div className="relative z-40 ml-auto flex shrink-0 items-center border-l border-slate-200 pl-3">
+      <NotificationBell user={context.user} onNavigate={context.onNavigate} />
     </div>
   );
 }

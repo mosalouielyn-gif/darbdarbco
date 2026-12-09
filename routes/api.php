@@ -80,6 +80,8 @@ Route::middleware(['web', 'auth'])->group(function (): void {
         Route::get('/payroll-production-sources', [PayrollSlipController::class, 'productionSources']);
         Route::get('/payroll-production-availability', [PayrollSlipController::class, 'productionAvailability']);
         Route::post('/payroll-pricing-preview', [PayrollSlipController::class, 'pricingPreview']);
+        Route::get('/payroll-slips/dashboard', [PayrollSlipController::class, 'dashboard'])
+            ->middleware(LocalApiPerformanceDiagnostics::class);
         Route::get('/payroll-slips/statistics', [PayrollSlipController::class, 'statistics'])
             ->middleware(LocalApiPerformanceDiagnostics::class);
         Route::get('/payroll-slips/{id}', [PayrollSlipController::class, 'showForPayrollPersonnel']);

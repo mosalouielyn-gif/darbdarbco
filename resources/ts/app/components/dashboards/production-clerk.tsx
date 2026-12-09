@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import "./production-clerk.css";
-import { DarbcoLayout } from "../darbco-layout";
+import { DarbcoLayout, NotificationBellSlot } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/card";
 import { Input } from "../ui/input";
 import { Button } from "../ui/button";
@@ -20,7 +20,7 @@ import { Label } from "../ui/label";
 import { User } from "../types";
 import { toast } from "sonner";
 import {
-  XAxis, YAxis, ResponsiveContainer, Tooltip, AreaChart, Area,
+  XAxis, YAxis, ResponsiveContainer, Tooltip, BarChart, Bar,
   PieChart, Pie, Cell, CartesianGrid,
 } from "recharts";
 import {
@@ -146,62 +146,117 @@ function Dashboard({ goToTab, productionData, harvestData, beneficiariesCount }:
   const metrics = getDashboardMetrics(productionData, harvestData, beneficiariesCount);
   const dailyProduction = getDailyProduction(productionData);
   const classificationBreakdown = getClassificationBreakdown(productionData);
+  const classificationTotal = classificationBreakdown.reduce((total, row) => total + row.value, 0);
   const harvestBuligs = getHarvestBuligs(harvestData);
   const hasDailyProduction = dailyProduction.some((row) => row.v > 0);
   const hasClassificationData = classificationBreakdown.some((row) => row.value > 0);
   const hasHarvestData = harvestBuligs.some((row) => row.v > 0);
+  const productionDateRange = getRecordDateRange(productionData);
+  const harvestDateRange = getRecordDateRange(harvestData);
+  const dailyDateRange = dailyProduction.length > 0
+    ? formatDateRange(dailyProduction[0].date, dailyProduction[dailyProduction.length - 1].date)
+    : "No reporting period yet";
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Production Clerk Dashboard</h1>
         </div>
-        <div className="text-muted-foreground">{formatSystemDate()}</div>
+        <div className="flex items-center gap-3 text-muted-foreground"><span>{formatSystemDate()}</span><NotificationBellSlot /></div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <section aria-label="Production summary" className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+        <div className="grid grid-cols-1 divide-y divide-slate-200 sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         <KpiCard icon={<Package />} color="emerald" label="Boxes Today" value={metrics.boxesToday.toLocaleString()} delta={metrics.boxesTodayDelta} onClick={() => goToTab("production")} />
         <KpiCard icon={<Users />} color="sky" label="Total Beneficiaries" value={metrics.totalBeneficiaries.toLocaleString()} delta={`${metrics.activeToday.toLocaleString()} active today`} onClick={() => goToTab("harvest")} />
         <KpiCard icon={<Boxes />} color="amber" label="Total Boxes This Month" value={metrics.boxesThisMonth.toLocaleString()} delta={metrics.monthDelta} />
-      </div>
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-4">
         <Card>
-          <CardHeader className="pb-2">
+          <CardHeader className="pb-1">
             <CardTitle className="text-base">Daily Production (Boxes)</CardTitle>
+            <CardDescription className="text-xs">{dailyDateRange}</CardDescription>
           </CardHeader>
-          <CardContent className={hasDailyProduction ? "h-56" : "h-32"}>
+          <CardContent className={hasDailyProduction ? "h-52 pt-2" : "h-32 pt-2"}>
             {hasDailyProduction ? (
-              <ResponsiveContainer><AreaChart data={dailyProduction}>
-                <defs><linearGradient id="g1" x1="0" x2="0" y1="0" y2="1">
-                  <stop offset="0%" stopColor="#10b981" stopOpacity={0.5} /><stop offset="100%" stopColor="#10b981" stopOpacity={0} />
-                </linearGradient></defs>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="d" tick={{ fontSize: 11 }} /><YAxis tick={{ fontSize: 11 }} /><Tooltip />
-                <Area type="monotone" dataKey="v" stroke="#059669" fill="url(#g1)" strokeWidth={2} />
-              </AreaChart></ResponsiveContainer>
+              <ResponsiveContainer>
+                <BarChart data={dailyProduction} margin={{ top: 8, right: 8, left: -14, bottom: 0 }}>
+                  <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis
+                    dataKey="date"
+                    tickFormatter={(value) => formatSystemDate(value, { month: "short", day: "numeric" })}
+                    tick={{ fontSize: 11 }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickMargin={8}
+                    minTickGap={12}
+                  />
+                  <YAxis tick={{ fontSize: 11 }} tickLine={false} axisLine={false} allowDecimals={false} width={34} />
+                  <Tooltip
+                    labelFormatter={(value) => formatSystemDate(String(value))}
+                    formatter={(value) => [Number(value).toLocaleString(), "Boxes"]}
+                    cursor={{ fill: "#f1f5f9" }}
+                  />
+                  <Bar dataKey="v" name="Boxes" fill="#059669" maxBarSize={48} radius={[5, 5, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
             ) : (
-              <EmptyDashboardState message="No production boxes recorded in the last 7 days." />
+              <EmptyDashboardState message="No production boxes recorded in this 7-day period." />
             )}
           </CardContent>
         </Card>
-
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-2">
         <Card>
-          <CardHeader className="pb-2"><CardTitle className="text-base">Boxes by Classification</CardTitle></CardHeader>
-          <CardContent className="h-48 flex items-center">
+          <CardHeader className="pb-1">
+            <CardTitle className="text-base">Boxes by Classification</CardTitle>
+            <CardDescription className="text-xs">{productionDateRange}</CardDescription>
+          </CardHeader>
+          <CardContent className="flex min-h-56 items-center pt-2">
             {hasClassificationData ? (
-            <div className="w-full">
-              <ResponsiveContainer width="100%" height={160}><PieChart>
-                <Pie data={classificationBreakdown} dataKey="value" cx="50%" cy="50%" outerRadius={60} label={(e) => `${e.name}: ${e.value}`}>
-                  {classificationBreakdown.map((e) => <Cell key={e.name} fill={e.color} />)}
-                </Pie>
-                <Tooltip />
-              </PieChart></ResponsiveContainer>
-            </div>
+              <div className="grid w-full grid-cols-1 items-center gap-3 sm:grid-cols-[minmax(10rem,0.9fr)_minmax(0,1.1fr)]">
+                <div className="relative mx-auto h-48 w-full max-w-56">
+                  <ResponsiveContainer>
+                    <PieChart>
+                      <Pie
+                        data={classificationBreakdown.filter((row) => row.value > 0)}
+                        dataKey="value"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius="58%"
+                        outerRadius="78%"
+                        paddingAngle={2}
+                        stroke="#fff"
+                        strokeWidth={2}
+                      >
+                        {classificationBreakdown.filter((row) => row.value > 0).map((row) => <Cell key={row.name} fill={row.color} />)}
+                      </Pie>
+                      <Tooltip formatter={(value) => [Number(value).toLocaleString(), "Boxes"]} />
+                    </PieChart>
+                  </ResponsiveContainer>
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                    <span className="text-2xl font-bold leading-none tracking-tight tabular-nums text-slate-900">{classificationTotal.toLocaleString()}</span>
+                    <span className="mt-1 text-xs text-muted-foreground">boxes</span>
+                  </div>
+                </div>
+                <ul className="w-full space-y-3" aria-label="Boxes by classification legend">
+                  {classificationBreakdown.map((row) => (
+                    <li key={row.name} className="flex items-center justify-between gap-3 text-sm">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: row.color }} aria-hidden="true" />
+                        <span className="truncate text-slate-700">{row.name}</span>
+                      </span>
+                      <span className="shrink-0 text-right font-medium tabular-nums text-slate-900">
+                        {row.value.toLocaleString()} <span className="text-xs text-muted-foreground">({formatPercent(row.pct)}%)</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             ) : (
               <EmptyDashboardState message="No box classification data yet." />
             )}
@@ -209,16 +264,19 @@ function Dashboard({ goToTab, productionData, harvestData, beneficiariesCount }:
         </Card>
 
         <Card>
-          <CardHeader className="pb-2"><CardTitle className="text-base">Harvest by Age (Buligs)</CardTitle></CardHeader>
-          <CardContent className="space-y-2 pt-2">
+          <CardHeader className="pb-1">
+            <CardTitle className="text-base">Harvest by Age (Buligs)</CardTitle>
+            <CardDescription className="text-xs">{harvestDateRange}</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3 pt-3">
             {hasHarvestData ? harvestBuligs.map((b) => (
               <div key={b.age}>
                 <div className="flex items-center justify-between text-sm mb-1">
                   <span className="text-muted-foreground">{b.age}</span>
-                  <span className="font-medium">{b.v.toLocaleString()} <span className="text-emerald-600 text-xs">({b.pct}%)</span></span>
+                  <span className="font-medium tabular-nums">{b.v.toLocaleString()} <span className="text-emerald-700 text-xs">({formatPercent(b.pct)}%)</span></span>
                 </div>
                 <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
-                  <div className="h-full bg-emerald-600 rounded-full" style={{ width: `${b.pct}%` }} />
+                  <div className="h-full bg-emerald-600 rounded-full transition-[width]" style={{ width: `${b.pct}%` }} />
                 </div>
               </div>
             )) : <EmptyDashboardState message="No harvest age data yet." compact />}
@@ -234,19 +292,22 @@ function Dashboard({ goToTab, productionData, harvestData, beneficiariesCount }:
 function KpiCard({ icon, color, label, value, delta, onClick }: any) {
   const bgColor = color === "emerald" ? "bg-emerald-100" : color === "sky" ? "bg-sky-100" : "bg-amber-100";
   const textColor = color === "emerald" ? "text-emerald-700" : color === "sky" ? "text-sky-700" : "text-amber-700";
-  return (
-    <Card className={onClick ? "cursor-pointer hover:shadow-md transition-shadow" : ""} onClick={onClick}>
-      <CardContent className="p-5 flex items-center gap-3">
-        <div className={`h-12 w-12 rounded-full ${bgColor} ${textColor} flex items-center justify-center`}>
-          {icon}
-        </div>
-        <div className="flex-1">
-          <div className="text-muted-foreground text-xs">{label}</div>
-          <div className="text-2xl font-semibold">{value}</div>
-          <div className="text-xs text-muted-foreground">{delta}</div>
-        </div>
-      </CardContent>
-    </Card>
+  const className = "flex min-w-0 items-center gap-3 p-3 text-left transition-colors hover:bg-slate-50 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 sm:gap-4 sm:p-4";
+  const content = (
+    <>
+      <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${bgColor} ${textColor}`} aria-hidden="true">{icon}</span>
+      <span className="min-w-0">
+        <span className="block text-xs leading-4 text-muted-foreground">{label}</span>
+        <span className={`mt-0.5 block text-2xl font-bold leading-none tracking-tight tabular-nums ${textColor}`}>{value}</span>
+        <span className="mt-1 block text-xs leading-4 text-muted-foreground">{delta}</span>
+      </span>
+    </>
+  );
+
+  return onClick ? (
+    <button type="button" className={className} onClick={onClick}>{content}</button>
+  ) : (
+    <div className={className}>{content}</div>
   );
 }
 
@@ -262,19 +323,33 @@ function getDailyProduction(records: ProductionRecord[]) {
   return Array.from({ length: 7 }, (_, index) => {
     const date = addDaysSystemDate(todaySystemDate(), index - 6);
     const total = sumProductionBoxes(records.filter((record) => record.date === date));
-    return { d: date.slice(5).replace("-", "/"), v: total };
+    return { date, v: total };
   });
+}
+
+function getRecordDateRange(records: Array<{ date: string }>) {
+  if (records.length === 0) return "No records in this view";
+  const dates = records.map((record) => record.date).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort();
+  if (dates.length === 0) return "All available records";
+  return formatDateRange(dates[0], dates[dates.length - 1]);
+}
+
+function formatDateRange(startDate: string, endDate: string) {
+  const start = formatSystemDate(startDate);
+  const end = formatSystemDate(endDate);
+  return startDate === endDate ? start : `${start} – ${end}`;
 }
 
 function getClassificationBreakdown(records: ProductionRecord[]) {
   const classA = records.reduce((sum, record) => sum + record.classA_big + record.classA_small + record.classA_cp, 0);
   const classB = records.reduce((sum, record) => sum + record.classB_big + record.classB_small + record.classB_cp, 0);
   const special = records.reduce((sum, record) => sum + record.special, 0);
+  const total = classA + classB + special;
 
   return [
-    { name: "Class A", value: classA, color: "#10b981" },
-    { name: "Class B", value: classB, color: "#f59e0b" },
-    { name: "Special", value: special, color: "#3b82f6" },
+    { name: "Class A", value: classA, color: "#10b981", pct: total > 0 ? (classA / total) * 100 : 0 },
+    { name: "Class B", value: classB, color: "#f59e0b", pct: total > 0 ? (classB / total) * 100 : 0 },
+    { name: "Special", value: special, color: "#3b82f6", pct: total > 0 ? (special / total) * 100 : 0 },
   ];
 }
 
@@ -285,12 +360,16 @@ function getHarvestBuligs(records: HarvestRecord[]) {
     { age: "13 weeks", v: records.reduce((sum, record) => sum + record.w13, 0) },
     { age: "14 weeks", v: records.reduce((sum, record) => sum + record.w14, 0) },
   ];
-  const highest = Math.max(...totals.map((item) => item.v), 0);
+  const total = totals.reduce((sum, item) => sum + item.v, 0);
 
   return totals.map((item) => ({
     ...item,
-    pct: highest > 0 ? Math.round((item.v / highest) * 100) : 0,
+    pct: total > 0 ? (item.v / total) * 100 : 0,
   }));
+}
+
+function formatPercent(value: number) {
+  return Number(value.toFixed(1)).toLocaleString(undefined, { maximumFractionDigits: 1 });
 }
 
 function getDashboardMetrics(productionData: ProductionRecord[], harvestData: HarvestRecord[], beneficiariesCount: number) {
@@ -462,9 +541,12 @@ function ProductionRecords({ tab, setTab, user, payrollCorrectionRequestId, onPa
     <div className="space-y-6 production-clerk-cursor-scope">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <h1 className="flex items-center gap-2"><Package className="h-6 w-6 text-emerald-700" />Production Records</h1>
-        <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={onNew}>
-          <Plus className="h-4 w-4 mr-1" />{buttonLabel}
-        </Button>
+        <div className="flex items-center justify-end gap-3">
+          <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={onNew}>
+            <Plus className="h-4 w-4 mr-1" />{buttonLabel}
+          </Button>
+          <NotificationBellSlot />
+        </div>
       </div>
 
       <Tabs value={tab} onValueChange={setTab}>

@@ -135,6 +135,24 @@ function getHistoryErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unable to load box rate history.";
 }
 
+function getRateVersionStatus(version: PayrollBoxRateVersion, currentVersionId: string | null): { label: string; className: string } {
+  if (version.correction_state === "superseded") {
+    return { label: "Replaced", className: "bg-amber-100 text-amber-800" };
+  }
+
+  if (version.correction_state === "unresolved") {
+    return { label: "Needs resolution", className: "bg-amber-50 text-amber-800" };
+  }
+
+  if (version.correction_state === "unavailable") {
+    return { label: "Correction unavailable", className: "bg-slate-100 text-slate-600" };
+  }
+
+  return version.version_id === currentVersionId
+    ? { label: "Current Rate", className: "bg-emerald-100 text-emerald-800" }
+    : { label: "Previous Rate", className: "bg-slate-100 text-slate-700" };
+}
+
 function getSaveErrorMessage(error: unknown): string {
   if (error instanceof PayrollBoxRateApiError) {
     if (error.status === 401) {
@@ -528,6 +546,16 @@ export function BoxRateManagement() {
   };
 
   const historyUnavailable = historyError !== null;
+  const latestApplicableEffectiveDate = versions.reduce<string | null>((latestDate, version) => {
+    if (version.effective_date > manilaToday) {
+      return latestDate;
+    }
+
+    return latestDate === null || version.effective_date > latestDate ? version.effective_date : latestDate;
+  }, null);
+  const currentVersionId = latestApplicableEffectiveDate === null
+    ? null
+    : versions.find((version) => version.effective_date === latestApplicableEffectiveDate && version.correction_state === "active")?.version_id ?? null;
   const versionExistsForToday = versions.some((version) => version.effective_date === manilaToday);
   const canCreateVersion = correctionWorkflowReady
     && !historyLoading
@@ -723,7 +751,7 @@ export function BoxRateManagement() {
             <CardTitle className="flex items-center gap-2 text-lg font-semibold text-slate-900">
               <History className="h-5 w-5 text-emerald-700" />Box Rate History
             </CardTitle>
-            <CardDescription>Corrections create new immutable versions. Earlier versions remain in the audit history.</CardDescription>
+            <CardDescription>View current and previous box rates. All rate changes are recorded for reference.</CardDescription>
           </div>
           <Button type="button" variant="outline" size="sm" onClick={() => void refreshHistory()} disabled={historyLoading}>
             {historyLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
@@ -749,43 +777,53 @@ export function BoxRateManagement() {
             </p>
           )}
           {!historyLoading && !historyUnavailable && versions.length > 0 && (
-            <div className="space-y-3">
-              {versions.map((version) => (
-                <div key={version.version_id} className="grid min-w-0 gap-3 rounded-lg border border-slate-200 p-3 md:grid-cols-[minmax(0,1.3fr)_minmax(8rem,0.7fr)_minmax(10rem,0.8fr)_minmax(9rem,0.8fr)_auto] md:items-center">
-                  <div className="min-w-0">
-                    <div className="text-xs text-muted-foreground">Version</div>
-                    <div className="truncate font-medium text-slate-900" title={version.version_id}>{version.version_id.slice(0, 8)}…</div>
-                    <div className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${version.correction_state === "active" ? "bg-emerald-100 text-emerald-800" : version.correction_state === "unresolved" ? "bg-amber-100 text-amber-800" : "bg-slate-100 text-slate-600"}`}>
-                      {version.correction_state === "active" ? "Active for resolution" : version.correction_state === "superseded" ? "Superseded" : version.correction_state === "unresolved" ? "Needs resolution" : "Correction unavailable"}
-                    </div>
-                    {version.change_reason && <p className="mt-1 truncate text-xs text-muted-foreground" title={version.change_reason}>{version.change_reason}</p>}
-                    {version.supersedes_version_ids.length > 0 && <p className="mt-1 text-xs text-muted-foreground">Corrects {version.supersedes_version_ids.length} prior version{version.supersedes_version_ids.length === 1 ? "" : "s"}</p>}
-                  </div>
-                  <div>
-                    <div className="text-xs text-muted-foreground">Effective Date</div>
-                    <div className="font-medium text-slate-900">{formatSystemDate(version.effective_date)}</div>
-                  </div>
-                  <div>
-                    <div className="text-xs text-muted-foreground">USD-to-PHP</div>
-                    <div className="font-medium tabular-nums text-slate-900">{formatPayrollPricingAmount(version.usd_to_php_rate, "PHP")}</div>
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-xs text-muted-foreground">Created By</div>
-                    <div className="truncate font-medium text-slate-900" title={version.created_by_name}>{version.created_by_name}</div>
-                    <div className="text-xs text-muted-foreground">{formatDatabaseDateTime(version.created_at)}</div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 md:justify-end">
-                    {correctionWorkflowReady && version.can_correct && (
-                      <Button type="button" variant="outline" size="sm" aria-label={`Correct Rate ${version.version_id}`} onClick={() => openCorrection(version)}>
-                        <Pencil className="h-4 w-4" />Correct Rate
-                      </Button>
-                    )}
-                    <Button type="button" variant="outline" size="sm" onClick={() => setSelectedVersionId(version.version_id)}>
-                      <Eye className="h-4 w-4" />View Details
-                    </Button>
-                  </div>
-                </div>
-              ))}
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="w-full min-w-[850px] table-fixed text-sm" aria-label="Box rate history">
+                <colgroup>
+                  <col className="w-[17%]" />
+                  <col className="w-[25%]" />
+                  <col className="w-[16%]" />
+                  <col className="w-[18%]" />
+                  <col className="w-[24%]" />
+                </colgroup>
+                <thead className="bg-slate-50/80">
+                  <tr className="border-b border-slate-200 text-left text-xs font-semibold text-slate-700">
+                    <th scope="col" className="px-3 py-3">Effective Date</th>
+                    <th scope="col" className="px-3 py-3 text-right">USD-to-PHP Exchange Rate</th>
+                    <th scope="col" className="px-3 py-3">Status</th>
+                    <th scope="col" className="px-3 py-3">Created By</th>
+                    <th scope="col" className="px-3 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {versions.map((version) => {
+                    const status = getRateVersionStatus(version, currentVersionId);
+
+                    return (
+                      <tr key={version.version_id} className="align-middle">
+                        <td className="break-words px-3 py-3 font-medium text-slate-900">{formatSystemDate(version.effective_date)}</td>
+                        <td className="px-3 py-3 text-right font-medium tabular-nums text-slate-900">{formatPayrollPricingAmount(version.usd_to_php_rate, "PHP")}</td>
+                        <td className="px-3 py-3">
+                          <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${status.className}`}>{status.label}</span>
+                        </td>
+                        <td className="break-words px-3 py-3 text-slate-800">{version.created_by_name || "N/A"}</td>
+                        <td className="px-3 py-3">
+                          <div className="flex flex-wrap items-center justify-end gap-2">
+                            {correctionWorkflowReady && version.can_correct && (
+                              <Button type="button" variant="outline" size="sm" aria-label={`Correct Rate ${version.version_id}`} onClick={() => openCorrection(version)}>
+                                <Pencil className="h-4 w-4" />Correct Rate
+                              </Button>
+                            )}
+                            <Button type="button" variant="outline" size="sm" onClick={() => setSelectedVersionId(version.version_id)}>
+                              <Eye className="h-4 w-4" />View Details
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           )}
         </CardContent>
@@ -1049,7 +1087,33 @@ function RateVersionDetails({ version }: { version: PayrollBoxRateVersion }) {
           })}
         </div>
       </div>
-      {version.change_reason && <DetailField label="Reason for Rate Change" value={version.change_reason} />}
+      {(version.supersedes_version_ids.length > 0 || version.superseded_by_version_ids.length > 0) && (
+        <section className="space-y-2 rounded-lg border border-slate-200 p-3" aria-label="Correction history">
+          <h3 className="text-sm font-semibold text-slate-900">Correction History</h3>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {version.supersedes_version_ids.length > 0 && (
+              <div className="min-w-0">
+                <div className="text-xs text-muted-foreground">Earlier versions replaced ({version.supersedes_version_ids.length})</div>
+                <div className="mt-1 space-y-1 break-all text-sm font-medium text-slate-900">
+                  {version.supersedes_version_ids.map((versionId) => <div key={versionId}>{versionId}</div>)}
+                </div>
+              </div>
+            )}
+            {version.superseded_by_version_ids.length > 0 && (
+              <div className="min-w-0">
+                <div className="text-xs text-muted-foreground">Replaced by versions ({version.superseded_by_version_ids.length})</div>
+                <div className="mt-1 space-y-1 break-all text-sm font-medium text-slate-900">
+                  {version.superseded_by_version_ids.map((versionId) => <div key={versionId}>{versionId}</div>)}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+      <DetailField
+        label={version.supersedes_version_ids.length > 0 ? "Reason for Correction" : "Reason for Rate Change"}
+        value={version.change_reason?.trim() || "N/A"}
+      />
       <p className="text-xs text-muted-foreground">PHP previews show exact products without a payroll rounding rule. This version is not connected to payroll calculations.</p>
     </div>
   );

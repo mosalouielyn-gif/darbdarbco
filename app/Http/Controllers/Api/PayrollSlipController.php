@@ -15,6 +15,7 @@ use App\Services\PayrollSourceCorrectionWorkflow;
 use App\Services\PayrollSourcePricingService;
 use App\Services\PerHarvestPricingCalculator;
 use Brick\Math\BigDecimal;
+use Brick\Math\RoundingMode;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\JsonResponse;
@@ -84,6 +85,151 @@ class PayrollSlipController extends Controller
             'pending' => (int) $statistics->pending,
             'for_validation' => (int) $statistics->for_validation,
             'approved' => (int) $statistics->approved,
+        ]);
+    }
+
+    public function dashboard(Request $request): JsonResponse
+    {
+        $payload = $request->validate([
+            'payroll_period' => ['required', 'string', 'max:100'],
+        ]);
+
+        if (! Schema::hasTable('payroll_slips')) {
+            return response()->json([
+                'counts' => [
+                    'draft' => 0,
+                    'for_validation' => 0,
+                    'approved' => 0,
+                ],
+                'financial_summary' => [
+                    'gross_income' => '0',
+                    'total_deductions' => '0',
+                    'net_payroll' => '0',
+                ],
+                'action_required' => [],
+                'recent_payrolls' => [],
+            ]);
+        }
+
+        $periodQuery = DB::table('payroll_slips')
+            ->where('payroll_period', $payload['payroll_period']);
+
+        $counts = (clone $periodQuery)
+            ->selectRaw(
+                "COUNT(CASE WHEN validation_status = ? AND COALESCE(approval_status, '') <> ? THEN 1 END) AS draft, "
+                ."COUNT(CASE WHEN validation_status = ? AND COALESCE(approval_status, '') <> ? THEN 1 END) AS for_validation, "
+                .'COUNT(CASE WHEN approval_status = ? THEN 1 END) AS approved',
+                ['Draft', 'Approved', 'Submitted for Validation', 'Approved', 'Approved'],
+            )
+            ->first();
+
+        $grossAmountColumn = Schema::hasColumn('payroll_slips', 'gross_amount')
+            ? 'gross_amount'
+            : 'gross_income';
+        $netAmountColumn = Schema::hasColumn('payroll_slips', 'net_amount')
+            ? 'net_amount'
+            : 'net_income';
+
+        $financialSummary = (clone $periodQuery)
+            ->where('approval_status', 'Approved')
+            ->selectRaw(
+                "COALESCE(SUM({$grossAmountColumn}), 0) AS gross_income, "
+                .'COALESCE(SUM(total_deductions), 0) AS total_deductions, '
+                ."COALESCE(SUM({$netAmountColumn}), 0) AS net_payroll",
+            )
+            ->first();
+
+        $updatedAtColumn = Schema::hasColumn('payroll_slips', 'updated_at')
+            ? 'updated_at'
+            : (Schema::hasColumn('payroll_slips', 'created_at') ? 'created_at' : null);
+        $returnedAtColumn = Schema::hasColumn('payroll_slips', 'returned_at')
+            ? 'returned_at'
+            : $updatedAtColumn;
+        $returnedAtSelect = Schema::hasColumn('payroll_slips', 'returned_at')
+            ? 'returned_at'
+            : ($updatedAtColumn === null ? 'NULL AS returned_at' : "{$updatedAtColumn} AS returned_at");
+        $returnRemarksSelect = Schema::hasColumn('payroll_slips', 'return_remarks')
+            ? 'return_remarks'
+            : 'NULL AS return_remarks';
+        $returnReasonSelect = Schema::hasColumn('payroll_slips', 'return_reason')
+            ? 'return_reason'
+            : 'NULL AS return_reason';
+        $actionRequired = (clone $periodQuery)
+            ->where('validation_status', 'Returned for Correction')
+            ->whereRaw("COALESCE(approval_status, '') <> ?", ['Approved'])
+            ->select([
+                'id',
+                'slip_no',
+                'beneficiary_name',
+                DB::raw($returnedAtSelect),
+                DB::raw($returnRemarksSelect),
+                DB::raw($returnReasonSelect),
+            ])
+            ->when($returnedAtColumn !== null, static fn (Builder $query) => $query->orderByDesc($returnedAtColumn))
+            ->orderByDesc('id')
+            ->get();
+
+        $recentPayrollQuery = (clone $periodQuery)
+            ->select([
+                'id',
+                'slip_no',
+                'beneficiary_name',
+                'validation_status',
+                'approval_status',
+                DB::raw("{$netAmountColumn} AS net_income"),
+            ]);
+
+        if ($updatedAtColumn !== null) {
+            $recentPayrollQuery
+                ->addSelect(DB::raw("{$updatedAtColumn} AS updated_at"));
+        } elseif (
+            Schema::hasTable('audit_logs')
+            && Schema::hasColumn('audit_logs', 'module')
+            && Schema::hasColumn('audit_logs', 'created_at')
+            && (Schema::hasColumn('audit_logs', 'details') || Schema::hasColumn('audit_logs', 'description'))
+        ) {
+            $auditDetailsColumn = Schema::hasColumn('audit_logs', 'details') ? 'details' : 'description';
+            $lastPayrollActivity = DB::table('audit_logs')
+                ->select('created_at')
+                ->where('module', 'Payroll')
+                ->whereRaw("COALESCE({$auditDetailsColumn}, '') LIKE '%' || payroll_slips.slip_no || '%' ")
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->limit(1);
+
+            $recentPayrollQuery
+                ->selectSub($lastPayrollActivity, 'updated_at');
+        } else {
+            $recentPayrollQuery->addSelect(DB::raw('NULL AS updated_at'));
+        }
+
+        $recentPayrolls = DB::query()
+            ->fromSub($recentPayrollQuery, 'recent_payrolls')
+            ->orderByRaw('CASE WHEN updated_at IS NULL THEN 1 ELSE 0 END')
+            ->orderByDesc('updated_at')
+            ->orderByDesc('id')
+            ->limit(5)
+            ->get();
+
+        return response()->json([
+            'counts' => [
+                'draft' => (int) ($counts->draft ?? 0),
+                'for_validation' => (int) ($counts->for_validation ?? 0),
+                'approved' => (int) ($counts->approved ?? 0),
+            ],
+            'financial_summary' => [
+                'gross_income' => BigDecimal::of((string) ($financialSummary->gross_income ?? '0'))
+                    ->toScale(2, RoundingMode::UNNECESSARY)
+                    ->toString(),
+                'total_deductions' => BigDecimal::of((string) ($financialSummary->total_deductions ?? '0'))
+                    ->toScale(2, RoundingMode::UNNECESSARY)
+                    ->toString(),
+                'net_payroll' => BigDecimal::of((string) ($financialSummary->net_payroll ?? '0'))
+                    ->toScale(2, RoundingMode::UNNECESSARY)
+                    ->toString(),
+            ],
+            'action_required' => $actionRequired,
+            'recent_payrolls' => $recentPayrolls,
         ]);
     }
 

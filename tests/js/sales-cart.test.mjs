@@ -3,12 +3,43 @@ import test from "node:test";
 import {
   addSalesCartItemOnce,
   adjustSalesCartItemQuantity,
+  clearAllSalesCartDrafts,
+  createEmptySalesCartDraft,
+  findInvalidSalesCartLine,
+  getSalesCartDraftStorageKey,
   isValidSalesCartQuantity,
+  reconcileSalesCartWithInventory,
+  readSalesCartDraft,
   setSalesCartItemQuantity,
+  writeSalesCartDraft,
 } from "../../resources/ts/app/lib/sales-cart.ts";
 
 const firstItem = { id: "inventory-1", name: "Same Name", onHand: 8 };
 const differentItemWithSameName = { id: "inventory-2", name: "Same Name", onHand: 8 };
+
+class MemoryStorage {
+  values = new Map();
+
+  get length() {
+    return this.values.size;
+  }
+
+  getItem(key) {
+    return this.values.get(key) ?? null;
+  }
+
+  setItem(key, value) {
+    this.values.set(key, String(value));
+  }
+
+  removeItem(key) {
+    this.values.delete(key);
+  }
+
+  key(index) {
+    return [...this.values.keys()][index] ?? null;
+  }
+}
 
 test("adds each inventory ID once with quantity one despite repeated queued adds", () => {
   const cart = addSalesCartItemOnce([], firstItem);
@@ -48,4 +79,107 @@ test("supports typed quantities and increments or decrements by one within bound
   assert.equal(adjustSalesCartItemQuantity([{ item: firstItem, quantity: 8 }], firstItem.id, 1, firstItem.onHand)[0].quantity, 8);
   assert.equal(setSalesCartItemQuantity(cart, firstItem.id, 9, firstItem.onHand), cart);
   assert.equal(setSalesCartItemQuantity(cart, firstItem.id, 1.5, firstItem.onHand), cart);
+});
+
+test("persists a sales draft by account and restores its cart and form selections", () => {
+  const storage = new MemoryStorage();
+  const draft = {
+    ...createEmptySalesCartDraft(),
+    cart: [{ item: { ...firstItem, cost: 18, unit: "pcs" }, quantity: 3 }],
+    customerType: "registered",
+    customer: "beneficiary-7",
+    paymentMethod: "Beneficiary Credit",
+    search: "banana",
+    categoryFilter: "Packaging Materials",
+    transactionFilter: "Beneficiary Credit",
+  };
+
+  writeSalesCartDraft(storage, "user-1", draft);
+
+  assert.deepEqual(readSalesCartDraft(storage, "user-1"), draft);
+  assert.deepEqual(readSalesCartDraft(storage, "user-2"), createEmptySalesCartDraft());
+});
+
+test("normalizes invalid persisted payment combinations and ignores malformed cart lines", () => {
+  const storage = new MemoryStorage();
+  storage.setItem(getSalesCartDraftStorageKey("user-1"), JSON.stringify({
+    cart: [
+      { item: { id: "inventory-1", name: "Banana" }, quantity: 2 },
+      { item: { id: "inventory-2" }, quantity: 0 },
+    ],
+    customerType: "walk-in",
+    customer: "beneficiary-1",
+    manualCustomer: "Walk in",
+    paymentMethod: "Beneficiary Credit",
+  }));
+
+  const draft = readSalesCartDraft(storage, "user-1");
+
+  assert.equal(draft.cart.length, 1);
+  assert.equal(draft.customerType, "walk-in");
+  assert.equal(draft.paymentMethod, "Cash");
+  assert.equal(draft.customer, "beneficiary-1");
+  assert.equal(draft.manualCustomer, "Walk in");
+});
+
+test("clears only sales drafts when requested for account logout", () => {
+  const storage = new MemoryStorage();
+  writeSalesCartDraft(storage, "user-1", {
+    ...createEmptySalesCartDraft(),
+    cart: [{ item: firstItem, quantity: 1 }],
+  });
+  writeSalesCartDraft(storage, "user-2", {
+    ...createEmptySalesCartDraft(),
+    cart: [{ item: differentItemWithSameName, quantity: 1 }],
+  });
+  storage.setItem("unrelated-session-state", "keep");
+
+  clearAllSalesCartDrafts(storage);
+
+  assert.equal(storage.getItem(getSalesCartDraftStorageKey("user-1")), null);
+  assert.equal(storage.getItem(getSalesCartDraftStorageKey("user-2")), null);
+  assert.equal(storage.getItem("unrelated-session-state"), "keep");
+});
+
+test("removes an empty default draft after successful checkout cleanup", () => {
+  const storage = new MemoryStorage();
+  writeSalesCartDraft(storage, "user-1", {
+    ...createEmptySalesCartDraft(),
+    cart: [{ item: firstItem, quantity: 1 }],
+  });
+
+  writeSalesCartDraft(storage, "user-1", createEmptySalesCartDraft());
+
+  assert.equal(storage.getItem(getSalesCartDraftStorageKey("user-1")), null);
+});
+
+test("allows decrementing an overstocked restored line so the user can correct it", () => {
+  const overstockedCart = [{ item: { ...firstItem, onHand: 4 }, quantity: 6 }];
+
+  assert.equal(adjustSalesCartItemQuantity(overstockedCart, firstItem.id, -1, 4)[0].quantity, 5);
+  assert.equal(adjustSalesCartItemQuantity(overstockedCart, firstItem.id, 1, 4), overstockedCart);
+});
+
+test("revalidates restored quantities and prices without changing the selected quantity or inventory", () => {
+  const cart = [{ item: { ...firstItem, cost: 18, unit: "pcs" }, quantity: 3 }];
+  const latestItem = { ...firstItem, cost: 20, onHand: 2, unit: "pcs", active: true };
+  const reconciliation = reconcileSalesCartWithInventory(cart, [latestItem]);
+
+  assert.equal(reconciliation.cart[0].quantity, 3);
+  assert.equal(reconciliation.cart[0].item.cost, 20);
+  assert.equal(reconciliation.cart[0].priceChangedFrom, 18);
+  assert.deepEqual(reconciliation.priceChanges, [{ name: "Same Name", oldPrice: 18, newPrice: 20 }]);
+  assert.deepEqual(reconciliation.overstockedItems, [{ name: "Same Name", availableStock: 2, quantity: 3 }]);
+  assert.equal(findInvalidSalesCartLine(reconciliation.cart, [latestItem]), reconciliation.cart[0]);
+  assert.equal(latestItem.onHand, 2);
+});
+
+test("marks a restored cart line unavailable when its inventory item is missing", () => {
+  const cart = [{ item: { ...firstItem, cost: 18 }, quantity: 1 }];
+  const reconciliation = reconcileSalesCartWithInventory(cart, []);
+
+  assert.equal(reconciliation.cart[0].quantity, 1);
+  assert.equal(reconciliation.cart[0].inventoryUnavailable, true);
+  assert.deepEqual(reconciliation.unavailableItems, ["Same Name"]);
+  assert.equal(findInvalidSalesCartLine(reconciliation.cart, []), reconciliation.cart[0]);
 });

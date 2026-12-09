@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { DarbcoLayout } from "../darbco-layout";
+import { DarbcoLayout, NotificationBellSlot } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle } from "../ui/card";
 import { Button } from "../ui/button";
 import { Badge } from "../ui/badge";
@@ -26,7 +26,7 @@ import autoTable from "jspdf-autotable";
 import { Role, ROLE_LABELS, User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
-import { RestockHistory, type RestockHistoryRecord } from "../restock-history";
+import { RestockDetailsModal, RestockHistory, type RestockHistoryRecord } from "../restock-history";
 import { isManagerPayrollApprovalBlocked, ManagerPayrollSlipDetails, ManagerPayrollSlipDetailsHeader, type ManagerPayrollSlipDetailsData } from "../manager-payroll-slip-details";
 import { mapPayrollPricingSources, type PayrollPricingSourceSnapshot } from "../../lib/payroll-pricing-snapshots";
 import {
@@ -153,6 +153,8 @@ interface RestockRow {
   priority?: string;
   returnReason?: string;
   reviewedBy?: string;
+  reviewedAt?: string;
+  deliveryAt?: string;
   finalizedAt?: string;
   actualQuantityReceived?: number | null;
   deliveryReference?: string;
@@ -410,9 +412,12 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
       {active === "dashboard" && <Dashboard goTo={setActive} payroll={payroll} restock={restock} audit={audit} inventoryItems={data?.inventoryItems || []} productionRecords={data?.productionRecords || []} userName={user.name} />}
       {(active === "payroll" || active === "payroll-history") && (
         <div className="space-y-4">
-          <div>
-            <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
-            <p className="text-muted-foreground">Review payroll approvals and history.</p>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Management</h1>
+              <p className="text-muted-foreground">Review payroll approvals and history.</p>
+            </div>
+            <NotificationBellSlot />
           </div>
           <Tabs value={selectedPayrollManagementTab} onValueChange={changePayrollManagementTab}>
             <TabsList className="grid w-full grid-cols-3 items-stretch gap-2 rounded-none bg-transparent p-0">
@@ -442,9 +447,12 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
       )}
       {(active === "restock" || active === "restock-history") && (
         <div className="space-y-4">
-          <div>
-            <h1 className="flex items-center gap-2"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Management</h1>
-            <p className="text-muted-foreground">Review replenishment requests and restock history.</p>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h1 className="flex items-center gap-2"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Management</h1>
+              <p className="text-muted-foreground">Review replenishment requests and restock history.</p>
+            </div>
+            <NotificationBellSlot />
           </div>
           <Tabs value={getRestockManagementTab(active)} onValueChange={(value) => setActive(value === "history" ? "restock-history" : "restock")}>
             <TabsList className="grid w-full grid-cols-2 items-stretch gap-2 rounded-none bg-transparent p-0">
@@ -918,6 +926,8 @@ function mapRestockRow(row: any): RestockRow {
     workflowStatus: String(row.status ?? "Pending"),
     returnReason: row.review_notes ?? "",
     reviewedBy: row.reviewed_by_name ?? "",
+    reviewedAt: row.reviewed_at ?? "",
+    deliveryAt: row.delivery_at ?? "",
     finalizedAt: row.delivery_at ?? row.reviewed_at ?? row.updated_at ?? "",
     actualQuantityReceived: row.quantity_received === null || row.quantity_received === undefined ? null : Number(row.quantity_received),
     deliveryReference: row.delivery_reference ?? "",
@@ -947,6 +957,8 @@ function toRestockHistoryRecord(request: RestockRow): RestockHistoryRecord | nul
     reviewedBy: request.reviewedBy || "N/A",
     dateRequested: request.date || "N/A",
     dateFinalized: request.finalizedAt ? formatDateLabel(databaseDateKey(request.finalizedAt)) : "N/A",
+    decisionDate: request.reviewedAt ? formatDatabaseDateTime(request.reviewedAt) : undefined,
+    deliveryDate: request.deliveryAt ? formatDatabaseDateTime(request.deliveryAt) : undefined,
     finalStatus,
     reason: request.reason ?? "N/A",
     notes: request.notes || "N/A",
@@ -1028,9 +1040,12 @@ function Dashboard({ goTo, payroll, restock, audit, inventoryItems, productionRe
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Dashboard</h1>
-        <p className="text-muted-foreground">Welcome back, {userName}. Here is an overview of today's operations and approvals.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Dashboard</h1>
+          <p className="text-muted-foreground">Welcome back, {userName}. Here is an overview of today's operations and approvals.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -1176,9 +1191,12 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
   return (
     <div className="space-y-4">
       {showPageHeader && (
-        <div>
+        <div className="flex items-start justify-between gap-4">
+          <div>
           <h1 className="flex items-center gap-2"><ClipboardCheck className="h-6 w-6 text-emerald-700" />Payroll Approvals</h1>
           <p className="text-muted-foreground">Validated by Finance Officer. Awaiting Manager approval.</p>
+          </div>
+          <NotificationBellSlot />
         </div>
       )}
 
@@ -1343,9 +1361,12 @@ function PayrollHistory({ payroll, audit, sortBy, onSortChange, showPageHeader =
   return (
     <div className="space-y-4">
       {showPageHeader && (
-        <div>
+        <div className="flex items-start justify-between gap-4">
+          <div>
           <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Payroll History</h1>
           <p className="text-muted-foreground">View all beneficiary payroll records and their current status.</p>
+          </div>
+          <NotificationBellSlot />
         </div>
       )}
 
@@ -1505,9 +1526,12 @@ function RestockRequests({ restock, onApprove, onReturn, openRequestId, onNotifi
   return (
     <div className="space-y-5">
       {showPageHeader && (
-        <div className="space-y-1">
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1">
           <h1 className="flex items-center gap-2 text-2xl font-semibold tracking-tight"><PackagePlus className="h-6 w-6 text-emerald-700" />Restock Requests</h1>
           <p className="text-sm text-muted-foreground">Review inventory replenishment requests submitted by the Bookkeeper.</p>
+          </div>
+          <NotificationBellSlot />
         </div>
       )}
 
@@ -1568,68 +1592,32 @@ function RestockRequests({ restock, onApprove, onReturn, openRequestId, onNotifi
       </Card>
 
       <Dialog open={!!view} onOpenChange={(o) => !o && setView(null)}>
-        <DialogContent className="!max-w-[calc(100vw-1rem)] w-[calc(100vw-1rem)] sm:!max-w-[640px]">
-          {view && (
-            <>
-              <DialogHeader>
-                <DialogTitle className="flex items-center gap-2 text-emerald-800">
-                  <span className="flex h-9 w-9 items-center justify-center rounded-md bg-emerald-100 text-emerald-700"><Eye className="h-5 w-5" /></span>
-                  Restock Request Details
-                </DialogTitle>
-                <DialogDescription>Review the saved request details and decision history.</DialogDescription>
-              </DialogHeader>
-              <div className="max-h-[70vh] space-y-4 overflow-y-auto pr-1">
-                <section className="rounded-md border border-emerald-200 bg-emerald-50/70 p-4">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="space-y-1">
-                      <div className="text-xs font-medium uppercase tracking-wide text-emerald-700">Request ID</div>
-                      <div className="break-words text-lg font-semibold text-slate-950">{view.id}</div>
-                      <div className="text-sm text-slate-600">Requested by {view.requestedBy} on {view.date}</div>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                      <RestockBadge s={view.status} />
-                      <Badge className={view.priority === "Urgent" ? "bg-red-100 text-red-800" : "bg-sky-100 text-sky-800"}>{view.priority || "Normal"} Priority</Badge>
-                    </div>
-                  </div>
-                </section>
-
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_220px]">
-                  <section className="rounded-md border bg-white p-4">
-                    <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-800"><PackagePlus className="h-4 w-4 text-emerald-700" />Material Information</div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <Field label="Material" value={view.item || "N/A"} />
-                      <Field label="Category" value={view.category || "N/A"} />
-                      <Field label="Initial Stock" value={String(view.currentStockAtRequest ?? "N/A")} />
-                      <Field label="Minimum Stock at Request" value={String(view.minimumStockAtRequest ?? "N/A")} />
-                    </div>
-                  </section>
-                  <section className="rounded-md border bg-slate-50 p-4">
-                    <div className="mb-3 text-sm font-semibold text-slate-800">Request Summary</div>
-                    <div className="space-y-3">
-                      <div><div className="text-xs text-muted-foreground">Requested Quantity</div><div className="text-2xl font-semibold text-emerald-700">{view.qty.toLocaleString()}</div></div>
-                      <div><div className="text-xs text-muted-foreground">Stock Gap</div><div className="font-medium text-slate-900">{view.currentStockAtRequest == null || view.minimumStockAtRequest == null ? "N/A" : Math.max(0, view.minimumStockAtRequest - view.currentStockAtRequest).toLocaleString()}</div></div>
-                    </div>
-                  </section>
-                </div>
-
-                <section className="rounded-md border bg-white p-4">
-                  <div className="mb-2 text-sm font-semibold text-slate-800">Reason for Restock</div>
-                  <p className="whitespace-pre-wrap rounded-md bg-slate-50 p-3 text-sm leading-relaxed text-slate-700">{view.reason || "No reason provided."}</p>
-                  {view.notes && <div className="mt-3"><div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">Additional Notes</div><p className="whitespace-pre-wrap rounded-md border bg-white p-3 text-sm text-slate-700">{view.notes}</p></div>}
-                </section>
-
-                {view.status !== "Pending Review" && (view.reviewedBy || view.finalizedAt || view.returnReason) && (
-                  <section className="grid grid-cols-1 gap-3 rounded-md border bg-slate-50 p-4 sm:grid-cols-2">
-                    {view.reviewedBy && <Field label="Decision By" value={view.reviewedBy} />}
-                    {view.finalizedAt && <Field label="Decision Date" value={formatDatabaseDateTime(view.finalizedAt)} />}
-                    {view.returnReason && <div className="sm:col-span-2"><Field label={view.status === "Returned" ? "Decline Reason" : "Decision Notes"} value={view.returnReason} /></div>}
-                  </section>
-                )}
-              </div>
-              <div className="flex flex-col gap-2 sm:flex-row sm:justify-end [&>button]:w-full sm:[&>button]:w-auto"><Button variant="outline" onClick={() => setView(null)}>Close</Button></div>
-            </>
-          )}
-        </DialogContent>
+        {view && <RestockDetailsModal
+          title="Restock Request Details"
+          record={{
+            requestId: view.id,
+            materialName: view.item,
+            category: view.category,
+            status: view.status,
+            requestedQuantity: view.qty,
+            actualQuantityReceived: view.actualQuantityReceived,
+            initialStock: view.currentStockAtRequest,
+            minimumStock: view.minimumStockAtRequest,
+            requestedBy: view.requestedBy,
+            dateRequested: view.date,
+            priority: view.priority,
+            reason: view.reason,
+            additionalNotes: view.notes,
+            reviewedBy: view.reviewedBy,
+            decisionDate: view.reviewedAt ? formatDatabaseDateTime(view.reviewedAt) : view.status === "Completed" ? undefined : view.finalizedAt ? formatDatabaseDateTime(view.finalizedAt) : undefined,
+            decisionDateLabel: view.status === "Returned" ? "Date Declined" : view.status === "Cancelled" ? "Date Cancelled" : "Date Approved",
+            decisionNotes: view.returnReason,
+            deliveryReference: view.deliveryReference,
+            deliveryDate: view.deliveryAt ? formatDatabaseDateTime(view.deliveryAt) : undefined,
+            deliveryNotes: view.deliveryNotes,
+          }}
+          onClose={() => setView(null)}
+        />}
       </Dialog>
 
       <Dialog open={!!confirmingApproval} onOpenChange={(open) => !open && !approvingId && setConfirmingApproval(null)}>
@@ -1705,9 +1693,12 @@ function RestockRequests({ restock, onApprove, onReturn, openRequestId, onNotifi
 function OperationsMonitor() {
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><Activity className="h-6 w-6 text-emerald-700" />Operations Monitor</h1>
-        <p className="text-muted-foreground">Quick summary of production, inventory, and payroll operations.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><Activity className="h-6 w-6 text-emerald-700" />Operations Monitor</h1>
+          <p className="text-muted-foreground">Quick summary of production, inventory, and payroll operations.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -1816,9 +1807,12 @@ function Reports({ user, payroll, restock, users, audit, inventoryItems, product
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Reports</h1>
-        <p className="text-muted-foreground">Filter reports by type and date range before previewing or downloading.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Reports</h1>
+          <p className="text-muted-foreground">Filter reports by type and date range before previewing or downloading.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       {!allowReportGeneration && (
@@ -2325,6 +2319,7 @@ function AuditHistory({ audit, pendingAuditId, onAuditOpened }: {
             <DateInput className="w-full" value={toDate} onChange={(e) => setToDate(e.target.value)} />
           </div>
         </div>
+        <NotificationBellSlot />
       </div>
 
       <Card>
@@ -2701,9 +2696,12 @@ function UserManagement({ users, setUsers, setAudit, adminId, adminName }: {
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><Users className="h-6 w-6 text-emerald-700" />User Management</h1>
-        <p className="text-muted-foreground">Create and maintain system user accounts.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><Users className="h-6 w-6 text-emerald-700" />User Management</h1>
+          <p className="text-muted-foreground">Create and maintain system user accounts.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <Card>
@@ -3274,9 +3272,12 @@ function BeneficiaryHarvesterManagement({ beneficiaries, setBeneficiaries, setAu
   return (
     <div className="space-y-4">
       <div className="space-y-3">
-        <div>
-          <h1 className="flex items-center gap-2"><UserPlus className="h-6 w-6 text-emerald-700" />Beneficiary / Harvester Management</h1>
-          <p className="text-muted-foreground">Maintain selectable beneficiary and harvester master records.</p>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="flex items-center gap-2"><UserPlus className="h-6 w-6 text-emerald-700" />Beneficiary / Harvester Management</h1>
+            <p className="text-muted-foreground">Maintain selectable beneficiary and harvester master records.</p>
+          </div>
+          <NotificationBellSlot />
         </div>
         <div className="grid w-full grid-cols-2 gap-2">
           <Button type="button" variant="outline" className={`h-10 w-full min-w-0 gap-2 whitespace-nowrap rounded-xl border px-3 py-2 text-center transition-colors ${tab === "beneficiaries" ? "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700" : "border-slate-200 bg-white text-slate-900 hover:bg-slate-50"}`} onClick={() => {
@@ -3891,9 +3892,12 @@ function DatabaseCleanup({ adminId, adminName, adminEmail, setAudit }: {
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-1">
-        <div>
-          <h1 className="flex items-center gap-2"><Database className="h-6 w-6 text-emerald-700" />Database Cleanup</h1>
-          <p className="text-muted-foreground">Clear system data while keeping the five core accounts active.</p>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h1 className="flex items-center gap-2"><Database className="h-6 w-6 text-emerald-700" />Database Cleanup</h1>
+            <p className="text-muted-foreground">Clear system data while keeping the five core accounts active.</p>
+          </div>
+          <NotificationBellSlot />
         </div>
       </div>
 
@@ -4080,9 +4084,12 @@ function SettingsRoleAccess({ permissions, setPermissions, adminId, adminName }:
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><Settings className="h-6 w-6 text-emerald-700" />Settings / Role Access</h1>
-        <p className="text-muted-foreground">Review and update system permissions for each role.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><Settings className="h-6 w-6 text-emerald-700" />Settings / Role Access</h1>
+          <p className="text-muted-foreground">Review and update system permissions for each role.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

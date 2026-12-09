@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { DarbcoLayout } from "../darbco-layout";
+import React, { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { DarbcoLayout, NotificationBellSlot } from "../darbco-layout";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../ui/card";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -42,7 +42,21 @@ import {
   type CreditTransactionDisplayRecord,
   type SalesTransactionDetails,
 } from "../../lib/sales-transactions";
-import { addSalesCartItemOnce, adjustSalesCartItemQuantity, isValidSalesCartQuantity, setSalesCartItemQuantity } from "../../lib/sales-cart";
+import {
+  addSalesCartItemOnce,
+  adjustSalesCartItemQuantity,
+  createEmptySalesCartDraft,
+  findInvalidSalesCartLine,
+  isValidSalesCartQuantity,
+  readSalesCartDraft,
+  reconcileSalesCartWithInventory,
+  setSalesCartItemQuantity,
+  writeSalesCartDraft,
+  type SalesCartDraft,
+  type SalesCustomerType,
+  type SalesPaymentMethod,
+  type SalesTransactionFilter,
+} from "../../lib/sales-cart";
 import {
   formatStockQuantityChange,
   getStockMovementDisplay,
@@ -87,6 +101,7 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
   const [historyRows, setHistoryRows] = useState<StockHistoryRow[]>(stockHistory);
   const [salesReceiptRows, setSalesReceiptRows] = useState<SalesReceipt[]>([]);
   const [restockRows, setRestockRows] = useState<RestockRequest[]>(initialRestockRequests(user.name));
+  const [openCreditLedgerRequest, setOpenCreditLedgerRequest] = useState(false);
   const [notificationRequestId, setNotificationRequestId] = useState<number | null>(null);
   const [suggestedRestockItemId, setSuggestedRestockItemId] = useState<string | null>(null);
   const [deliveringRestockRequest, setDeliveringRestockRequest] = useState<RestockRequest | null>(null);
@@ -96,7 +111,26 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
     value: number | null;
   }>({ requestId: "", status: "loading", value: null });
   const [savingRestockDelivery, setSavingRestockDelivery] = useState(false);
+  const [salesDraft, setSalesDraft] = useState<SalesCartDraft<InventoryItem>>(() => {
+    if (typeof window === "undefined") {
+      return createEmptySalesCartDraft<InventoryItem>();
+    }
+
+    try {
+      return readSalesCartDraft<InventoryItem>(window.sessionStorage, user.id);
+    } catch {
+      return createEmptySalesCartDraft<InventoryItem>();
+    }
+  });
   const beneficiaries = buildProductionBeneficiaryOptions(data);
+
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    writeSalesCartDraft(window.sessionStorage, user.id, salesDraft);
+  }, [salesDraft, user.id]);
 
   const handleConfirmRestockDelivery = async (quantityReceived: number, deliveryReference: string) => {
     if (!deliveringRestockRequest || savingRestockDelivery) return;
@@ -273,9 +307,15 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           credits={creditRows}
           history={historyRows}
           restockRequests={restockRows}
+          dataLoading={loading || (!data && !error)}
+          dataError={error}
           onRestockSuggestion={(itemId) => {
             setSuggestedRestockItemId(itemId);
             setActive("restock");
+          }}
+          onViewLedger={() => {
+            setOpenCreditLedgerRequest(true);
+            setActive("sales");
           }}
         />
       )}
@@ -301,6 +341,10 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
           setSalesReceipts={setSalesReceiptRows}
           user={user}
           beneficiaries={beneficiaries}
+          draft={salesDraft}
+          setDraft={setSalesDraft}
+          openCreditLedgerRequest={openCreditLedgerRequest}
+          onCreditLedgerRequestHandled={() => setOpenCreditLedgerRequest(false)}
         />
       )}
       {active === "credit" && <CreditTransactions credits={creditRows} setCredits={setCreditRows} salesReceipts={salesReceiptRows} user={user} />}
@@ -334,241 +378,298 @@ export function InventoryBookkeeperDashboard({ user, onLogout }: Props) {
   );
 }
 
-const inventoryByCategory = [
-  { name: "Fertilizers and Soil Inputs", value: 26, total: 100, color: "bg-emerald-500" },
-  { name: "Chemicals and Crop Protection Materials", value: 19, total: 100, color: "bg-emerald-500" },
-  { name: "Farm Materials", value: 14, total: 100, color: "bg-emerald-500" },
-  { name: "Packaging Materials", value: 22, total: 100, color: "bg-emerald-500" },
-  { name: "Other Supplies", value: 19, total: 100, color: "bg-emerald-500" },
-];
-
-const lowStockItems = [
-  { name: "Urea Fertilizer", current: 40, min: 100, unit: "kg" },
-  { name: "Fungicide (Mancozeb)", current: 15, min: 30, unit: "kg" },
-  { name: "Banana Bags (Blue)", current: 80, min: 200, unit: "pcs" },
-  { name: "Twine / Rope", current: 5, min: 15, unit: "rolls" },
-];
-
-const recentActivity = [
-  { date: "May 20, 2025 09:15 AM", activity: "Release", material: "Banana Bags (Blue)", reference: "RC-2025-0042", account: "Bookkeeper" },
-  { date: "May 19, 2025 02:30 PM", activity: "Stock In", material: "Urea Fertilizer", reference: "RC-2025-0041", account: "Bookkeeper" },
-  { date: "May 18, 2025 10:00 AM", activity: "Credit Issued", material: "Complete Fertilizer", reference: "CR-2025-0007", account: "Bookkeeper" },
-  { date: "May 17, 2025 04:45 PM", activity: "Adjustment", material: "Twine / Rope", reference: "ADJ-2025-0002", account: "Bookkeeper" },
-  { date: "May 17, 2025 08:51 AM", activity: "Release", material: "Insecticide", reference: "RS-2025-0006", account: "Bookkeeper" },
-];
-
-function Dashboard({ goTo, items, credits, history, restockRequests, onRestockSuggestion }: {
+function Dashboard({ goTo, items, credits, history, restockRequests, dataLoading, dataError, onRestockSuggestion, onViewLedger }: {
   goTo: (page: string) => void;
   items: InventoryItem[];
   credits: CreditRow[];
   history: StockHistoryRow[];
   restockRequests: RestockRequest[];
+  dataLoading: boolean;
+  dataError: string;
   onRestockSuggestion: (itemId: string) => void;
+  onViewLedger: () => void;
 }) {
+  const [movementFilter, setMovementFilter] = useState<"all" | "stock-in" | "releases">("all");
   const activeItems = items.filter((item) => item.active !== false);
   const dashboardLowStockItems = activeItems
     .filter((item) => deriveStatus(item) === "Low Stock" || deriveStatus(item) === "Out of Stock")
     .sort((a, b) => getStockLevelRatio(a) - getStockLevelRatio(b));
   const outOfStockItems = activeItems.filter((item) => deriveStatus(item) === "Out of Stock");
-  const pendingCredits = credits.filter((credit) => credit.status === "Pending" || credit.remaining > 0);
+  const outstandingCredits = credits.filter((credit) => Number.isFinite(credit.remaining) && credit.remaining > 0);
   const pendingRestockRequests = restockRequests.filter((request) => request.status === "Pending");
-  const categorySummary = CATEGORIES.map((category) => {
-    const count = activeItems.filter((item) => item.category === category).length;
-    return {
-      name: category,
-      value: count,
-      pct: activeItems.length ? Math.round((count / activeItems.length) * 100) : 0,
-      color: category === "Fertilizers and Soil Inputs" ? "bg-emerald-500"
-        : category === "Chemicals and Crop Protection Materials" ? "bg-sky-500"
-        : category === "Farm Materials" ? "bg-amber-500"
-        : category === "Packaging Materials" ? "bg-violet-500"
-        : "bg-slate-500",
-    };
-  }).filter((category) => category.value > 0);
-  const recentStockIn = history.filter((row) => row.type === "Stock In").slice(0, 3);
-  const recentReleases = history.filter((row) => row.type === "Direct Release" || row.type === "Credit Issued").slice(0, 3);
-  const recentDashboardActivity = history.slice(0, 5);
+  const outstandingBeneficiaryCount = new Set(outstandingCredits.map((credit) => credit.beneficiaryId || beneficiaryAccountId(credit.beneficiary))).size;
+  const outstandingBalance = outstandingCredits.reduce((total, credit) => total + Math.round(credit.remaining * 100), 0) / 100;
+  const uniqueMovementHistory = getUniqueDashboardMovements(history);
+  const recentMovements = uniqueMovementHistory
+    .filter((row) => movementFilter === "all"
+      || (movementFilter === "stock-in" ? row.type === "Stock In" : isDashboardRelease(row)))
+    .slice(0, 5);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Dashboard</h1>
-        <div className="text-sm text-muted-foreground">{formatSystemDate()}</div>
+        <h1 className="flex items-center gap-2"><LayoutDashboard className="h-6 w-6 text-emerald-700" />Inventory Dashboard</h1>
+        <div className="flex items-center gap-3 text-sm text-muted-foreground"><span>{formatSystemDate()}</span><NotificationBellSlot /></div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard color="emerald" icon={<Package />} label="Total Inventory Items" value={String(activeItems.length)} sub="Active materials" onClick={() => goTo("items")} />
-        <KpiCard color="amber" icon={<AlertTriangle />} label="Low Stock Items" value={String(dashboardLowStockItems.length)} sub="Reorder needed" onClick={() => goTo("items")} />
-        <KpiCard color="red" icon={<AlertTriangle />} label="Out of Stock" value={String(outOfStockItems.length)} sub="Critical items" onClick={() => goTo("items")} />
-        <KpiCard color="violet" icon={<FileBarChart2 />} label="Pending Restock Requests" value={String(pendingRestockRequests.length)} sub="Awaiting approval" onClick={() => goTo("restock")} />
-      </div>
+      <section aria-label="Inventory summary" className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+        <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 md:grid-cols-4 md:divide-y-0">
+          <InventorySummaryMetric
+            icon={<Package className="h-5 w-5" />}
+            label="Total Inventory Items"
+            value={dataLoading ? "—" : String(activeItems.length)}
+            detail="Active materials"
+            tone="emerald"
+            onClick={() => goTo("items")}
+          />
+          <InventorySummaryMetric
+            icon={<AlertTriangle className="h-5 w-5" />}
+            label="Low Stock Items"
+            value={dataLoading ? "—" : String(dashboardLowStockItems.length)}
+            detail="Reorder needed"
+            tone="amber"
+            onClick={() => goTo("items")}
+          />
+          <InventorySummaryMetric
+            icon={<AlertTriangle className="h-5 w-5" />}
+            label="Out of Stock"
+            value={dataLoading ? "—" : String(outOfStockItems.length)}
+            detail="Critical items"
+            tone="red"
+            onClick={() => goTo("items")}
+          />
+          <InventorySummaryMetric
+            icon={<FileBarChart2 className="h-5 w-5" />}
+            label="Pending Restock Requests"
+            value={dataLoading ? "—" : String(pendingRestockRequests.length)}
+            detail="Awaiting approval"
+            tone="violet"
+            onClick={() => goTo("restock")}
+          />
+        </div>
+      </section>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card>
-          <CardHeader className="flex !flex-row items-center justify-between gap-3 pb-2">
-            <CardTitle className="text-base flex items-center gap-2"><AlertTriangle className="h-4 w-4 text-amber-600" />Automatic Low-Stock Suggestions</CardTitle>
-            <Button variant="link" className="ml-auto h-auto shrink-0 px-0 py-0 text-emerald-700" onClick={() => goTo("restock")}>View requests</Button>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {dashboardLowStockItems.slice(0, 4).map((i) => (
-              <div key={i.id} className="rounded-md border border-amber-200 bg-amber-50 p-3">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="min-w-0">
-                    <div className="font-medium">{i.name}</div>
-                    <div className="mt-1 text-xs text-muted-foreground">
-                      Current: {i.onHand} {i.unit} | Minimum: {getMinimumStock(i)} {i.unit}
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,7fr)_minmax(18rem,3fr)]">
+        <section className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5" aria-labelledby="restock-recommendations-title">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+            <h2 id="restock-recommendations-title" className="flex items-center gap-2 font-semibold">
+              <AlertTriangle className="h-4 w-4 text-amber-600" />Restock Recommendations
+            </h2>
+            <Button type="button" variant="link" className="h-auto px-0 py-1 text-emerald-700" onClick={() => goTo("restock")}>View requests</Button>
+          </div>
+          {dataError && !dataLoading ? (
+            <p className="py-4 text-sm text-rose-700">{dataError}</p>
+          ) : dataLoading ? (
+            <p className="py-4 text-sm text-muted-foreground">Loading inventory items…</p>
+          ) : dashboardLowStockItems.length === 0 ? (
+            <p className="rounded-md bg-slate-50 px-3 py-4 text-sm text-muted-foreground">All inventory items have sufficient stock.</p>
+          ) : (
+            <div className="rounded-md border border-amber-200/80 bg-amber-50/50 p-2 sm:p-3">
+              <div className="divide-y divide-amber-200/70 xl:hidden">
+                {dashboardLowStockItems.map((item) => {
+                  const isOutOfStock = deriveStatus(item) === "Out of Stock";
+                  return (
+                    <div key={item.id} className="py-3 first:pt-1 last:pb-1">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <span className="min-w-0 break-words font-medium">{item.name}</span>
+                        <Button type="button" size="sm" className="h-8 shrink-0 bg-emerald-600 px-3 text-white hover:bg-emerald-700" onClick={() => onRestockSuggestion(item.id)}>Create Request</Button>
+                      </div>
+                      <dl className="mt-3 grid grid-cols-3 gap-2 border-t border-amber-200/60 pt-2 text-xs sm:gap-4">
+                        <div className="min-w-0">
+                          <dt className="leading-4 text-muted-foreground">Current Stock</dt>
+                          <dd className={isOutOfStock ? "mt-1 break-words font-semibold text-rose-700" : "mt-1 break-words font-semibold text-amber-700"}>{item.onHand} {item.unit}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="leading-4 text-muted-foreground">Minimum Stock</dt>
+                          <dd className="mt-1 break-words font-medium text-slate-700">{getMinimumStock(item)} {item.unit}</dd>
+                        </div>
+                        <div className="min-w-0">
+                          <dt className="leading-4 text-muted-foreground">Suggested Restock Quantity</dt>
+                          <dd className="mt-1 break-words font-semibold text-amber-800">{getSuggestedRestockQuantity(item)} {item.unit}</dd>
+                        </div>
+                      </dl>
                     </div>
-                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-amber-100">
-                      <div className="h-full bg-amber-500" style={{ width: `${getStockLevelPercent(i)}%` }} />
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 flex-col gap-2 sm:items-end">
-                    <Badge className={deriveStatus(i) === "Out of Stock" ? "bg-red-100 text-red-800" : "bg-amber-100 text-amber-800"}>
-                      Suggest: {getSuggestedRestockQuantity(i)} {i.unit}
-                    </Badge>
-                    <Button size="sm" className="h-8 bg-emerald-600 hover:bg-emerald-700" onClick={() => onRestockSuggestion(i.id)}>
-                      Create Request
-                    </Button>
-                  </div>
-                </div>
+                  );
+                })}
               </div>
-            ))}
-            {dashboardLowStockItems.length === 0 && (
-              <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">No low-stock items right now.</div>
-            )}
-          </CardContent>
-        </Card>
+              <div className="hidden overflow-x-auto xl:block">
+              <Table className="min-w-[650px] table-fixed">
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    <TableHead className="h-10 w-[30%] pl-2">Material Name</TableHead>
+                    <TableHead className="h-10 w-[18%]">Current Stock</TableHead>
+                    <TableHead className="h-10 w-[18%]">Minimum Stock</TableHead>
+                    <TableHead className="h-10 w-[20%]">Suggested Restock Quantity</TableHead>
+                    <TableHead className="h-10 w-[14%] pr-2 text-right">Action</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {dashboardLowStockItems.map((item) => {
+                    const isOutOfStock = deriveStatus(item) === "Out of Stock";
+                    return (
+                      <TableRow key={item.id} className="border-amber-200/70 hover:bg-amber-100/40">
+                        <TableCell className="break-words py-3 pl-2 font-medium">{item.name}</TableCell>
+                        <TableCell className={isOutOfStock ? "whitespace-nowrap py-3 font-medium text-rose-700" : "whitespace-nowrap py-3 font-medium text-amber-700"}>
+                          {item.onHand} {item.unit}
+                        </TableCell>
+                        <TableCell className="whitespace-nowrap py-3 text-slate-600">{getMinimumStock(item)} {item.unit}</TableCell>
+                        <TableCell className="whitespace-nowrap py-3 font-semibold text-amber-800">{getSuggestedRestockQuantity(item)} {item.unit}</TableCell>
+                        <TableCell className="py-3 pr-2 text-right">
+                          <Button type="button" size="sm" className="h-8 bg-emerald-600 px-2 text-white hover:bg-emerald-700 sm:px-3" onClick={() => onRestockSuggestion(item.id)}>Create Request</Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+              </div>
+            </div>
+          )}
+        </section>
 
-        <Card>
-          <CardHeader className="flex !flex-row items-center justify-between gap-3 pb-2">
-            <CardTitle className="text-base flex items-center gap-2"><Boxes className="h-4 w-4 text-emerald-700" />Inventory by Category</CardTitle>
-            <Button variant="link" className="ml-auto h-auto shrink-0 px-0 py-0 text-emerald-700" onClick={() => goTo("items")}>View report →</Button>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {categorySummary.map((c) => (
-              <div key={c.name}>
-                <div className="flex justify-between text-sm mb-1">
-                  <span>{c.name}</span>
-                  <span className="text-muted-foreground">{c.value} ({c.pct}%)</span>
-                </div>
-                <div className="h-2 rounded bg-slate-100 overflow-hidden">
-                  <div className={`h-full ${c.color}`} style={{ width: `${c.pct}%` }} />
-                </div>
+        <section className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5" aria-labelledby="outstanding-material-credits-title">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+            <h2 id="outstanding-material-credits-title" className="flex items-center gap-2 font-semibold">
+              <CreditCard className="h-4 w-4 text-amber-700" />Outstanding Material Credits
+            </h2>
+            <Button type="button" variant="link" className="h-auto px-0 py-1 text-emerald-700" onClick={onViewLedger}>View Ledger</Button>
+          </div>
+          {dataError && !dataLoading ? (
+            <p className="text-sm text-rose-700">{dataError}</p>
+          ) : dataLoading ? (
+            <p className="text-sm text-muted-foreground">Loading credit balances…</p>
+          ) : outstandingCredits.length === 0 ? (
+            <p className="rounded-md border border-dashed border-slate-200 bg-slate-50 px-3 py-3 text-sm text-muted-foreground">No outstanding credit transactions.</p>
+          ) : (
+            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
+              <div className="border-l-2 border-emerald-200 pl-3">
+                <dt className="text-xs leading-5 text-muted-foreground">Beneficiaries with outstanding credits</dt>
+                <dd className="mt-1 text-2xl font-bold tracking-tight text-slate-900">{outstandingBeneficiaryCount}</dd>
               </div>
-            ))}
-          </CardContent>
-        </Card>
+              <div className="border-l-2 border-amber-300 pl-3">
+                <dt className="text-xs leading-5 text-muted-foreground">Total remaining credit balance</dt>
+                <dd className="mt-1 text-2xl font-bold tracking-tight text-amber-800">{formatDashboardCreditBalance(outstandingBalance)}</dd>
+              </div>
+            </dl>
+          )}
+        </section>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <DashboardMiniTable title="Recent Stock-In" icon={<ArrowDownCircle className="h-4 w-4 text-emerald-700" />} rows={recentStockIn} empty="No stock-in transactions yet." />
-        <DashboardMiniTable title="Recent Releases" icon={<ArrowUpCircle className="h-4 w-4 text-sky-700" />} rows={recentReleases} empty="No material releases yet." />
-        <Card>
-          <CardHeader className="flex !flex-row items-center justify-between gap-3 pb-2">
-            <CardTitle className="text-base flex items-center gap-2"><CreditCard className="h-4 w-4 text-amber-700" />Pending Credits</CardTitle>
-            <Button variant="link" className="ml-auto h-auto shrink-0 px-0 py-0 text-emerald-700" onClick={() => goTo("credit")}>View ledger</Button>
-          </CardHeader>
-          <CardContent className="space-y-2">
-            {pendingCredits.slice(0, 3).map((credit) => (
-              <div key={credit.receipt} className="rounded-md border bg-amber-50 p-3 text-sm">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="font-medium">{credit.beneficiary}</span>
-                  <Badge className="bg-amber-100 text-amber-800">₱{credit.remaining.toLocaleString()}</Badge>
-                </div>
-                <div className="text-xs text-muted-foreground">{credit.material} • {credit.receipt}</div>
-              </div>
-            ))}
-            {pendingCredits.length === 0 && (
-              <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">No pending credit transactions.</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-base flex items-center gap-2"><History className="h-4 w-4 text-emerald-700" />Recent Activity</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Date & Time</TableHead><TableHead>Activity</TableHead>
-                <TableHead>Material</TableHead><TableHead>Reference</TableHead><TableHead>Account</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {recentDashboardActivity.map((r, i) => (
-                <TableRow key={i}>
-                  <TableCell>{r.date}</TableCell>
-                  <TableCell>
-                    <Badge className={
-                      r.type === "Direct Release" ? "bg-sky-100 text-sky-800"
-                      : r.type === "Stock In" ? "bg-emerald-100 text-emerald-800"
-                      : r.type === "Credit Issued" ? "bg-amber-100 text-amber-800"
-                      : "bg-slate-100 text-slate-700"
-                    }>{historyDisplayLabel(r)}</Badge>
-                  </TableCell>
-                  <TableCell>{r.material}</TableCell>
-                  <TableCell>{r.ref}</TableCell>
-                  <TableCell>{r.account}</TableCell>
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5" aria-labelledby="recent-inventory-movements-title">
+        <div className="flex flex-col gap-3 border-b border-slate-200 pb-3 sm:flex-row sm:items-center sm:justify-between">
+          <h2 id="recent-inventory-movements-title" className="flex items-center gap-2 font-semibold">
+            <History className="h-4 w-4 text-emerald-700" />Recent Inventory Movements
+          </h2>
+          <div className="flex flex-wrap items-center gap-3">
+            <Tabs value={movementFilter} onValueChange={(value) => setMovementFilter(value as "all" | "stock-in" | "releases")}>
+              <TabsList aria-label="Filter inventory movements" className="h-9 bg-slate-100 p-1">
+                <TabsTrigger value="all" className="h-7 px-3 text-xs">All</TabsTrigger>
+                <TabsTrigger value="stock-in" className="h-7 px-3 text-xs">Stock-In</TabsTrigger>
+                <TabsTrigger value="releases" className="h-7 px-3 text-xs">Releases</TabsTrigger>
+              </TabsList>
+            </Tabs>
+            <Button type="button" variant="link" className="h-auto px-0 py-1 text-emerald-700" onClick={() => goTo("history")}>View Stock History</Button>
+          </div>
+        </div>
+        {dataError && !dataLoading ? (
+          <p className="py-2 text-sm text-rose-700">{dataError}</p>
+        ) : dataLoading ? (
+          <p className="py-2 text-sm text-muted-foreground">Loading inventory movements…</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table className="min-w-[760px] table-fixed">
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  <TableHead className="h-10 w-[24%]">Date and Time</TableHead>
+                  <TableHead className="h-10 w-[25%]">Material Name</TableHead>
+                  <TableHead className="h-10 w-[19%]">Activity Type</TableHead>
+                  <TableHead className="h-10 w-[14%]">Quantity</TableHead>
+                  <TableHead className="h-10 w-[18%]">Reference Number</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </CardContent>
-      </Card>
-
+              </TableHeader>
+              <TableBody>
+                {recentMovements.length === 0 ? (
+                  <TableRow><TableCell colSpan={5} className="h-20 text-center text-muted-foreground">No inventory movements to display.</TableCell></TableRow>
+                ) : recentMovements.map((row, index) => {
+                  const movement = getStockMovementDisplay(row.type, row.paymentMethod ?? "");
+                  return (
+                    <TableRow key={row.movementId ?? `${row.ref}-${row.material}-${row.type}-${index}`} className="h-12 hover:bg-slate-50">
+                      <TableCell className="break-words text-sm text-slate-600">{row.date}</TableCell>
+                      <TableCell className="break-words font-medium">{row.material}</TableCell>
+                      <TableCell>
+                        <Badge className={stockMovementBadgeClasses[movement.tone]}>{movement.label}</Badge>
+                      </TableCell>
+                      <TableCell className={row.qty > 0 ? "break-words font-semibold text-emerald-700" : row.qty < 0 ? "break-words font-semibold text-sky-700" : "break-words text-slate-600"}>
+                        {formatStockQuantityChange(row.qty, row.unit, row.quantityRecorded !== false)}
+                      </TableCell>
+                      <TableCell className="break-all font-mono text-xs text-slate-600">{row.ref}</TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
 
-function KpiCard({ icon, color, label, value, sub, onClick }: { icon: React.ReactNode; color: string; label: string; value: string; sub: string; onClick?: () => void }) {
-  const bg: Record<string, string> = {
+function InventorySummaryMetric({ icon, label, value, detail, tone, onClick }: { icon: React.ReactNode; label: string; value: string; detail: string; tone: "emerald" | "amber" | "red" | "violet"; onClick: () => void }) {
+  const iconTone = {
     emerald: "bg-emerald-100 text-emerald-700",
     amber: "bg-amber-100 text-amber-700",
-    red: "bg-red-100 text-red-700",
-    sky: "bg-sky-100 text-sky-700",
+    red: "bg-rose-100 text-rose-700",
     violet: "bg-violet-100 text-violet-700",
-  };
+  }[tone];
+  const valueTone = tone === "red" ? "text-rose-700" : tone === "amber" ? "text-amber-700" : tone === "violet" ? "text-violet-700" : "text-emerald-800";
+
   return (
-    <Card onClick={onClick} className={onClick ? "cursor-pointer hover:border-emerald-400 hover:shadow transition" : ""}>
-      <CardContent className="p-4 flex items-center gap-3">
-        <div className={`h-10 w-10 rounded-full flex items-center justify-center ${bg[color]}`}>{icon}</div>
-        <div className="flex-1">
-          <div className="text-muted-foreground text-xs">{label}</div>
-          <div className="text-xl">{value}</div>
-          <div className="text-xs text-muted-foreground">{sub}</div>
-        </div>
-      </CardContent>
-    </Card>
+    <button type="button" onClick={onClick} className="flex min-w-0 items-center gap-3 p-3 text-left transition-colors hover:bg-slate-50 focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-emerald-600 sm:gap-4 sm:p-4">
+      <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${iconTone}`} aria-hidden="true">{icon}</span>
+      <span className="min-w-0">
+        <span className="block text-xs leading-4 text-muted-foreground">{label}</span>
+        <span className={`mt-0.5 block text-2xl font-bold leading-none tracking-tight tabular-nums sm:text-3xl ${valueTone}`}>{value}</span>
+        <span className="mt-0.5 block text-xs leading-4 text-muted-foreground">{detail}</span>
+      </span>
+    </button>
   );
 }
 
-function DashboardMiniTable({ title, icon, rows, empty }: { title: string; icon: React.ReactNode; rows: StockHistoryRow[]; empty: string }) {
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-base flex items-center gap-2">{icon}{title}</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-2">
-        {rows.map((row) => (
-          <div key={`${row.ref}-${row.material}`} className="rounded-md border bg-slate-50 p-3 text-sm">
-            <div className="flex items-center justify-between gap-3">
-              <span className="font-medium">{row.material}</span>
-              <Badge className={row.qty > 0 ? "bg-emerald-100 text-emerald-800" : "bg-sky-100 text-sky-800"}>
-                {row.qty > 0 ? `+${row.qty}` : row.qty} {row.unit}
-              </Badge>
-            </div>
-            <div className="text-xs text-muted-foreground">{row.date} • {row.ref}</div>
-          </div>
-        ))}
-        {rows.length === 0 && (
-          <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">{empty}</div>
-        )}
-      </CardContent>
-    </Card>
-  );
+function getUniqueDashboardMovements(rows: StockHistoryRow[]): StockHistoryRow[] {
+  const seenMovements = new Set<string>();
+
+  return rows
+    .filter((row) => {
+      const movementKey = row.movementId
+        ? `movement:${row.movementId}`
+        : [row.ref, row.material, row.type, row.qty, row.unit, row.date].join("|");
+      if (seenMovements.has(movementKey)) {
+        return false;
+      }
+      seenMovements.add(movementKey);
+      return true;
+    })
+    .sort((left, right) => getDashboardMovementTimestamp(right) - getDashboardMovementTimestamp(left));
+}
+
+function getDashboardMovementTimestamp(row: StockHistoryRow): number {
+  const dateValue = row.recordedAt || row.date;
+  const parsed = Date.parse(dateValue);
+  if (Number.isFinite(parsed)) {
+    return parsed;
+  }
+
+  const normalized = Date.parse(dateValue.replace(/\s+at\s+/i, " "));
+  return Number.isFinite(normalized) ? normalized : 0;
+}
+
+function isDashboardRelease(row: StockHistoryRow): boolean {
+  return row.qty < 0 || ["Direct Release", "Credit Issued", "Release", "Borrowed Material", "Internal Use", "Sale", "Stock Out", "Stock Out (Expired)", "Stock Out — Expired"].includes(row.type);
+}
+
+function formatDashboardCreditBalance(value: number): string {
+  return new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
 }
 
 const seedItems: InventoryItem[] = [];
@@ -638,6 +739,8 @@ function mapSalesReceipt(row: any): SalesReceipt {
 function salesReceiptHistoryRow(receipt: SalesReceipt): StockHistoryRow {
   const itemNames = receipt.items.map((item) => item.item_name).join(", ");
   return {
+    movementId: `receipt:${receipt.id}`,
+    recordedAt: receipt.transaction_at,
     date: formatDateTime(receipt.transaction_at),
     material: itemNames || `${receipt.items.length} items`,
     type: receipt.payment_method === "Beneficiary Credit" ? "Credit Issued" : "Direct Release",
@@ -658,6 +761,7 @@ function salesReceiptHistoryRow(receipt: SalesReceipt): StockHistoryRow {
 
 function mapStockTransaction(row: any): StockHistoryRow {
   const type = String(row.type ?? row.transaction_type ?? "");
+  const recordedAt = String(row.txn_at ?? row.transaction_at ?? row.created_at ?? "");
   const recordedQuantity = parseOptionalStockHistoryNumber(row.quantity);
   const quantity = recordedQuantity ?? 0;
   const unitCost = Number(row.unit_cost ?? 0);
@@ -667,7 +771,9 @@ function mapStockTransaction(row: any): StockHistoryRow {
   const updatedBalance = parseOptionalStockHistoryNumber(row.updated_balance);
 
   return {
-    date: formatDateTime(row.txn_at ?? row.transaction_at ?? row.created_at ?? todayInputDate()),
+    movementId: row.id == null ? undefined : `stock:${row.id}`,
+    recordedAt: recordedAt || undefined,
+    date: formatDateTime(recordedAt || todayInputDate()),
     material: row.material ?? row.material_name ?? row.name ?? `Item #${row.inventory_item_id ?? row.item_id ?? ""}`,
     type,
     qty: signedQuantity,
@@ -695,10 +801,6 @@ function inferPaymentMethod(type: string, reason: string) {
   if (match?.[1]) return match[1].trim();
   if (type === "Direct Release") return "Cash";
   return "";
-}
-
-function historyDisplayLabel(row: StockHistoryRow) {
-  return row.paymentMethod || inferPaymentMethod(row.type, row.reason) || row.type || "Not recorded";
 }
 
 function mapBorrowedMaterial(row: any): BorrowedMaterialRow {
@@ -856,10 +958,6 @@ function getStockLevelRatio(item: InventoryItem) {
   return item.onHand / minimum;
 }
 
-function getStockLevelPercent(item: InventoryItem) {
-  return Math.max(0, Math.min(100, Math.round(getStockLevelRatio(item) * 100)));
-}
-
 function getSuggestedRestockQuantity(item: InventoryItem) {
   const minimum = Math.max(0, getMinimumStock(item));
   if (minimum <= 0) return 1;
@@ -915,9 +1013,12 @@ function ReleasedMaterialsHistory({ history, items }: { history: StockHistoryRow
           <h1 className="flex items-center gap-2"><Receipt className="h-6 w-6 text-emerald-700" />Release Materials</h1>
           <p className="text-muted-foreground">History of all materials removed from inventory stock.</p>
         </div>
+        <div className="flex w-full items-center justify-end gap-3 sm:w-auto">
         <div className="relative w-full sm:w-72">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input className="h-9 pl-8" placeholder="Search released materials..." value={search} onChange={(event) => setSearch(event.target.value)} />
+        </div>
+        <NotificationBellSlot />
         </div>
       </div>
 
@@ -979,9 +1080,11 @@ function customerFromReason(reason: string) {
 type PosCartItem = {
   item: InventoryItem;
   quantity: number;
+  inventoryUnavailable?: boolean;
+  priceChangedFrom?: number;
 };
 
-function SalesPos({ items, setItems, credits, setCredits, setHistory, history, salesReceipts, setSalesReceipts, user, beneficiaries }: {
+function SalesPos({ items, setItems, credits, setCredits, setHistory, history, salesReceipts, setSalesReceipts, user, beneficiaries, draft, setDraft, openCreditLedgerRequest, onCreditLedgerRequestHandled }: {
   items: InventoryItem[];
   setItems: React.Dispatch<React.SetStateAction<InventoryItem[]>>;
   credits: CreditRow[];
@@ -992,19 +1095,89 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
   setSalesReceipts: React.Dispatch<React.SetStateAction<SalesReceipt[]>>;
   user: User;
   beneficiaries: BeneficiaryOption[];
+  draft: SalesCartDraft<InventoryItem>;
+  setDraft: React.Dispatch<React.SetStateAction<SalesCartDraft<InventoryItem>>>;
+  openCreditLedgerRequest: boolean;
+  onCreditLedgerRequestHandled: () => void;
 }) {
-  const [search, setSearch] = useState("");
-  const [categoryFilter, setCategoryFilter] = useState("all");
-  const [cart, setCart] = useState<PosCartItem[]>([]);
-  const cartItemIdsRef = React.useRef(new Set<string>());
-  const [customerType, setCustomerType] = useState<"registered" | "walk-in">("registered");
-  const [customer, setCustomer] = useState("");
-  const [manualCustomer, setManualCustomer] = useState("");
-  const [paymentMethod, setPaymentMethod] = useState<"Cash" | "Beneficiary Credit">("Cash");
-  const [transactionFilter, setTransactionFilter] = useState<"all" | "Cash" | "Beneficiary Credit">("all");
+  const [search, setSearch] = [draft.search, (value: string) => setDraft((current) => ({ ...current, search: value }))] as const;
+  const [categoryFilter, setCategoryFilter] = [draft.categoryFilter, (value: string) => setDraft((current) => ({ ...current, categoryFilter: value }))] as const;
+  const cart = draft.cart as PosCartItem[];
+  const setCart = (update: React.SetStateAction<PosCartItem[]>) => {
+    setDraft((current) => ({
+      ...current,
+      cart: typeof update === "function" ? update(current.cart as PosCartItem[]) : update,
+    }));
+  };
+  const cartItemIdsRef = React.useRef(new Set(cart.map((line) => line.item.id)));
+  const cartRef = React.useRef(cart);
+  cartRef.current = cart;
+  const [customerType, setCustomerType] = [draft.customerType, (value: SalesCustomerType) => setDraft((current) => ({ ...current, customerType: value }))] as const;
+  const [customer, setCustomer] = [draft.customer, (value: string) => setDraft((current) => ({ ...current, customer: value }))] as const;
+  const [manualCustomer, setManualCustomer] = [draft.manualCustomer, (value: string) => setDraft((current) => ({ ...current, manualCustomer: value }))] as const;
+  const [paymentMethod, setPaymentMethod] = [draft.paymentMethod, (value: SalesPaymentMethod) => setDraft((current) => ({ ...current, paymentMethod: value }))] as const;
+  const [transactionFilter, setTransactionFilter] = [draft.transactionFilter, (value: SalesTransactionFilter) => setDraft((current) => ({ ...current, transactionFilter: value }))] as const;
   const [viewingTransaction, setViewingTransaction] = useState<SalesTransactionDetails | null>(null);
   const [creditLedgerOpen, setCreditLedgerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [inventoryRefreshAttempt, setInventoryRefreshAttempt] = useState(0);
+  const [inventoryRefreshState, setInventoryRefreshState] = useState<"loading" | "ready" | "error">("loading");
+
+  useEffect(() => {
+    let isCurrentSalesView = true;
+    setInventoryRefreshState("loading");
+
+    fetchAppData("inventory_bookkeeper")
+      .then((latestData) => {
+        if (!isCurrentSalesView) {
+          return;
+        }
+
+        if (!isInventoryItemListResponse(latestData.inventoryItems)) {
+          throw new Error("Inventory data response was invalid.");
+        }
+
+        const latestItems = latestData.inventoryItems.map(mapInventoryItem);
+        const reconciliation = reconcileSalesCartWithInventory(cartRef.current, latestItems);
+
+        setItems(latestItems);
+        setCart(reconciliation.cart);
+        setInventoryRefreshState("ready");
+
+        if (reconciliation.unavailableItems.length > 0) {
+          toast.error(`Unavailable cart item${reconciliation.unavailableItems.length === 1 ? "" : "s"}: ${reconciliation.unavailableItems.join(", ")}`);
+        }
+        if (reconciliation.overstockedItems.length > 0) {
+          const names = reconciliation.overstockedItems.map((item) => item.name).join(", ");
+          toast.error(`Review quantities against current stock for: ${names}`);
+        }
+        if (reconciliation.priceChanges.length > 0) {
+          const names = reconciliation.priceChanges.map((item) => item.name).join(", ");
+          toast.info(`Current prices changed for: ${names}. Updated prices are shown in the cart.`);
+        }
+      })
+      .catch((error) => {
+        if (!isCurrentSalesView) {
+          return;
+        }
+
+        setInventoryRefreshState("error");
+        toast.error(error instanceof Error ? error.message : "Unable to refresh inventory. Your cart has been preserved.");
+      });
+
+    return () => {
+      isCurrentSalesView = false;
+    };
+  }, [inventoryRefreshAttempt, setItems, user.id]);
+  useEffect(() => {
+    if (!openCreditLedgerRequest) {
+      return;
+    }
+
+    setCreditLedgerOpen(true);
+    onCreditLedgerRequestHandled();
+  }, [openCreditLedgerRequest, onCreditLedgerRequestHandled]);
+
   const displayCredits = normalizeCreditTransactionRows(credits, beneficiaryAccountId);
   const creditReceiptRows = buildCreditReceiptRows(displayCredits, salesReceipts, (value) => formatDateTime(value));
   const activeItems = items.filter((item) => item.active !== false);
@@ -1029,10 +1202,14 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
     : undefined;
 
   const addToCart = (item: InventoryItem) => {
+    if (inventoryRefreshState !== "ready") {
+      toast.error("Wait for current inventory availability before adding items.");
+      return;
+    }
     if (cartItemIdsRef.current.has(item.id)) {
       return;
     }
-    if (item.onHand <= 0) {
+    if (item.active === false || item.onHand <= 0) {
       toast.error(`${item.name} is out of stock`);
       return;
     }
@@ -1046,7 +1223,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
     if (!line) return;
 
     const latestItem = items.find((entry) => entry.id === itemId);
-    const availableStock = latestItem?.onHand ?? line.item.onHand;
+    const availableStock = latestItem?.active === false ? 0 : latestItem?.onHand ?? 0;
     if (!isValidSalesCartQuantity(quantity, availableStock)) {
       toast.error(quantity > availableStock
         ? `Only ${availableStock} ${line.item.unit} available for ${line.item.name}`
@@ -1062,7 +1239,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
     if (!line) return;
 
     const latestItem = items.find((entry) => entry.id === itemId);
-    const availableStock = latestItem?.onHand ?? line.item.onHand;
+    const availableStock = latestItem?.active === false ? 0 : latestItem?.onHand ?? 0;
     setCart((current) => adjustSalesCartItemQuantity(current, itemId, change, availableStock));
   };
 
@@ -1138,6 +1315,12 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
 
   const confirmTransaction = async () => {
     if (saving) return;
+    if (inventoryRefreshState !== "ready") {
+      toast.error(inventoryRefreshState === "loading"
+        ? "Wait for current inventory availability to finish loading."
+        : "Refresh current inventory availability before confirming this transaction.");
+      return;
+    }
     if (cart.length === 0) {
       toast.error("Add at least one item to the cart");
       return;
@@ -1150,20 +1333,16 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
       toast.error("Select a beneficiary account for Beneficiary Credit");
       return;
     }
-    const invalidQuantityLine = cart.find((line) => !Number.isInteger(line.quantity) || line.quantity < 1);
-    if (invalidQuantityLine) {
-      toast.error(`Enter a whole quantity of at least 1 for ${invalidQuantityLine.item.name}`);
-      return;
-    }
-    const overStockLine = cart.find((line) => {
-      const latestItem = items.find((item) => item.id === line.item.id);
-      const availableStock = latestItem?.onHand ?? line.item.onHand;
-      return line.quantity > availableStock;
-    });
-    if (overStockLine) {
-      const latestItem = items.find((item) => item.id === overStockLine.item.id);
-      const availableStock = latestItem?.onHand ?? overStockLine.item.onHand;
-      toast.error(`Only ${availableStock} ${overStockLine.item.unit} available for ${overStockLine.item.name}`);
+    const invalidLine = findInvalidSalesCartLine(cart, items);
+    if (invalidLine) {
+      const latestItem = items.find((item) => item.id === invalidLine.item.id);
+      if (!latestItem || latestItem.active === false || latestItem.onHand <= 0) {
+        toast.error(`${invalidLine.item.name} is no longer available. Remove it from the cart to continue.`);
+      } else if (!Number.isInteger(invalidLine.quantity) || invalidLine.quantity < 1) {
+        toast.error(`Enter a whole quantity of at least 1 for ${invalidLine.item.name}`);
+      } else {
+        toast.error(`Only ${latestItem.onHand} ${invalidLine.item.unit} available for ${invalidLine.item.name}`);
+      }
       return;
     }
 
@@ -1222,6 +1401,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
       setPaymentMethod("Cash");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Unable to save POS transaction.");
+      setInventoryRefreshAttempt((attempt) => attempt + 1);
     } finally {
       setSaving(false);
     }
@@ -1229,9 +1409,12 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><ShoppingCart className="h-6 w-6 text-emerald-700" />Sales</h1>
-        <p className="text-muted-foreground">Record beneficiary purchases, cash payments, and beneficiary credit releases.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><ShoppingCart className="h-6 w-6 text-emerald-700" />Sales</h1>
+          <p className="text-muted-foreground">Record beneficiary purchases, cash payments, and beneficiary credit releases.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_420px]">
@@ -1290,7 +1473,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                         type="button"
                         size="sm"
                         className={`h-8 min-w-[4.25rem] px-3 ${isAdded ? "border border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-100" : "bg-emerald-600 text-white hover:bg-emerald-700"}`}
-                        disabled={isAdded || item.onHand <= 0}
+                        disabled={isAdded || inventoryRefreshState !== "ready" || item.active === false || item.onHand <= 0}
                         aria-label={isAdded ? `${item.name} added to cart` : item.onHand <= 0 ? `${item.name} is out of stock` : `Add ${item.name} to cart`}
                         onClick={() => addToCart(item)}
                       >
@@ -1311,6 +1494,17 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
             <CardTitle className="text-base">Selected Items / Cart</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 px-4 pb-4 pt-0 sm:px-4 sm:pb-4">
+            {inventoryRefreshState === "loading" && (
+              <p role="status" className="text-xs text-muted-foreground">Checking current inventory availability and prices…</p>
+            )}
+            {inventoryRefreshState === "error" && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span>Inventory could not be refreshed. Your cart is preserved; retry before confirming.</span>
+                <Button type="button" variant="outline" size="sm" onClick={() => setInventoryRefreshAttempt((attempt) => attempt + 1)}>
+                  Retry
+                </Button>
+              </div>
+            )}
             <section className="space-y-2 border-b pb-3">
               <h3 className="text-sm font-semibold">Customer Information</h3>
               <div className="grid gap-2 sm:grid-cols-2">
@@ -1393,8 +1587,9 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                   ) : (
                     cart.map((line) => {
                       const currentItem = items.find((item) => item.id === line.item.id);
-                      const availableStock = currentItem?.onHand ?? line.item.onHand;
-                      const isUnavailable = availableStock <= 0;
+                      const availableStock = currentItem?.active === false ? 0 : currentItem?.onHand ?? 0;
+                      const isUnavailable = line.inventoryUnavailable === true || (inventoryRefreshState === "ready"
+                        && (!currentItem || currentItem.active === false || availableStock <= 0));
                       const exceedsAvailableStock = line.quantity > availableStock;
 
                       return (
@@ -1403,6 +1598,11 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                             <div className="min-w-0">
                               <div className="break-words text-sm font-medium leading-snug">{line.item.name}</div>
                               <div className="mt-0.5 text-xs text-muted-foreground">{money(line.item.cost)} / {line.item.unit}</div>
+                              {line.priceChangedFrom !== undefined && line.priceChangedFrom !== line.item.cost && (
+                                <p role="status" className="mt-1 text-xs text-amber-800">
+                                  Price changed from {money(line.priceChangedFrom)} to {money(line.item.cost)}.
+                                </p>
+                              )}
                             </div>
                             <div className="whitespace-nowrap pt-0.5 text-right text-sm font-semibold tabular-nums">{money(line.quantity * line.item.cost)}</div>
                             <Button
@@ -1426,7 +1626,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                                 size="icon"
                                 className="h-9 w-9"
                                 aria-label={`Decrease quantity of ${line.item.name}`}
-                                disabled={saving || line.quantity <= 1 || isUnavailable}
+                              disabled={saving || line.quantity <= 1 || isUnavailable || inventoryRefreshState !== "ready"}
                                 onClick={() => changeQuantity(line.item.id, -1)}
                               >
                                 <Minus className="h-4 w-4" />
@@ -1439,7 +1639,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                                 max={availableStock}
                                 step={1}
                                 value={line.quantity}
-                                disabled={saving || isUnavailable}
+                                disabled={saving || isUnavailable || inventoryRefreshState !== "ready"}
                                 aria-label={`Quantity for ${line.item.name}`}
                                 className="h-9 w-14 px-1 text-center tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                 onChange={(event) => updateQuantity(line.item.id, event.target.value === "" ? Number.NaN : Number(event.target.value))}
@@ -1450,7 +1650,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                                 size="icon"
                                 className="h-9 w-9"
                                 aria-label={`Increase quantity of ${line.item.name}`}
-                                disabled={saving || isUnavailable || line.quantity >= availableStock}
+                                disabled={saving || isUnavailable || inventoryRefreshState !== "ready" || line.quantity >= availableStock}
                                 onClick={() => changeQuantity(line.item.id, 1)}
                               >
                                 <Plus className="h-4 w-4" />
@@ -1459,7 +1659,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                           </div>
                           {(isUnavailable || exceedsAvailableStock) && (
                             <p className="text-xs font-medium text-red-600">
-                              {isUnavailable ? "Out of stock" : `Only ${availableStock} ${line.item.unit} available`}
+                              {line.inventoryUnavailable && !currentItem ? "No longer available" : isUnavailable ? "Out of stock" : `Only ${availableStock} ${line.item.unit} available`}
                             </p>
                           )}
                         </div>
@@ -1474,7 +1674,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                   <span className="whitespace-nowrap text-xl font-semibold text-emerald-800">{money(totalAmount)}</span>
                 </div>
               </div>
-              <Button className="h-11 w-full bg-emerald-600 hover:bg-emerald-700" onClick={confirmTransaction} disabled={saving}>
+              <Button className="h-11 w-full bg-emerald-600 hover:bg-emerald-700" onClick={confirmTransaction} disabled={saving || inventoryRefreshState !== "ready" || Boolean(findInvalidSalesCartLine(cart, items))}>
                 {saving ? "Saving Transaction..." : "Confirm Transaction"}
               </Button>
             </section>
@@ -1933,9 +2133,12 @@ function InventoryItems({ items, setItems, setHistory, user, loading, error }: {
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><Boxes className="h-6 w-6 text-emerald-700" />Inventory Items</h1>
-        <p className="text-muted-foreground">Manage all inventory materials and stock levels.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><Boxes className="h-6 w-6 text-emerald-700" />Inventory Items</h1>
+          <p className="text-muted-foreground">Manage all inventory materials and stock levels.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <Card>
@@ -3529,9 +3732,12 @@ function CashTransactions({ history, salesReceipts, items }: { history: StockHis
           <h1 className="flex items-center gap-2"><Banknote className="h-6 w-6 text-emerald-700" />Cash Transactions</h1>
           <p className="text-muted-foreground">Completed cash payments from Sales.</p>
         </div>
+        <div className="flex w-full items-center justify-end gap-3 sm:w-auto">
         <div className="relative w-full sm:w-72">
           <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
           <Input className="h-9 pl-8" placeholder="Search cash transactions..." value={search} onChange={(event) => setSearch(event.target.value)} />
+        </div>
+        <NotificationBellSlot />
         </div>
       </div>
 
@@ -4238,9 +4444,12 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><CreditCard className="h-6 w-6 text-emerald-700" />Credit Transactions</h1>
-        <p className="text-muted-foreground">Review beneficiary credit releases and remaining balances.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><CreditCard className="h-6 w-6 text-emerald-700" />Credit Transactions</h1>
+          <p className="text-muted-foreground">Review beneficiary credit releases and remaining balances.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <Card>
@@ -4428,6 +4637,8 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
 }
 
 interface StockHistoryRow {
+  movementId?: string;
+  recordedAt?: string;
   date: string;
   material: string;
   type: string;
@@ -4482,6 +4693,16 @@ const stockMovementBadgeClasses: Record<StockMovementTone, string> = {
   slate: "border-slate-200 bg-slate-50 text-slate-700",
 };
 
+const stockMovementSummaryClasses: Record<StockMovementTone, string> = {
+  emerald: "border-emerald-200 bg-emerald-50/70",
+  blue: "border-blue-200 bg-blue-50/60",
+  amber: "border-amber-200 bg-amber-50/70",
+  red: "border-red-200 bg-red-50/70",
+  purple: "border-purple-200 bg-purple-50/70",
+  teal: "border-teal-200 bg-teal-50/70",
+  slate: "border-slate-200 bg-slate-50/80",
+};
+
 function StockHistory({ history }: { history: StockHistoryRow[] }) {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -4525,9 +4746,12 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
 
   return (
     <div className="space-y-4">
-      <div>
-        <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Stock History / Audit Trail</h1>
-        <p className="text-muted-foreground">Complete read-only audit trail of all inventory transactions.</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2"><History className="h-6 w-6 text-emerald-700" />Stock History / Audit Trail</h1>
+          <p className="text-muted-foreground">Complete read-only audit trail of all inventory transactions.</p>
+        </div>
+        <NotificationBellSlot />
       </div>
 
       <Card>
@@ -4670,80 +4894,87 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
       </Card>
 
       <Dialog open={!!viewing} onOpenChange={(open) => !open && setViewing(null)}>
-        <DialogContent className="!flex max-h-[calc(100dvh-1rem)] w-[calc(100vw-1rem)] !max-w-[min(760px,calc(100vw-1rem))] flex-col gap-0 overflow-hidden p-0">
+        <DialogContent className="!flex max-h-[calc(100dvh-1rem)] w-[calc(100vw-1rem)] !max-w-[min(680px,calc(100vw-1rem))] flex-col gap-0 overflow-hidden p-0">
           {viewing && viewingMovement && (
             <>
-              <DialogHeader className="shrink-0 border-b border-slate-200 px-5 pb-4 pt-5 pr-16 text-left sm:px-6 sm:pb-5 sm:pt-6 sm:pr-20">
-                <div className="flex flex-wrap items-start gap-3">
-                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
-                    <Package className="h-5 w-5" />
+              <DialogHeader className="shrink-0 border-b border-slate-200 px-5 pb-4 pt-5 pr-16 text-left sm:px-6 sm:pb-4 sm:pt-5 sm:pr-20">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700">
+                    <Package className="h-4 w-4" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <DialogTitle className="text-lg font-semibold text-slate-900">Stock Movement Details</DialogTitle>
                     <DialogDescription className="mt-1 break-all text-sm text-slate-500">
-                      Reference No. {viewing.ref || "Not recorded"}
+                      Reference No. {viewing.ref || "Reference number unavailable"}
                     </DialogDescription>
                   </div>
-                  <Badge className={`mt-0.5 max-w-full whitespace-normal ${stockMovementBadgeClasses[viewingMovement.tone]}`}>
+                  <Badge className={`max-w-full whitespace-normal ${stockMovementBadgeClasses[viewingMovement.tone]}`}>
                     {viewingMovement.label}
                   </Badge>
                 </div>
               </DialogHeader>
 
-              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-5 sm:px-6">
-                <section className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
-                  <h3 className="mb-3 text-sm font-semibold text-emerald-900">Movement Information</h3>
-                  <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
-                    <StockHistoryDetailField label="Material Name" value={viewing.material || "Not recorded"} emphasized />
-                    <StockHistoryDetailField label="Date & Time" value={viewing.date || "Not recorded"} />
-                    <StockHistoryDetailField label="Movement Type" value={viewingMovement.label} />
-                    <StockHistoryDetailField
-                      label="Quantity Change"
-                      value={formatStockQuantityChange(viewing.qty, "", viewing.quantityRecorded !== false)}
-                      emphasized
-                    />
-                    <StockHistoryDetailField label="Unit" value={viewing.unit || "Not recorded"} />
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
+                <section className={`rounded-xl border p-4 sm:p-5 ${stockMovementSummaryClasses[viewingMovement.tone]}`} aria-label="Movement summary">
+                  <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                    <div className="min-w-0">
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Material</p>
+                      <p className="mt-1 break-words text-base font-semibold text-slate-900">{viewing.material || "Not recorded"}</p>
+                      {viewing.category?.trim() && (
+                        <p className="mt-1 break-words text-sm text-slate-600">{viewing.category}</p>
+                      )}
+                    </div>
+                    <div className="min-w-0 sm:shrink-0 sm:text-right">
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Quantity Change</p>
+                      <p className={`mt-1 break-words text-2xl font-semibold leading-tight tabular-nums ${viewing.qty > 0 ? "text-emerald-700" : viewing.qty < 0 ? "text-red-700" : "text-slate-800"}`}>
+                        {formatStockQuantityChange(viewing.qty, viewing.unit, viewing.quantityRecorded !== false)}
+                      </p>
+                    </div>
                   </div>
                 </section>
 
-                <section className="rounded-xl border border-slate-200 bg-white p-4">
-                  <h3 className="mb-1 text-sm font-semibold text-slate-900">Stock Balance Details</h3>
-                  {!hasReliableBalanceSnapshots && (
-                    <p className="mb-3 text-xs leading-relaxed text-muted-foreground">
-                      Verified transaction-time balance snapshots are not recorded in the available stock history source.
+                <section aria-labelledby="stock-balance-heading" className="space-y-2">
+                  <h3 id="stock-balance-heading" className="text-sm font-semibold text-slate-900">Stock Balance</h3>
+                  {hasReliableBalanceSnapshots ? (
+                    <dl className="grid grid-cols-2 divide-x divide-slate-200 border-y border-slate-200">
+                      <div className="min-w-0 py-2.5 pr-4">
+                        <dt className="text-xs font-medium text-slate-500">Previous Balance</dt>
+                        <dd className="mt-1 break-words text-sm font-medium tabular-nums text-slate-800">
+                          {`${viewing.previousBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim()}
+                        </dd>
+                      </div>
+                      <div className="min-w-0 py-2.5 pl-4">
+                        <dt className="text-xs font-medium text-slate-500">Updated Balance</dt>
+                        <dd className="mt-1 break-words text-sm font-medium tabular-nums text-slate-800">
+                          {`${viewing.updatedBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim()}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : (
+                    <p className="text-sm leading-relaxed text-slate-600">
+                      Verified historical stock balance snapshots are unavailable for this transaction.
                     </p>
                   )}
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    <StockHistoryDetailField
-                      label="Previous Balance"
-                      value={hasReliableBalanceSnapshots ? `${viewing.previousBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim() : "Not recorded"}
-                    />
-                    <StockHistoryDetailField
-                      label="Quantity Change"
-                      value={formatStockQuantityChange(viewing.qty, "", viewing.quantityRecorded !== false)}
-                    />
-                    <StockHistoryDetailField
-                      label="Updated Balance"
-                      value={hasReliableBalanceSnapshots ? `${viewing.updatedBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim() : "Not recorded"}
-                    />
-                  </div>
                 </section>
 
-                <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                  <h3 className="mb-3 text-sm font-semibold text-slate-900">Transaction Details</h3>
-                  <div className="grid gap-x-6 gap-y-4 sm:grid-cols-2">
-                    <StockHistoryDetailField label="Transaction ID / Reference No." value={viewing.ref || "Not recorded"} />
+                <section aria-labelledby="transaction-information-heading">
+                  <h3 id="transaction-information-heading" className="text-sm font-semibold text-slate-900">Transaction Information</h3>
+                  <dl className="mt-1 grid grid-cols-1 gap-x-8 sm:grid-cols-2">
+                    <StockHistoryDetailRow label="Date & Time" value={viewing.date || "Not recorded"} />
+                    {viewing.receiptNo && viewing.receiptNo !== viewing.ref && (
+                      <StockHistoryDetailRow label="Receipt Number" value={viewing.receiptNo} />
+                    )}
                     {["Direct Release", "Credit Issued", "Sale"].includes(viewing.type) && viewing.paymentMethod && (
-                      <StockHistoryDetailField label="Payment Method" value={viewing.paymentMethod} />
+                      <StockHistoryDetailRow label="Payment Method" value={viewing.paymentMethod} />
                     )}
                     {viewing.beneficiary && (
-                      <StockHistoryDetailField label="Beneficiary / Customer" value={viewing.beneficiary} />
+                      <StockHistoryDetailRow label="Beneficiary / Customer" value={viewing.beneficiary} />
                     )}
-                    <StockHistoryDetailField label="Reason / Details" value={viewing.reason || "Not recorded"} />
                     {viewing.responsibleStaff && (
-                      <StockHistoryDetailField label="Responsible Staff / Bookkeeper" value={viewing.responsibleStaff} />
+                      <StockHistoryDetailRow label="Responsible Staff / Bookkeeper" value={viewing.responsibleStaff} />
                     )}
-                  </div>
+                    <StockHistoryDetailRow label="Reason / Details" value={viewing.reason || "Not recorded"} className="sm:col-span-2" />
+                  </dl>
                 </section>
               </div>
 
@@ -4758,17 +4989,15 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
   );
 }
 
-function StockHistoryDetailField({ label, value, emphasized = false }: {
+function StockHistoryDetailRow({ label, value, className = "" }: {
   label: string;
   value: React.ReactNode;
-  emphasized?: boolean;
+  className?: string;
 }) {
   return (
-    <div className="min-w-0 rounded-lg border border-slate-200/80 bg-white/80 px-3 py-2.5">
-      <div className="text-xs font-medium text-slate-500">{label}</div>
-      <div className={`mt-1 break-words text-sm ${emphasized ? "font-semibold text-slate-900" : "font-medium text-slate-800"}`}>
-        {value}
-      </div>
+    <div className={`min-w-0 border-b border-slate-100 py-2.5 ${className}`}>
+      <dt className="text-xs font-medium text-slate-500">{label}</dt>
+      <dd className="mt-1 break-words text-sm leading-relaxed text-slate-800">{value}</dd>
     </div>
   );
 }
@@ -5024,9 +5253,12 @@ function RestockRequests({ user, items, setItems, requests, setRequests, suggest
           <h1 className="flex items-center gap-2"><FileBarChart2 className="h-6 w-6 text-emerald-700" />Restock Management</h1>
           <p className="text-muted-foreground">Create requests, review approvals, and confirm deliveries.</p>
         </div>
-        <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={() => setOpenCreate(true)}>
-          <Plus className="h-4 w-4 mr-1" />Create Restock Request
-        </Button>
+        <div className="flex items-center justify-end gap-3">
+          <Button className="w-full bg-emerald-600 hover:bg-emerald-700 sm:w-auto" onClick={() => setOpenCreate(true)}>
+            <Plus className="h-4 w-4 mr-1" />Create Restock Request
+          </Button>
+          <NotificationBellSlot />
+        </div>
       </div>
 
       {duplicateRequest && (

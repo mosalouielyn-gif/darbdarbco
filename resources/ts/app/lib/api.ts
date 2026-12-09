@@ -41,6 +41,36 @@ export interface PayrollSlipStatistics {
   approved: number;
 }
 
+export interface PayrollPersonnelDashboardResponse {
+  counts: {
+    draft: number;
+    for_validation: number;
+    approved: number;
+  };
+  financial_summary: {
+    gross_income: string;
+    total_deductions: string;
+    net_payroll: string;
+  };
+  action_required: Array<{
+    id: number;
+    slip_no: string;
+    beneficiary_name: string;
+    returned_at: string | null;
+    return_remarks: string | null;
+    return_reason: string | null;
+  }>;
+  recent_payrolls: Array<{
+    id: number;
+    slip_no: string;
+    beneficiary_name: string;
+    validation_status: string;
+    approval_status: string;
+    updated_at: string | null;
+    net_income: string;
+  }>;
+}
+
 export interface PayrollProductionAvailabilitySlip {
   id: number;
   slip_no: string;
@@ -687,6 +717,25 @@ export async function fetchPayrollSlipStatistics(): Promise<PayrollSlipStatistic
 
   if (!response.ok) {
     throw new Error("Unable to load payroll statistics.");
+  }
+
+  return response.json();
+}
+
+export async function fetchPayrollPersonnelDashboard(
+  payrollPeriod: string,
+  signal?: AbortSignal,
+): Promise<PayrollPersonnelDashboardResponse> {
+  const query = new URLSearchParams({ payroll_period: payrollPeriod, _: String(Date.now()) });
+  const response = await apiFetch(`/api/payroll-slips/dashboard?${query.toString()}`, {
+    headers: { "Accept": "application/json" },
+    cache: "no-store",
+    signal,
+  });
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(data?.message || "Unable to load the payroll dashboard.");
   }
 
   return response.json();
