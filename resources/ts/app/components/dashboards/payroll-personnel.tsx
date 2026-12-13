@@ -1040,8 +1040,7 @@ function EligiblePayrollPreparationSection({
     <Card className="gap-0">
       <CardHeader className="flex flex-col gap-3 p-4 pb-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle className="text-base">Eligible Beneficiaries for Payroll Preparation</CardTitle>
-          <p className="mt-1 text-sm text-muted-foreground">Review available production and saved payroll slips for the selected period.</p>
+          <CardTitle className="text-base">Payroll Preparation</CardTitle>
         </div>
         <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
           <Select value={selectedPeriod} onValueChange={onPeriodChange}>
@@ -1084,29 +1083,33 @@ function EligiblePayrollPreparationSection({
             {query ? "No beneficiaries match your search." : "No eligible records or saved payroll slips for this period."}
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
+          <Table className="w-full min-w-[960px] table-fixed">
+            <colgroup>
+              <col className="w-[30%]" />
+              <col className="w-[15%]" />
+              <col className="w-[20%]" />
+              <col className="w-[20%]" />
+              <col className="w-[15%] min-w-[160px]" />
+            </colgroup>
+            <TableHeader>
                 <TableRow>
-                  <TableHead>Beneficiary</TableHead>
-                  <TableHead className="w-36">Available Records</TableHead>
-                  <TableHead className="w-40">Latest Production Date</TableHead>
-                  <TableHead className="w-44">Payroll Status</TableHead>
-                  <TableHead className="min-w-[220px]">Actions</TableHead>
+                  <TableHead className="px-3 py-3">Beneficiary</TableHead>
+                  <TableHead className="px-3 py-3 text-center">Production Records</TableHead>
+                  <TableHead className="px-3 py-3">Latest Production</TableHead>
+                  <TableHead className="px-3 py-3">Status</TableHead>
+                  <TableHead className="px-3 py-3 text-right">Action</TableHead>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
+            </TableHeader>
+            <TableBody>
                 {filteredRows.map((row) => (
                   <TableRow key={row.beneficiary_id}>
-                    <TableCell className="min-w-[180px]">
-                      <div className="font-medium">{row.beneficiary_name || `Beneficiary #${row.beneficiary_id}`}</div>
-                      <div className="text-xs text-muted-foreground">
-                        ID {row.beneficiary_id}{row.beneficiary_code ? ` · ${row.beneficiary_code}` : ""}
-                      </div>
+                    <TableCell className="min-w-0 px-3 py-3">
+                      <div className="whitespace-normal break-words font-medium">{row.beneficiary_name || "Beneficiary"}</div>
+                      {row.beneficiary_code && <div className="whitespace-normal break-words text-xs text-muted-foreground">{row.beneficiary_code}</div>}
                     </TableCell>
-                    <TableCell>{row.available_record_count} {row.available_record_count === 1 ? "record" : "records"}</TableCell>
-                    <TableCell>{row.latest_production_date || "—"}</TableCell>
-                    <TableCell>
+                    <TableCell className="px-3 py-3 text-center tabular-nums">{formatPayrollQuantity(row.available_record_count)}</TableCell>
+                    <TableCell className="whitespace-nowrap px-3 py-3">{formatDashboardDate(row.latest_production_date)}</TableCell>
+                    <TableCell className="px-3 py-3">
                       <div className="flex flex-col items-start gap-1.5">
                         {row.existing_slips.length > 0 ? row.existing_slips.map((slip) => {
                           const display = getPayrollManagementSlipDisplay(slip);
@@ -1124,31 +1127,31 @@ function EligiblePayrollPreparationSection({
                         }) : row.requires_review ? (
                           <Badge variant="outline" className="border-amber-200 text-amber-800">Review Required</Badge>
                         ) : row.available_record_count > 0 ? (
-                          <Badge className="bg-emerald-100 text-emerald-700">Awaiting Preparation</Badge>
+                          <Badge className="border-transparent bg-amber-100 text-amber-800">Awaiting Preparation</Badge>
                         ) : <span className="text-sm text-muted-foreground">—</span>}
                       </div>
                     </TableCell>
-                    <TableCell>
-                      <div className="space-y-2">
+                    <TableCell className="px-3 py-3 text-right">
+                      <div className="flex flex-col items-end gap-2">
                         {row.existing_slips.length > 1 && (
-                          <p className="text-xs font-medium text-amber-700">
+                          <p className="max-w-full whitespace-normal text-right text-xs font-medium text-amber-700">
                             Multiple payroll slips exist for this beneficiary and period. Choose a specific slip.
                           </p>
                         )}
                         {row.requires_review && (
-                          <p className="text-xs font-medium text-amber-700">
+                          <p className="max-w-full whitespace-normal text-right text-xs font-medium text-amber-700">
                             Production sources need review before payroll preparation.
                           </p>
                         )}
                         {row.existing_slips.length > 0 ? (
-                          <div className="space-y-1.5">
+                          <div className="flex w-full flex-col items-end gap-2">
                             {row.existing_slips.map((slip) => {
                               const display = getPayrollManagementSlipDisplay(slip);
 
                               return (
-                                <div key={slip.id} className="flex flex-wrap items-center gap-2">
-                                  <span className="text-xs text-muted-foreground">{slip.slip_no}</span>
-                                  <Button type="button" variant="outline" size="sm" className="h-8" onClick={() => onOpenPayroll(slip.id, display.action)}>
+                                <div key={slip.id} className="flex min-w-0 flex-col items-end gap-1">
+                                  <span className="max-w-full break-all text-right text-xs text-muted-foreground">{slip.slip_no}</span>
+                                  <Button type="button" variant="outline" size="sm" className="h-8 whitespace-nowrap" onClick={() => onOpenPayroll(slip.id, display.action)}>
                                     {display.actionLabel}
                                   </Button>
                                 </div>
@@ -1156,12 +1159,12 @@ function EligiblePayrollPreparationSection({
                             })}
                           </div>
                         ) : row.requires_review ? (
-                          <span className="text-sm text-muted-foreground">Review before preparing</span>
+                          <span className="text-right text-sm text-muted-foreground">Review before preparing</span>
                         ) : row.available_record_count > 0 ? (
                           <Button
                             type="button"
                             size="sm"
-                            className="h-8 bg-emerald-600 hover:bg-emerald-700"
+                            className="h-8 whitespace-nowrap bg-emerald-600 hover:bg-emerald-700"
                             onClick={() => onPrepare({
                               beneficiaryId: row.beneficiary_id,
                               beneficiaryName: row.beneficiary_name,
@@ -1176,9 +1179,8 @@ function EligiblePayrollPreparationSection({
                     </TableCell>
                   </TableRow>
                 ))}
-              </TableBody>
-            </Table>
-          </div>
+            </TableBody>
+          </Table>
         )}
       </CardContent>
     </Card>
@@ -1301,6 +1303,11 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
   const pageRecords = mode === "submitted"
     ? paginatePayrollPersonnelRecords(filteredRecords, currentPage, pageSize)
     : filteredRecords;
+  const payrollTableColumnWidths = mode === "returned"
+    ? ["16%", "18%", "15%", "14%", "18%", "19%"]
+    : mode === "submitted"
+      ? ["17%", "20%", "16%", "14%", "17%", "16%"]
+      : ["11%", "12%", "15%", "9%", "7%", "10%", "11%", "10%", "8%", "7%"];
 
   useEffect(() => {
     setCurrentPage(1);
@@ -1483,39 +1490,42 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
             </Select>
           </div>
 
-          <Table>
+          <Table className={`w-full table-fixed ${mode === "history" ? "min-w-[1400px]" : "min-w-[1080px]"}`}>
+            <colgroup>
+              {payrollTableColumnWidths.map((width, index) => <col key={index} style={{ width }} />)}
+            </colgroup>
             <TableHeader>
               <TableRow>
                 {mode === "returned" ? (
                   <>
-                    <TableHead>Payroll Slip Number</TableHead>
-                    <TableHead>Beneficiary Name</TableHead>
-                    <TableHead>Payroll Period</TableHead>
-                    <TableHead>Date Returned</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead className="w-[190px] text-right">Actions</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Slip Number</TableHead>
+                    <TableHead className="px-3 py-3">Beneficiary Name</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Period</TableHead>
+                    <TableHead className="px-3 py-3">Date Returned</TableHead>
+                    <TableHead className="px-3 py-3">Status</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Action</TableHead>
                   </>
                 ) : mode === "submitted" ? (
                   <>
-                    <TableHead>Payroll Slip Number</TableHead>
-                    <TableHead>Beneficiary Name</TableHead>
-                    <TableHead>Payroll Period</TableHead>
-                    <TableHead>Date Submitted</TableHead>
-                    <TableHead>Current Status</TableHead>
-                    <TableHead className="w-[150px] text-right">Action</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Slip Number</TableHead>
+                    <TableHead className="px-3 py-3">Beneficiary Name</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Period</TableHead>
+                    <TableHead className="px-3 py-3">Date Submitted</TableHead>
+                    <TableHead className="px-3 py-3">Current Status</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Action</TableHead>
                   </>
                 ) : (
                   <>
-                    <TableHead>Payroll Slip No.</TableHead>
-                    <TableHead>Payroll Period</TableHead>
-                    <TableHead>Beneficiary</TableHead>
-                    <TableHead>Harvest Date</TableHead>
-                    <TableHead className="text-right">Total Boxes</TableHead>
-                    <TableHead className="text-right">Gross Income</TableHead>
-                    <TableHead className="text-right">Total Deductions</TableHead>
-                    <TableHead className="text-right">Net Income</TableHead>
-                    <TableHead>Approval Status</TableHead>
-                    <TableHead className="w-[64px] text-center">Actions</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Slip No.</TableHead>
+                    <TableHead className="px-3 py-3">Payroll Period</TableHead>
+                    <TableHead className="px-3 py-3">Beneficiary</TableHead>
+                    <TableHead className="px-3 py-3">Harvest Date</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Total Boxes</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Gross Income</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Total Deductions</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Net Income</TableHead>
+                    <TableHead className="px-3 py-3">Approval Status</TableHead>
+                    <TableHead className="px-3 py-3 text-right">Action</TableHead>
                   </>
                 )}
               </TableRow>
@@ -1523,7 +1533,7 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
             <TableBody>
               {filteredRecords.length === 0 ? (
                 <TableRow>
-                  <TableCell colSpan={mode === "returned" || mode === "submitted" ? 6 : 10} className="text-center text-muted-foreground h-24">
+                  <TableCell colSpan={mode === "returned" || mode === "submitted" ? 6 : 10} className="h-24 px-3 py-3 text-center text-muted-foreground">
                     {mode === "history"
                       ? "No approved beneficiary payroll records yet."
                       : mode === "returned"
@@ -1538,53 +1548,57 @@ function BeneficiaryPayroll({ mode, user, beneficiaries, productionRecords, cred
                   <TableRow key={record.id}>
                     {mode === "returned" ? (
                       <>
-                        <TableCell className="font-medium">{record.slipNo}</TableCell>
-                        <TableCell>{record.beneficiary}</TableCell>
-                        <TableCell>{record.period}</TableCell>
-                        <TableCell className="whitespace-nowrap">{record.returnedDate || "—"}</TableCell>
-                        <TableCell>{getPayrollStatusBadge(record)}</TableCell>
-                        <TableCell className="text-right">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
-                            onClick={() => onOpenPayroll?.(record.id, "edit")}
-                          >
-                            <Edit className="mr-1.5 h-3.5 w-3.5" />Continue Correction
-                          </Button>
+                        <TableCell className="whitespace-normal break-words px-3 py-3 font-medium">{record.slipNo}</TableCell>
+                        <TableCell className="whitespace-normal break-words px-3 py-3">{record.beneficiary}</TableCell>
+                        <TableCell className="px-3 py-3">{record.period}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3">{record.returnedDate || "—"}</TableCell>
+                        <TableCell className="px-3 py-3">{getPayrollStatusBadge(record)}</TableCell>
+                        <TableCell className="px-3 py-3 text-right">
+                          <div className="flex justify-end">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                              onClick={() => onOpenPayroll?.(record.id, "edit")}
+                            >
+                              <Edit className="mr-1.5 h-3.5 w-3.5" />Continue Correction
+                            </Button>
+                          </div>
                         </TableCell>
                       </>
                     ) : mode === "submitted" ? (
                       <>
-                        <TableCell className="font-medium">{record.slipNo}</TableCell>
-                        <TableCell>{record.beneficiary}</TableCell>
-                        <TableCell>{record.period}</TableCell>
-                        <TableCell className="whitespace-nowrap">{record.submittedAt || "—"}</TableCell>
-                        <TableCell>{getSubmittedPayrollStatusBadge(record)}</TableCell>
-                        <TableCell className="text-right">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
-                            onClick={() => onOpenPayroll?.(record.id, "view")}
-                          >
-                            <Eye className="mr-1.5 h-3.5 w-3.5" />View Payroll
-                          </Button>
+                        <TableCell className="whitespace-normal break-words px-3 py-3 font-medium">{record.slipNo}</TableCell>
+                        <TableCell className="whitespace-normal break-words px-3 py-3">{record.beneficiary}</TableCell>
+                        <TableCell className="px-3 py-3">{record.period}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3">{record.submittedAt || "—"}</TableCell>
+                        <TableCell className="px-3 py-3">{getSubmittedPayrollStatusBadge(record)}</TableCell>
+                        <TableCell className="px-3 py-3 text-right">
+                          <div className="flex justify-end">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-8 whitespace-nowrap border-emerald-200 text-emerald-800 hover:bg-emerald-50"
+                              onClick={() => onOpenPayroll?.(record.id, "view")}
+                            >
+                              <Eye className="mr-1.5 h-3.5 w-3.5" />View Payroll
+                            </Button>
+                          </div>
                         </TableCell>
                       </>
                     ) : (
                       <>
-                        <TableCell className="font-medium">{record.slipNo}</TableCell>
-                        <TableCell>{record.period}</TableCell>
-                        <TableCell>{record.beneficiary}</TableCell>
-                        <TableCell>{record.harvestDate}</TableCell>
-                        <TableCell className="text-right">{formatPayrollQuantity(record.totalBoxes)}</TableCell>
-                        <TableCell className="text-right">{formatPayrollCurrencyAmount(record.grossIncome, "PHP")}</TableCell>
-                        <TableCell className="text-right">{formatPayrollCurrencyAmount(record.totalDeductions, "PHP")}</TableCell>
-                        <TableCell className="text-right font-semibold text-emerald-700">{formatPayrollCurrencyAmount(record.netIncome, "PHP")}</TableCell>
-                        <TableCell>{getApprovalBadge(record.approvalStatus)}</TableCell>
-                        <TableCell className="w-[64px]">
-                          <div className="flex items-center justify-center gap-1 whitespace-nowrap">
+                        <TableCell className="whitespace-normal break-words px-3 py-3 font-medium">{record.slipNo}</TableCell>
+                        <TableCell className="whitespace-normal break-words px-3 py-3">{record.period}</TableCell>
+                        <TableCell className="whitespace-normal break-words px-3 py-3">{record.beneficiary}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3">{formatDashboardDate(record.harvestDate)}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3 text-right tabular-nums">{formatPayrollQuantity(record.totalBoxes)}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3 text-right tabular-nums">{formatPayrollCurrencyAmount(record.grossIncome, "PHP")}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3 text-right tabular-nums">{formatPayrollCurrencyAmount(record.totalDeductions, "PHP")}</TableCell>
+                        <TableCell className="whitespace-nowrap px-3 py-3 text-right font-semibold tabular-nums text-emerald-700">{formatPayrollCurrencyAmount(record.netIncome, "PHP")}</TableCell>
+                        <TableCell className="px-3 py-3">{getApprovalBadge(record.approvalStatus)}</TableCell>
+                        <TableCell className="px-3 py-3 text-right">
+                          <div className="flex justify-end gap-1 whitespace-nowrap">
                             <Button
                               variant="ghost"
                               size="sm"
