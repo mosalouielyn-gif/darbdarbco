@@ -3391,6 +3391,12 @@ function ViewPayrollSlipDialog({ slip, beneficiaries = [], productionRecords = [
                         deductions={slip.totalDeductionsExact}
                         net={slip.netAmountExact}
                         ruleId={slip.pricingCalculationRuleId}
+                        showSettlementSummary={false}
+                        showTechnicalSubtitle={false}
+                        useFriendlyLabels
+                        showRoundingAdjustmentDetails
+                        showPricingRuleIdentifier={false}
+                        showRateVersionIdentifier={false}
                       />
                     ) : (
                       <p className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-800">Saved per-harvest pricing snapshots are unavailable. Review and submission are blocked until the saved source pricing can be reconciled.</p>

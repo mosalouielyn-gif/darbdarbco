@@ -16,6 +16,11 @@ export function PayrollPricingSnapshotDetails({
   showSectionHeader = true,
   showSourceDetails = true,
   showSettlementSummary = true,
+  showTechnicalSubtitle = true,
+  useFriendlyLabels = false,
+  showRoundingAdjustmentDetails = false,
+  showPricingRuleIdentifier = true,
+  showRateVersionIdentifier = true,
   presentation = "default",
 }: {
   sources: PayrollPricingSourceSnapshot[];
@@ -28,6 +33,11 @@ export function PayrollPricingSnapshotDetails({
   showSectionHeader?: boolean;
   showSourceDetails?: boolean;
   showSettlementSummary?: boolean;
+  showTechnicalSubtitle?: boolean;
+  useFriendlyLabels?: boolean;
+  showRoundingAdjustmentDetails?: boolean;
+  showPricingRuleIdentifier?: boolean;
+  showRateVersionIdentifier?: boolean;
   presentation?: "default" | "finance";
 }) {
   if (sources.length === 0) return null;
@@ -39,14 +49,14 @@ export function PayrollPricingSnapshotDetails({
   );
 
   return (
-    <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label="Per-harvest pricing snapshots">
+    <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label={useFriendlyLabels ? "Production Breakdown" : "Per-harvest pricing snapshots"}>
       {showSectionHeader && (
         <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Per-harvest USD pricing snapshots</h2>
-            <p className="text-xs text-slate-600">Saved rate versions and exact source earnings used for this payroll.</p>
+            <h2 className="text-base font-semibold text-slate-900">{useFriendlyLabels ? "Production Breakdown" : "Per-harvest USD pricing snapshots"}</h2>
+            {showTechnicalSubtitle && <p className="text-xs text-slate-600">Saved rate versions and exact source earnings used for this payroll.</p>}
           </div>
-          {ruleId && presentation !== "finance" && (
+          {showPricingRuleIdentifier && ruleId && presentation !== "finance" && (
             <span className="break-all text-xs text-slate-500">Rule: {ruleId}</span>
           )}
         </div>
@@ -62,7 +72,7 @@ export function PayrollPricingSnapshotDetails({
                 </p>
                 <p className="text-xs text-slate-600">Production date: {source.productionDate ?? "Unavailable"}</p>
               </div>
-              <div className="min-w-0 text-xs sm:text-right">
+              <div className={`min-w-0 text-xs ${showRateVersionIdentifier ? "sm:text-right" : "text-right"}`}>
                 {presentation === "finance" ? (
                   <>
                     <p className="tabular-nums text-slate-600">1 USD = {formatAmount(source.usdToPhpRate, "PHP")}</p>
@@ -73,7 +83,7 @@ export function PayrollPricingSnapshotDetails({
                   </>
                 ) : (
                   <>
-                    <p className="break-all text-slate-700">Rate version: {source.rateVersionId ?? "Unavailable"}</p>
+                    {showRateVersionIdentifier && <p className="break-all text-slate-700">Rate version: {source.rateVersionId ?? "Unavailable"}</p>}
                     <p className="tabular-nums text-slate-600">Effective {source.rateEffectiveDate ?? "Unavailable"} · 1 USD = {formatAmount(source.usdToPhpRate, "PHP")}</p>
                   </>
                 )}
@@ -86,9 +96,9 @@ export function PayrollPricingSnapshotDetails({
                   <tr>
                     <th className="px-3 py-2 text-left font-medium">Category</th>
                     <th className="px-3 py-2 text-right font-medium">Quantity</th>
-                    <th className="px-3 py-2 text-right font-medium">{presentation === "finance" ? "USD/Box" : "USD Price"}</th>
-                    <th className="px-3 py-2 text-right font-medium">{presentation === "finance" ? "PHP/Box" : "PHP Unit Rate"}</th>
-                    <th className="px-3 py-2 text-right font-medium">{presentation === "finance" ? "PHP Subtotal" : "Exact Earnings"}</th>
+                    <th className="px-3 py-2 text-right font-medium">{useFriendlyLabels ? "USD / Box" : presentation === "finance" ? "USD/Box" : "USD Price"}</th>
+                    <th className="px-3 py-2 text-right font-medium">{useFriendlyLabels ? "PHP / Box" : presentation === "finance" ? "PHP/Box" : "PHP Unit Rate"}</th>
+                    <th className="px-3 py-2 text-right font-medium">{useFriendlyLabels ? "Subtotal" : presentation === "finance" ? "PHP Subtotal" : "Exact Earnings"}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -107,7 +117,7 @@ export function PayrollPricingSnapshotDetails({
                 </tbody>
                 <tfoot>
                   <tr className="border-t bg-emerald-50/60 font-semibold">
-                    <td colSpan={4} className="px-3 py-2">{presentation === "finance" ? "Source Gross" : "Exact source gross"}</td>
+                    <td colSpan={4} className="px-3 py-2">{useFriendlyLabels ? "Gross Income" : presentation === "finance" ? "Source Gross" : "Exact source gross"}</td>
                     <td className="px-3 py-2 text-right tabular-nums">{formatAmount(source.sourceGrossExact, "PHP")}</td>
                   </tr>
                 </tfoot>
@@ -116,6 +126,16 @@ export function PayrollPricingSnapshotDetails({
           </article>
         ))}
       </div>}
+
+      {showRoundingAdjustmentDetails && hasNonZeroPayrollPricingAmount(roundingAdjustment) && (
+        <details className="rounded-md border border-slate-200 px-3 py-2 text-xs">
+          <summary className="cursor-pointer font-medium text-slate-700">Calculation details</summary>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-slate-600">
+            <span>Gross rounding adjustment</span>
+            <span className="tabular-nums font-medium text-slate-900">{formatAmount(roundingAdjustment, "PHP")}</span>
+          </div>
+        </details>
+      )}
 
       {showSettlementSummary && (presentation === "finance" ? (
         <div className="grid gap-3 rounded-md border border-emerald-200 bg-emerald-50/50 p-3 sm:grid-cols-2">
