@@ -47,6 +47,7 @@ import {
   adjustSalesCartItemQuantity,
   createEmptySalesCartDraft,
   findInvalidSalesCartLine,
+  getAvailableSalesItems,
   isValidSalesCartQuantity,
   readSalesCartDraft,
   reconcileSalesCartWithInventory,
@@ -65,6 +66,7 @@ import {
   parseOptionalStockHistoryNumber,
   type StockMovementTone,
 } from "../../lib/stock-history-display";
+import { getNegativeNumericTextClass } from "../../lib/numeric-value-display";
 import {
   createInventoryClientId,
   getInventoryExpirationDateError,
@@ -548,7 +550,7 @@ function Dashboard({ goTo, items, credits, history, restockRequests, dataLoading
               </div>
               <div className="border-l-2 border-amber-300 pl-3">
                 <dt className="text-xs leading-5 text-muted-foreground">Total remaining credit balance</dt>
-                <dd className="mt-1 text-2xl font-bold tracking-tight text-amber-800">{formatDashboardCreditBalance(outstandingBalance)}</dd>
+                        <dd className={`mt-1 text-2xl font-bold tracking-tight text-amber-800 ${getNegativeNumericTextClass(outstandingBalance)}`}>{formatDashboardCreditBalance(outstandingBalance)}</dd>
               </div>
             </dl>
           )}
@@ -599,7 +601,7 @@ function Dashboard({ goTo, items, credits, history, restockRequests, dataLoading
                       <TableCell>
                         <Badge className={stockMovementBadgeClasses[movement.tone]}>{movement.label}</Badge>
                       </TableCell>
-                      <TableCell className={row.qty > 0 ? "break-words font-semibold text-emerald-700" : row.qty < 0 ? "break-words font-semibold text-sky-700" : "break-words text-slate-600"}>
+                      <TableCell className={row.qty > 0 ? "break-words font-semibold text-emerald-700" : row.qty < 0 ? "break-words font-semibold text-red-700" : "break-words text-slate-600"}>
                         {formatStockQuantityChange(row.qty, row.unit, row.quantityRecorded !== false)}
                       </TableCell>
                       <TableCell className="break-all font-mono text-xs text-slate-600">{row.ref}</TableCell>
@@ -1180,11 +1182,11 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
 
   const displayCredits = normalizeCreditTransactionRows(credits, beneficiaryAccountId);
   const creditReceiptRows = buildCreditReceiptRows(displayCredits, salesReceipts, (value) => formatDateTime(value));
-  const activeItems = items.filter((item) => item.active !== false);
-  const availableCategories = Array.from(new Set(activeItems.map((item) => item.category.trim()).filter(Boolean)))
+  const availableItems = inventoryRefreshState === "ready" ? getAvailableSalesItems(items) : [];
+  const availableCategories = Array.from(new Set(availableItems.map((item) => item.category.trim()).filter(Boolean)))
     .sort((left, right) => left.localeCompare(right));
   const query = search.trim().toLowerCase();
-  const filteredItems = activeItems.filter((item) => {
+  const filteredItems = availableItems.filter((item) => {
     const matchesSearch = !query || `${item.name} ${item.id} ${item.category}`.toLowerCase().includes(query);
     const matchesCategory = categoryFilter === "all" || item.category.trim() === categoryFilter;
     return matchesSearch && matchesCategory;
@@ -1441,7 +1443,11 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
               </div>
             </div>
             <div className="grid gap-2 md:grid-cols-2">
-              {filteredItems.map((item) => {
+              {inventoryRefreshState !== "ready" ? (
+                <div role="status" className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground md:col-span-2">
+                  {inventoryRefreshState === "loading" ? "Checking current inventory availability…" : "Current inventory availability is unavailable. Retry before purchasing."}
+                </div>
+              ) : filteredItems.map((item) => {
                 const cartLine = cart.find((line) => line.item.id === item.id);
                 const isAdded = !!cartLine;
                 const remainingStock = Math.max(0, item.onHand - (cartLine?.quantity ?? 0));
@@ -1485,7 +1491,11 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                 );
               })}
             </div>
-            {filteredItems.length === 0 && <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">No items found.</div>}
+            {inventoryRefreshState === "ready" && filteredItems.length === 0 && (
+              <div className="rounded-md border bg-slate-50 p-4 text-sm text-muted-foreground">
+                {availableItems.length === 0 ? "No items are currently available for purchase." : "No items found."}
+              </div>
+            )}
           </CardContent>
         </Card>
 
@@ -1815,11 +1825,11 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div>
                         <div className="text-xs text-muted-foreground">Amount Paid</div>
-                        <div className="mt-1 text-sm font-medium tabular-nums">{viewingTransaction.cashPayment === undefined ? "Not recorded" : money(viewingTransaction.cashPayment)}</div>
+                        <div className={`mt-1 text-sm font-medium tabular-nums ${getNegativeNumericTextClass(viewingTransaction.cashPayment)}`}>{viewingTransaction.cashPayment === undefined ? "Not recorded" : money(viewingTransaction.cashPayment)}</div>
                       </div>
                       <div>
                         <div className="text-xs text-muted-foreground">Remaining Balance</div>
-                        <div className="mt-1 text-sm font-medium tabular-nums">{viewingTransaction.remainingBalance === undefined ? "Not recorded" : money(viewingTransaction.remainingBalance)}</div>
+                        <div className={`mt-1 text-sm font-medium tabular-nums ${getNegativeNumericTextClass(viewingTransaction.remainingBalance)}`}>{viewingTransaction.remainingBalance === undefined ? "Not recorded" : money(viewingTransaction.remainingBalance)}</div>
                       </div>
                     </div>
                   </section>
@@ -1837,7 +1847,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                           </div>
                           <div>
                             <div className="text-xs text-muted-foreground">Remaining Balance</div>
-                            <div className="mt-1 text-sm font-semibold tabular-nums">{money(viewingCreditReceipt.remaining)}</div>
+                            <div className={`mt-1 text-sm font-semibold tabular-nums ${getNegativeNumericTextClass(viewingCreditReceipt.remaining)}`}>{money(viewingCreditReceipt.remaining)}</div>
                           </div>
                         </div>
                         <div className="border-t border-amber-200 pt-3">
@@ -1847,7 +1857,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                               {viewingCreditReceipt.deductionHistory.map((entry, index) => (
                                 <div key={`${entry.date}-${index}`} className="flex flex-wrap justify-between gap-x-4 gap-y-1 text-sm">
                                   <span className="text-slate-600">{entry.date} · {entry.recordedBy}</span>
-                                  <span className="font-medium tabular-nums">{money(entry.amount)}</span>
+                                  <span className={`font-medium tabular-nums ${getNegativeNumericTextClass(entry.amount)}`}>{money(entry.amount)}</span>
                                 </div>
                               ))}
                             </div>
@@ -1889,9 +1899,9 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                                   <div className="font-medium">{line.itemName || "—"}</div>
                                   <div className="mt-0.5 break-words text-xs text-muted-foreground">{line.category || "—"}</div>
                                 </td>
-                                <td className="whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums">{line.quantity} {line.unit}</td>
-                                <td className="whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums">{money(line.unitPrice)}</td>
-                                <td className="whitespace-normal break-words px-3 py-3 text-right align-top font-medium tabular-nums">{line.subtotal == null ? "—" : money(line.subtotal)}</td>
+                                <td className={`whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums ${getNegativeNumericTextClass(line.quantity)}`}>{line.quantity} {line.unit}</td>
+                                <td className={`whitespace-normal break-words px-2 py-3 text-right align-top tabular-nums ${getNegativeNumericTextClass(line.unitPrice)}`}>{money(line.unitPrice)}</td>
+                                <td className={`whitespace-normal break-words px-3 py-3 text-right align-top font-medium tabular-nums ${getNegativeNumericTextClass(line.subtotal)}`}>{line.subtotal == null ? "—" : money(line.subtotal)}</td>
                               </tr>
                             ))}
                           </tbody>
@@ -1906,18 +1916,18 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                                 <div className="mt-0.5 text-xs text-muted-foreground">{line.category || "—"}</div>
                               </div>
                               <div className="shrink-0 text-right text-sm font-medium tabular-nums">
-                                <div>{line.quantity} {line.unit}</div>
+                                <div className={getNegativeNumericTextClass(line.quantity)}>{line.quantity} {line.unit}</div>
                                 <div className="mt-0.5 text-xs font-normal text-muted-foreground">Quantity</div>
                               </div>
                             </div>
                             <div className="mt-3 flex justify-between gap-3 border-t pt-2 text-xs">
                               <div>
                                 <div className="text-muted-foreground">Unit Price</div>
-                                <div className="mt-0.5 font-medium">{money(line.unitPrice)}</div>
+                                <div className={`mt-0.5 font-medium ${getNegativeNumericTextClass(line.unitPrice)}`}>{money(line.unitPrice)}</div>
                               </div>
                               <div className="text-right">
                                 <div className="text-muted-foreground">Subtotal</div>
-                                <div className="mt-0.5 font-medium">{line.subtotal == null ? "—" : money(line.subtotal)}</div>
+                                <div className={`mt-0.5 font-medium ${getNegativeNumericTextClass(line.subtotal)}`}>{line.subtotal == null ? "—" : money(line.subtotal)}</div>
                               </div>
                             </div>
                           </div>
@@ -1935,7 +1945,7 @@ function SalesPos({ items, setItems, credits, setCredits, setHistory, history, s
                   </span>
                   <div className="flex items-center justify-between gap-6 sm:justify-end">
                     <span className="text-sm font-medium text-slate-700">{viewingTransaction.paymentMethod === "Beneficiary Credit" ? "Amount Charged" : "Total Amount"}</span>
-                    <span className="text-lg font-semibold tabular-nums text-emerald-800">
+                    <span className={`text-lg font-semibold tabular-nums text-emerald-800 ${getNegativeNumericTextClass(viewingTransaction.totalAmount)}`}>
                       {viewingTransaction.totalAmount == null ? "—" : money(viewingTransaction.totalAmount)}
                     </span>
                   </div>
@@ -3640,7 +3650,7 @@ function ReleaseMaterials({ open, onOpenChange, items, setItems, setCredits, set
               </div>
               <div className="flex items-start justify-between gap-3">
                 <span className="text-muted-foreground">Total Quantity</span>
-                <span className="text-right font-medium">{qtyValue} {selectedItem?.unit ?? ""}</span>
+                <span className={`text-right font-medium ${getNegativeNumericTextClass(qtyValue)}`}>{qtyValue} {selectedItem?.unit ?? ""}</span>
               </div>
               <div className="flex items-start justify-between gap-3 border-t pt-3">
                 <span className="font-medium">Grand Total</span>
@@ -4324,15 +4334,15 @@ function CreditLedgerDialog({ credits, open, onOpenChange }: {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div className="rounded-md border bg-slate-50 p-3">
               <div className="text-xs text-muted-foreground">Total Charged</div>
-              <div className="text-lg font-semibold">₱{ledgerCharged.toLocaleString()}.00</div>
+              <div className={`text-lg font-semibold ${getNegativeNumericTextClass(ledgerCharged)}`}>₱{ledgerCharged.toLocaleString()}.00</div>
             </div>
             <div className="rounded-md border bg-emerald-50 p-3">
               <div className="text-xs text-muted-foreground">Total Deducted</div>
-              <div className="text-lg font-semibold text-emerald-700">₱{ledgerDeducted.toLocaleString()}.00</div>
+              <div className={`text-lg font-semibold text-emerald-700 ${getNegativeNumericTextClass(ledgerDeducted)}`}>₱{ledgerDeducted.toLocaleString()}.00</div>
             </div>
             <div className="rounded-md border bg-amber-50 p-3">
               <div className="text-xs text-muted-foreground">Remaining Balance</div>
-              <div className="text-lg font-semibold text-amber-700">₱{ledgerRemaining.toLocaleString()}.00</div>
+              <div className={`text-lg font-semibold text-amber-700 ${getNegativeNumericTextClass(ledgerRemaining)}`}>₱{ledgerRemaining.toLocaleString()}.00</div>
             </div>
           </div>
 
@@ -4574,17 +4584,17 @@ function CreditTransactions({ credits, setCredits, salesReceipts, user }: { cred
                       <tr className="border-b" key={`${line.inventory_item_id ?? line.item_name}-${index}`}>
                         <td className="p-2">{line.item_name}</td>
                         <td className="p-2">{line.category || "-"}</td>
-                        <td className="text-right p-2">{line.quantity}</td>
+                        <td className={`text-right p-2 ${getNegativeNumericTextClass(line.quantity)}`}>{line.quantity}</td>
                         <td className="p-2">{line.unit}</td>
-                        <td className="text-right p-2">{money(line.unit_price)}</td>
-                        <td className="text-right p-2">{money(line.total_amount)}</td>
+                        <td className={`text-right p-2 ${getNegativeNumericTextClass(line.unit_price)}`}>{money(line.unit_price)}</td>
+                        <td className={`text-right p-2 ${getNegativeNumericTextClass(line.total_amount)}`}>{money(line.total_amount)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
                 <div className="space-y-1.5 pt-2">
-                  <div className="flex justify-between"><span className="text-muted-foreground">Total Charged: </span><span>₱{view.amount.toLocaleString()}.00</span></div>
-                  <div className="flex justify-between"><span className="text-muted-foreground">Remaining Balance: </span><span>₱{view.remaining.toLocaleString()}.00</span></div>
+                  <div className="flex justify-between"><span className="text-muted-foreground">Total Charged: </span><span className={getNegativeNumericTextClass(view.amount)}>₱{view.amount.toLocaleString()}.00</span></div>
+                  <div className="flex justify-between"><span className="text-muted-foreground">Remaining Balance: </span><span className={getNegativeNumericTextClass(view.remaining)}>₱{view.remaining.toLocaleString()}.00</span></div>
                   <div className="flex justify-between border-t pt-2"><span className="text-muted-foreground">Status: </span><span className="text-emerald-700">{view.status}</span></div>
                 </div>
                 <div className="space-y-2">
@@ -4939,13 +4949,13 @@ function StockHistory({ history }: { history: StockHistoryRow[] }) {
                     <dl className="grid grid-cols-2 divide-x divide-slate-200 border-y border-slate-200">
                       <div className="min-w-0 py-2.5 pr-4">
                         <dt className="text-xs font-medium text-slate-500">Previous Balance</dt>
-                        <dd className="mt-1 break-words text-sm font-medium tabular-nums text-slate-800">
+                        <dd className={`mt-1 break-words text-sm font-medium tabular-nums text-slate-800 ${getNegativeNumericTextClass(viewing.previousBalance)}`}>
                           {`${viewing.previousBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim()}
                         </dd>
                       </div>
                       <div className="min-w-0 py-2.5 pl-4">
                         <dt className="text-xs font-medium text-slate-500">Updated Balance</dt>
-                        <dd className="mt-1 break-words text-sm font-medium tabular-nums text-slate-800">
+                        <dd className={`mt-1 break-words text-sm font-medium tabular-nums text-slate-800 ${getNegativeNumericTextClass(viewing.updatedBalance)}`}>
                           {`${viewing.updatedBalance?.toLocaleString("en-US")} ${viewing.unit}`.trim()}
                         </dd>
                       </div>

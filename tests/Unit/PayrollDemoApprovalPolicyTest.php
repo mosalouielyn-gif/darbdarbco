@@ -48,4 +48,20 @@ class PayrollDemoApprovalPolicyTest extends TestCase
         $this->assertStringContainsString('not official DARBCO financial-policy authorization', $description);
         $this->assertStringContainsString('Capstone demonstration', $description);
     }
+
+    public function test_negative_net_calculation_review_audit_does_not_claim_financial_settlement(): void
+    {
+        $description = (new PayrollDemoApprovalPolicy)->approvalAuditDescription(
+            'BP-DEMO-NEGATIVE-001',
+            null,
+            demoOnly: true,
+            calculationReviewOnly: true,
+        );
+
+        $this->assertStringContainsString('CAPSTONE DEMO ONLY', $description);
+        $this->assertStringContainsString('negative-net calculation review only', $description);
+        $this->assertStringContainsString('No financial settlement was performed', $description);
+        $this->assertStringContainsString('any outstanding material credit balances remain unchanged', $description);
+        $this->assertStringContainsString('provisional settlement policy is not officially approved', $description);
+    }
 }

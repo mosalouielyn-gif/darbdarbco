@@ -1426,12 +1426,20 @@ class PayrollSlipController extends Controller
             abort_if(($current->validation_status ?? '') !== 'Validated', 422, 'Only Finance-validated payroll slips can be approved.');
             abort_if(($current->approval_status ?? '') === 'Approved', 422, 'Payroll slip is already approved.');
             $isProvisionalSettlement = ($current->pricing_calculation_rule_id ?? null) === PayrollSettlementService::PROVISIONAL_RULE_ID;
-            $isDemoApprovalAuthorized = $isProvisionalSettlement && $demoApprovalPolicy->isAuthorizedForCurrentConnection();
+            $isDemoEnvironmentAuthorized = $demoApprovalPolicy->isAuthorizedForCurrentConnection();
+            $isDemoApprovalAuthorized = $isProvisionalSettlement && $isDemoEnvironmentAuthorized;
             abort_if(
                 $isProvisionalSettlement
                     && ! $isDemoApprovalAuthorized,
                 409,
                 'This USD payroll uses a provisional rounding rule. Manager approval is blocked until DARBCO approves the settlement policy.',
+            );
+            $netAmount = BigDecimal::of((string) ($current->net_amount ?? $current->net_income ?? '0.00'));
+            $isCalculationReviewOnly = $netAmount->compareTo(0) < 0 && $isDemoEnvironmentAuthorized;
+            abort_if(
+                $netAmount->compareTo(0) < 0 && ! $isDemoEnvironmentAuthorized,
+                409,
+                'Negative-net payroll approval is available only for calculation review in the authorized test environment.',
             );
             abort_if(! Schema::hasColumn('credit_deductions', 'payroll_slip_id'), 503, 'Credit deduction tracking is not available. Apply the payroll credit ledger migration before approving payroll.');
             abort_if(DB::table('credit_deductions')->where('payroll_slip_id', $id)->exists(), 409, 'Credit deductions have already been posted for this payroll slip.');
@@ -1450,38 +1458,40 @@ class PayrollSlipController extends Controller
             $postedAt = now();
             $postedCents = 0;
 
-            foreach ($credits as $credit) {
-                $remainingCents = $this->moneyToCents($credit->remaining_balance);
-                if ($remainingCents <= 0) {
-                    continue;
-                }
+            if (! $isCalculationReviewOnly) {
+                foreach ($credits as $credit) {
+                    $remainingCents = $this->moneyToCents($credit->remaining_balance);
+                    if ($remainingCents <= 0) {
+                        continue;
+                    }
 
-                $updated = DB::table('credit_transactions')
-                    ->where('id', $credit->id)
-                    ->where('remaining_balance', '>', 0)
-                    ->update([
-                        'remaining_balance' => '0.00',
-                        'status' => 'Fully Deducted',
+                    $updated = DB::table('credit_transactions')
+                        ->where('id', $credit->id)
+                        ->where('remaining_balance', '>', 0)
+                        ->update([
+                            'remaining_balance' => '0.00',
+                            'status' => 'Fully Deducted',
+                            'updated_at' => $postedAt,
+                        ]);
+                    abort_if($updated !== 1, 409, 'A beneficiary credit balance changed during approval. No payroll or credit changes were saved.');
+
+                    DB::table('credit_deductions')->insert([
+                        'credit_transaction_id' => $credit->id,
+                        'payroll_slip_id' => $id,
+                        'payroll_batch' => (string) ($current->batch_id ?? $current->slip_no),
+                        'amount' => $this->centsToMoney($remainingCents),
+                        'deduction_date' => $postedAt->toDateString(),
+                        'recorded_by_name' => $approvedByName,
+                        'recorded_by' => $approvedBy,
+                        'created_at' => $postedAt,
                         'updated_at' => $postedAt,
                     ]);
-                abort_if($updated !== 1, 409, 'A beneficiary credit balance changed during approval. No payroll or credit changes were saved.');
 
-                DB::table('credit_deductions')->insert([
-                    'credit_transaction_id' => $credit->id,
-                    'payroll_slip_id' => $id,
-                    'payroll_batch' => (string) ($current->batch_id ?? $current->slip_no),
-                    'amount' => $this->centsToMoney($remainingCents),
-                    'deduction_date' => $postedAt->toDateString(),
-                    'recorded_by_name' => $approvedByName,
-                    'recorded_by' => $approvedBy,
-                    'created_at' => $postedAt,
-                    'updated_at' => $postedAt,
-                ]);
+                    $postedCents += $remainingCents;
+                }
 
-                $postedCents += $remainingCents;
+                $this->markProductionSourcesSettled($current, $approvedBy, $postedAt);
             }
-
-            $this->markProductionSourcesSettled($current, $approvedBy, $postedAt);
 
             DB::table('payroll_slips')->where('id', $id)->update([
                 'approval_status' => 'Approved',
@@ -1490,8 +1500,18 @@ class PayrollSlipController extends Controller
             ]);
 
             $record = $this->findSlip($id);
-            if ($isDemoApprovalAuthorized) {
-                $record->approval_context = 'capstone_demo_only';
+            if ($isDemoEnvironmentAuthorized && ($isProvisionalSettlement || $isCalculationReviewOnly)) {
+                $record->approval_context = $isCalculationReviewOnly
+                    ? 'capstone_demo_calculation_review_only'
+                    : 'capstone_demo_only';
+                $record->calculation_approval_only = $isCalculationReviewOnly;
+                if ($isCalculationReviewOnly) {
+                    $record->financial_settlement_status = 'not_settled';
+                    $record->remaining_outstanding_credit_balance = $settlementService->sumMoneyAmounts(
+                        $credits->pluck('remaining_balance')->all(),
+                        'Outstanding material credit balance',
+                    );
+                }
                 $this->recordDemoApprovalAudit(
                     $approvedBy,
                     $approvedByName,
@@ -1499,6 +1519,7 @@ class PayrollSlipController extends Controller
                         (string) $record->slip_no,
                         $payload['remarks'] ?? null,
                         demoOnly: true,
+                        calculationReviewOnly: $isCalculationReviewOnly,
                     ),
                 );
             } else {

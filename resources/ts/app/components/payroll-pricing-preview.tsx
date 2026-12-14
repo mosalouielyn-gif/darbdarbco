@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import type { PayrollPricingPreview } from "../lib/api";
 import { formatPayrollPricingAmount, formatPayrollQuantity } from "../lib/payroll-pricing-display";
+import { getNetSummaryToneClasses } from "../lib/numeric-value-display";
 import type { PayrollPricingSummaryDisplay } from "../lib/payroll-pricing-summary-display";
 import { getSourceCorrectionStatusLabel, type PayrollCorrectionDiscrepancy } from "./payroll-correction-navigation";
 import { Button } from "./ui/button";
@@ -429,7 +430,6 @@ export function PayrollPricingSummary({
   hasProductionContext = false,
   hasEligibleSources,
   existingSubmittedPayrollSlipNo,
-  compactCorrectionView = false,
 }: {
   preview: PayrollPricingPreview | null;
   summary: PayrollPricingSummaryDisplay | null;
@@ -441,7 +441,6 @@ export function PayrollPricingSummary({
   hasProductionContext?: boolean;
   hasEligibleSources?: boolean;
   existingSubmittedPayrollSlipNo?: string;
-  compactCorrectionView?: boolean;
 }) {
   const hasLoadedEligibleSources = hasEligibleSources ?? preview !== null;
 
@@ -494,17 +493,12 @@ export function PayrollPricingSummary({
               </p>
             </div>
           </div>
-          <div className="flex w-full flex-col gap-1 rounded-md bg-emerald-50 px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            <span className="font-semibold text-emerald-900">Provisional Net Pay</span>
-            <span className="whitespace-nowrap text-2xl font-bold tabular-nums text-emerald-800">
+          <div className={`flex w-full flex-col gap-1 rounded-md px-3 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4 ${getNetSummaryToneClasses(summary.netPhp).container}`}>
+            <span className={`font-semibold ${getNetSummaryToneClasses(summary.netPhp).text}`}>Provisional Net Pay</span>
+            <span className={`whitespace-nowrap text-2xl font-bold tabular-nums ${getNetSummaryToneClasses(summary.netPhp).text}`}>
               {formatPayrollPricingAmount(summary.netPhp, "PHP")}
             </span>
           </div>
-          {compactCorrectionView && (
-            <div className="text-xs leading-4 text-amber-800">
-              Provisional HALF_UP demo calculation only; not official DARBCO settlement policy. Saved payrolls are recalculated and validated by the server.
-            </div>
-          )}
         </>
       )}
     </section>

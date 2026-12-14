@@ -2,7 +2,63 @@
 
 import * as React from "react";
 
+import { getNumericValueTone } from "../../lib/numeric-value-display";
 import { cn } from "./utils";
+
+function getTableCellText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+
+  if (Array.isArray(node)) {
+    return node.map(getTableCellText).join("");
+  }
+
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return getTableCellText(node.props.children);
+  }
+
+  return "";
+}
+
+function applyNegativeTextTone(node: React.ReactNode): React.ReactNode {
+  if (Array.isArray(node)) {
+    return node.map((child) => applyNegativeTextTone(child));
+  }
+
+  if (React.isValidElement<{ children?: React.ReactNode; className?: string }>(node)) {
+    if (node.type === React.Fragment) {
+      return <span className="!text-red-700">{applyNegativeTextTone(node.props.children)}</span>;
+    }
+
+    return React.cloneElement(node, {
+      className: cn(node.props.className, "!text-red-700"),
+      children: applyNegativeTextTone(node.props.children),
+    });
+  }
+
+  return <span className="!text-red-700">{node}</span>;
+}
+
+function highlightNegativeTableCellValues(node: React.ReactNode): React.ReactNode {
+  const text = getTableCellText(node).trim();
+
+  if (getNumericValueTone(text) === "negative") {
+    return applyNegativeTextTone(node);
+  }
+
+  if (Array.isArray(node)) {
+    return node.map((child) => highlightNegativeTableCellValues(child));
+  }
+
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return React.cloneElement(node, {
+      children: highlightNegativeTableCellValues(node.props.children),
+    });
+  }
+
+  return node;
+}
 
 function Table({ className, ...props }: React.ComponentProps<"table">) {
   return (
@@ -87,6 +143,7 @@ function TableCell({ className, ...props }: React.ComponentProps<"td">) {
         className,
       )}
       {...props}
+      children={highlightNegativeTableCellValues(props.children)}
     />
   );
 }

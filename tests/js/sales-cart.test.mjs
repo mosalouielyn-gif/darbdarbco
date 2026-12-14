@@ -6,6 +6,7 @@ import {
   clearAllSalesCartDrafts,
   createEmptySalesCartDraft,
   findInvalidSalesCartLine,
+  getAvailableSalesItems,
   getSalesCartDraftStorageKey,
   isValidSalesCartQuantity,
   reconcileSalesCartWithInventory,
@@ -57,6 +58,20 @@ test("allows an item to be added again after it is removed", () => {
   const removed = cart.filter((line) => line.item.id !== firstItem.id);
 
   assert.deepEqual(addSalesCartItemOnce(removed, firstItem), [{ item: firstItem, quantity: 1 }]);
+});
+
+test("shows active sales items only while stock is positive and reflects depletion or replenishment", () => {
+  const items = [
+    { id: "in-stock", active: true, onHand: 4 },
+    { id: "low-stock", active: true, onHand: 1 },
+    { id: "out-of-stock", active: true, onHand: 0 },
+    { id: "negative-stock", active: true, onHand: -3 },
+    { id: "inactive-stock", active: false, onHand: 12 },
+  ];
+
+  assert.deepEqual(getAvailableSalesItems(items).map((item) => item.id), ["in-stock", "low-stock"]);
+  assert.deepEqual(getAvailableSalesItems([{ id: "depleted", active: true, onHand: 0 }]), []);
+  assert.deepEqual(getAvailableSalesItems([{ id: "restocked", active: true, onHand: 7 }]).map((item) => item.id), ["restocked"]);
 });
 
 test("accepts only whole quantities between one and available stock", () => {
@@ -182,4 +197,14 @@ test("marks a restored cart line unavailable when its inventory item is missing"
   assert.equal(reconciliation.cart[0].inventoryUnavailable, true);
   assert.deepEqual(reconciliation.unavailableItems, ["Same Name"]);
   assert.equal(findInvalidSalesCartLine(reconciliation.cart, []), reconciliation.cart[0]);
+});
+
+test("preserves a cart item for correction when its current stock reaches zero", () => {
+  const cart = [{ item: { ...firstItem, cost: 18 }, quantity: 1 }];
+  const depletedItem = { ...firstItem, active: true, onHand: 0 };
+  const reconciliation = reconcileSalesCartWithInventory(cart, [depletedItem]);
+
+  assert.equal(reconciliation.cart.length, 1);
+  assert.equal(reconciliation.cart[0].inventoryUnavailable, true);
+  assert.equal(findInvalidSalesCartLine(reconciliation.cart, [depletedItem]), reconciliation.cart[0]);
 });

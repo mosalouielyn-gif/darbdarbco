@@ -25,6 +25,7 @@ import { PayrollPricingSnapshotDetails } from "../payroll-pricing-snapshot-detai
 import { FinanceProductionRecordsSection } from "../finance-production-records";
 import { mapPayrollPricingSources, type PayrollPricingSourceSnapshot } from "../../lib/payroll-pricing-snapshots";
 import { formatPayrollCurrencyAmount, formatPayrollPricingAmount, formatPayrollQuantity } from "../../lib/payroll-pricing-display";
+import { getNetSummaryToneClasses, getNegativeNumericTextClass, getNumericValueTone } from "../../lib/numeric-value-display";
 import { getFinanceProductionDateSummary } from "../../lib/finance-production-date-summary";
 import {
   getFinanceProductionCheckLabel,
@@ -556,7 +557,7 @@ function Dashboard({ slips, activities, goTo, onReview }: { slips: FoSlip[]; act
             </Select>
           </CardHeader>
           <CardContent>
-            <div className="break-words text-2xl font-bold text-emerald-700 sm:text-3xl">{formatPayrollCurrencyAmount(validatedAmount, "PHP")}</div>
+            <div className={`break-words text-2xl font-bold text-emerald-700 sm:text-3xl ${getNegativeNumericTextClass(validatedAmount)}`}>{formatPayrollCurrencyAmount(validatedAmount, "PHP")}</div>
             <div className="mt-1 text-sm text-muted-foreground">
               {validatedForPeriod.length} validated payroll{validatedForPeriod.length === 1 ? "" : "s"} included
             </div>
@@ -623,7 +624,7 @@ function Kpi({ color, label, value, sub, onClick }: { color: string; label: stri
       <CardContent className="p-4">
         <div className={`inline-flex h-9 w-9 rounded-full items-center justify-center ${map[color]}`}><ClipboardCheck className="h-4 w-4" /></div>
         <div className="mt-2 text-muted-foreground text-xs">{label}</div>
-        <div className="text-xl">{value}</div>
+        <div className={`text-xl ${getNegativeNumericTextClass(value)}`}>{value}</div>
         <div className="text-xs text-muted-foreground">{sub}</div>
       </CardContent>
     </Card>
@@ -962,7 +963,7 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 xl:min-w-[600px]">
               <SummaryAmount label="Gross Income" value={formatPayrollAmount(slip.grossAmountExact, slip.grossAmount)} />
               <SummaryAmount label="Total Deductions" value={formatPayrollAmount(slip.totalDeductionsExact, slip.totalDeductions)} />
-              <SummaryAmount label="Net Income" value={formatPayrollAmount(slip.netAmountExact, slip.netAmount)} />
+              <SummaryAmount label="Net Income" value={formatPayrollAmount(slip.netAmountExact, slip.netAmount)} netSummary />
             </div>
           </div>
         </DialogHeader>
@@ -1187,7 +1188,7 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
                 ))}
                 <TableRow className="border-t-2"><TableCell><strong>Total Deductions</strong></TableCell><TableCell className="text-right"><strong className="text-red-600">−{formatPayrollAmount(slip.totalDeductionsExact, c.totalDed)}</strong></TableCell></TableRow>
                 <TableRow><TableCell>Independently Recalculated Deductions</TableCell><TableCell className="text-right">−{formatPayrollAmount(slip.financialReconciliation.calculatedTotalDeductionsExact, slip.financialReconciliation.calculatedTotalDeductions)}</TableCell></TableRow>
-                <TableRow className="bg-emerald-50"><TableCell><strong>Net Income</strong></TableCell><TableCell className="text-right"><strong className="text-emerald-800">{formatPayrollAmount(slip.netAmountExact, c.net)}</strong></TableCell></TableRow>
+                <TableRow className={getNetSummaryToneClasses(formatPayrollAmount(slip.netAmountExact, c.net)).container}><TableCell><strong className={getNetSummaryToneClasses(formatPayrollAmount(slip.netAmountExact, c.net)).text}>Net Income</strong></TableCell><TableCell className="text-right"><strong className={getNetSummaryToneClasses(formatPayrollAmount(slip.netAmountExact, c.net)).text}>{formatPayrollAmount(slip.netAmountExact, c.net)}</strong></TableCell></TableRow>
                 <TableRow><TableCell>Independently Recalculated Net Income</TableCell><TableCell className="text-right">{formatPayrollAmount(slip.financialReconciliation.calculatedNetAmountExact, slip.financialReconciliation.calculatedNetAmount)}</TableCell></TableRow>
               </TableBody>
             </Table>
@@ -1402,11 +1403,13 @@ function ValidationDetailsDialog({ slip, readOnly = false, onClose, onValidate, 
   );
 }
 
-function SummaryAmount({ label, value }: { label: string; value: string }) {
+function SummaryAmount({ label, value, netSummary = false }: { label: string; value: string; netSummary?: boolean }) {
+  const tone = netSummary ? getNetSummaryToneClasses(value) : null;
+
   return (
-    <div className="min-w-0 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
-      <div className="text-xs text-muted-foreground">{label}</div>
-      <div className="truncate text-sm font-semibold text-slate-900" title={value}>{value}</div>
+    <div className={`min-w-0 rounded-md border border-slate-200 px-3 py-2 ${tone?.container ?? "bg-slate-50"}`}>
+      <div className={`text-xs ${tone?.text ?? "text-muted-foreground"}`}>{label}</div>
+      <div className={`truncate text-sm font-semibold ${tone?.text ?? `text-slate-900 ${getNegativeNumericTextClass(value)}`}`} title={value}>{value}</div>
     </div>
   );
 }
@@ -1416,7 +1419,7 @@ function Field({ label, value }: { label: string; value: string }) {
   return (
     <div className="space-y-0.5">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div>{value}</div>
+      <div className={getNegativeNumericTextClass(value)}>{value}</div>
     </div>
   );
 }
@@ -1774,6 +1777,11 @@ function buildFinanceReportPdf(report: ReportDefinition) {
       fillColor: [252, 253, 255],
     },
     margin: { left: margin, right: margin },
+    didParseCell: ({ section, cell }) => {
+      if (section === "body" && getNumericValueTone(String(cell.raw ?? "")) === "negative") {
+        cell.styles.textColor = [185, 28, 28];
+      }
+    },
     didDrawPage: () => {
       const pageNumber = doc.getNumberOfPages();
       doc.setFontSize(8);
@@ -1796,7 +1804,11 @@ function drawFinancePdfMetaBox(doc: jsPDF, x: number, y: number, width: number, 
   doc.text(label.toUpperCase(), x + 10, y + 15);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(10);
-  doc.setTextColor(15, 23, 42);
+  if (getNumericValueTone(value) === "negative") {
+    doc.setTextColor(185, 28, 28);
+  } else {
+    doc.setTextColor(15, 23, 42);
+  }
   doc.text(doc.splitTextToSize(value, width - 20), x + 10, y + 30);
 }
 
@@ -1814,7 +1826,7 @@ function printReport(report: ReportDefinition) {
 
   const tableHeaders = report.columns.map((column) => `<th>${escapeHtml(column)}</th>`).join("");
   const tableRows = report.rows.length
-    ? report.rows.map((row) => `<tr>${row.map((cell) => `<td>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")
+    ? report.rows.map((row) => `<tr>${row.map((cell) => `<td${getNumericValueTone(cell) === "negative" ? ' class="negative-value"' : ""}>${escapeHtml(cell)}</td>`).join("")}</tr>`).join("")
     : `<tr><td colspan="${report.columns.length}" class="empty">No records available for this report.</td></tr>`;
 
   printWindow.document.write(`
@@ -1834,6 +1846,7 @@ function printReport(report: ReportDefinition) {
           table { width: 100%; border-collapse: collapse; font-size: 12px; }
           th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; vertical-align: top; }
           th { background: #f8fafc; font-weight: 700; }
+          .negative-value { color: #b91c1c; }
           .empty { text-align: center; color: #64748b; padding: 24px; }
           @page { margin: 18mm; }
         </style>
@@ -1845,7 +1858,7 @@ function printReport(report: ReportDefinition) {
         </div>
         <div class="meta">
           <div class="box"><div class="label">Generated At</div><div>${escapeHtml(currentSystemDateTime())}</div></div>
-          <div class="box"><div class="label">Summary</div><div>${escapeHtml(report.metric)}</div></div>
+          <div class="box"><div class="label">Summary</div><div class="${getNumericValueTone(report.metric) === "negative" ? "negative-value" : ""}">${escapeHtml(report.metric)}</div></div>
           <div class="box"><div class="label">Record Count</div><div>${report.rows.length}</div></div>
         </div>
         <table>

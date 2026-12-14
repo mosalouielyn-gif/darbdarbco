@@ -19,6 +19,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../ui/dialog";
 import { Label } from "../ui/label";
 import { User } from "../types";
 import { toast } from "sonner";
+import { getNegativeNumericTextClass } from "../../lib/numeric-value-display";
 import {
   XAxis, YAxis, ResponsiveContainer, Tooltip, BarChart, Bar,
   PieChart, Pie, Cell, CartesianGrid,
@@ -298,8 +299,8 @@ function KpiCard({ icon, color, label, value, delta, onClick }: any) {
       <span className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${bgColor} ${textColor}`} aria-hidden="true">{icon}</span>
       <span className="min-w-0">
         <span className="block text-xs leading-4 text-muted-foreground">{label}</span>
-        <span className={`mt-0.5 block text-2xl font-bold leading-none tracking-tight tabular-nums ${textColor}`}>{value}</span>
-        <span className="mt-1 block text-xs leading-4 text-muted-foreground">{delta}</span>
+        <span className={`mt-0.5 block text-2xl font-bold leading-none tracking-tight tabular-nums ${textColor} ${getNegativeNumericTextClass(value)}`}>{value}</span>
+        <span className={`mt-1 block text-xs leading-4 text-muted-foreground ${getNegativeNumericTextClass(delta)}`}>{delta}</span>
       </span>
     </>
   );

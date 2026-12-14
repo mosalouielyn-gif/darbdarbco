@@ -8,6 +8,16 @@ import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
 import { Tooltip as UiTooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { Textarea } from "../ui/textarea";
 import { DateInput } from "../ui/date-input";
@@ -27,7 +37,7 @@ import { Role, ROLE_LABELS, User } from "../types";
 import { toast } from "sonner";
 import { useAppData } from "../../lib/app-data-context";
 import { RestockDetailsModal, RestockHistory, type RestockHistoryRecord } from "../restock-history";
-import { isManagerPayrollApprovalBlocked, ManagerPayrollSlipDetails, ManagerPayrollSlipDetailsHeader, type ManagerPayrollSlipDetailsData } from "../manager-payroll-slip-details";
+import { getManagerPayrollApprovalBlockReason, ManagerPayrollSlipDetails, ManagerPayrollSlipDetailsHeader, type ManagerPayrollSlipDetailsData } from "../manager-payroll-slip-details";
 import { mapPayrollPricingSources, type PayrollPricingSourceSnapshot } from "../../lib/payroll-pricing-snapshots";
 import {
   approvePayrollSlipByManager,
@@ -56,6 +66,7 @@ import {
 } from "../../lib/api";
 import { currentSystemDateTime, databaseDateKey, formatDatabaseDateTime, formatSystemDate, parseDatabaseTimestamp, SYSTEM_TIME_ZONE, todaySystemDate } from "../../lib/date-time";
 import { formatPayrollCurrencyAmount } from "../../lib/payroll-pricing-display";
+import { getNegativeNumericTextClass, getNumericValueTone } from "../../lib/numeric-value-display";
 import { getRestockApprovalStockComparisonLabel } from "../../lib/restock-approval-display";
 import { getRestockHistoryStatus, getRestockStatusDisplayLabel } from "../../lib/restock-workflow-display";
 import { usePersistentState } from "../../lib/use-persistent-state";
@@ -130,6 +141,8 @@ interface PayrollRow {
   grossAmountExact: string | null;
   totalDeductionsExact: string | null;
   netAmountExact: string | null;
+  calculationApprovalOnly: boolean;
+  remainingOutstandingMaterialCreditBalanceExact: string | null;
   pricingSources: PayrollPricingSourceSnapshot[];
   previousBalance: number;
   previousBalanceExact: string | null;
@@ -288,7 +301,9 @@ export function ManagerAdminDashboard({ user, onLogout }: Props) {
         setPayroll((cur) => cur.map((r) => r.id === id ? mapped : r));
       }
       setAudit((cur) => [{ ts: now(), user: user.name, role: user.role, action: "Approved", module: "Payroll", description: `Approved payroll ${id}`, status: "Completed" }, ...cur]);
-      toast.success(`${id} approved`);
+      toast.success(mapped?.calculationApprovalOnly
+        ? `${id} approved for calculation review only. No financial settlement was recorded.`
+        : `${id} approved`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Unable to approve payroll.");
       throw error;
@@ -804,6 +819,10 @@ function mapPayrollRow(row: any): PayrollRow {
     grossAmountExact: row.gross_amount == null && row.gross_income == null ? null : String(row.gross_amount ?? row.gross_income),
     totalDeductionsExact: row.total_deductions == null ? null : String(row.total_deductions),
     netAmountExact: row.net_amount == null && row.net_income == null ? null : String(row.net_amount ?? row.net_income),
+    calculationApprovalOnly: row.calculation_approval_only === true,
+    remainingOutstandingMaterialCreditBalanceExact: readManagerExactAmount(
+      financialReconciliation.remaining_outstanding_credit_balance ?? row.remaining_outstanding_credit_balance,
+    ),
     pricingSources: mapPayrollPricingSources(row.pricing_sources, row.production_reconciliation?.source_records),
     previousBalance: Number(row.previous_balance ?? 0),
     previousBalanceExact: readManagerExactAmount(row.previous_balance),
@@ -887,6 +906,8 @@ function toManagerPayrollSlipDetailsData(slip: PayrollRow, audit: AuditRow[]): M
     savedGross: slip.grossAmountExact,
     savedDeductions: slip.totalDeductionsExact,
     savedNet: slip.netAmountExact,
+    calculationApprovalOnly: slip.calculationApprovalOnly,
+    remainingOutstandingMaterialCreditBalance: slip.remainingOutstandingMaterialCreditBalanceExact,
     categoryQuantities: slip.categoryQuantities,
     categoryRates: slip.categoryRatesExact,
     classABoxes: slip.classABoxes,
@@ -1016,6 +1037,7 @@ function Dashboard({ goTo, payroll, restock, audit, inventoryItems, productionRe
   payroll: PayrollRow[]; restock: RestockRow[]; audit: AuditRow[]; inventoryItems: any[]; productionRecords: any[]; userName: string;
 }) {
   const pendingPay = payroll.filter((row) => row.status === "Validated");
+  const calculationOnlyApprovalCount = payroll.filter((row) => row.calculationApprovalOnly).length;
   const pendingRestock = restock.filter((row) => row.status === "Pending Review");
   const inventoryCounts = inventoryStatusCounts(inventoryItems, restock);
   const inventoryAlerts = inventoryAttentionItems(inventoryItems).slice(0, 5);
@@ -1067,7 +1089,7 @@ function Dashboard({ goTo, payroll, restock, audit, inventoryItems, productionRe
         </Card>
 
         <Card>
-          <CardHeader className="pb-2"><CardTitle className="text-base">Payroll Overview</CardTitle><p className="mt-1 text-xs text-muted-foreground">Draft slips are excluded from pending approvals.</p></CardHeader>
+          <CardHeader className="pb-2"><CardTitle className="text-base">Payroll Overview</CardTitle><p className="mt-1 text-xs text-muted-foreground">Draft slips are excluded from pending approvals.{calculationOnlyApprovalCount > 0 ? ` ${calculationOnlyApprovalCount} calculation-only approval${calculationOnlyApprovalCount === 1 ? " is not a financial settlement." : "s are not financial settlements."}` : ""}</p></CardHeader>
           <CardContent className="grid grid-cols-1 items-center gap-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
             <div className="relative h-48 min-w-0">
               {donutTotal > 0 ? <><ResponsiveContainer><PieChart><Pie data={donutData} dataKey="value" nameKey="name" innerRadius={52} outerRadius={78} paddingAngle={2}>{donutData.map((item) => <Cell key={item.name} fill={item.color} />)}</Pie><Tooltip /></PieChart></ResponsiveContainer><div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center"><span className="text-2xl font-semibold text-slate-900">{donutTotal}</span><span className="text-xs text-muted-foreground">Payrolls</span></div></> : <div className="flex h-full items-center justify-center rounded-lg bg-slate-50 text-sm text-muted-foreground">No payroll records yet.</div>}
@@ -1115,7 +1137,7 @@ function Kpi({ color, icon, value, label, sub, onClick }: { color: "emerald" | "
     <Card onClick={onClick} className={onClick ? "cursor-pointer hover:border-emerald-400 hover:shadow transition" : ""}>
       <CardContent className="p-4">
         <div className={`inline-flex h-9 w-9 rounded-full items-center justify-center ${map[color]}`}>{icon}</div>
-        <div className="mt-2 text-xl">{value}</div>
+        <div className={`mt-2 text-xl ${getNegativeNumericTextClass(value)}`}>{value}</div>
         <div className="text-muted-foreground text-xs">{label}</div>
         <div className="text-xs text-muted-foreground">{sub}</div>
       </CardContent>
@@ -1137,6 +1159,7 @@ function RestockBadge({ s }: { s: RestockRow["status"] }) {
 function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortChange, showPageHeader = true, openSlipId = null, onOpenSlipHandled = () => {}, allowProvisionalDemoApproval = false }: { payroll: PayrollRow[]; audit: AuditRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void>; sortBy: PayrollSortKey; onSortChange: (sortBy: PayrollSortKey) => void; showPageHeader?: boolean; openSlipId?: number | null; onOpenSlipHandled?: () => void; allowProvisionalDemoApproval?: boolean }) {
   const [view, setView] = useState<PayrollRow | null>(null);
   const [returning, setReturning] = useState<PayrollRow | null>(null);
+  const [confirmingNegativeApproval, setConfirmingNegativeApproval] = useState<PayrollRow | null>(null);
   const [reason, setReason] = useState("");
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
@@ -1163,13 +1186,18 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
       return true;
     }), sortBy);
 
-  const handleApprove = async (row: PayrollRow) => {
+  const handleApprove = async (row: PayrollRow, confirmedCalculationReview = false) => {
     if (row.status !== "Validated") {
       toast.message(row.status === "Returned" ? `${row.id} must be corrected and validated by Finance again before Manager approval.` : `${row.id} is already ${row.status.toLowerCase()}.`);
       return;
     }
-    if (isManagerPayrollApprovalBlocked(toManagerPayrollSlipDetailsData(row, audit), allowProvisionalDemoApproval)) {
-      toast.message("Approval is unavailable until the settlement policy is approved.");
+    const approvalBlockReason = getManagerPayrollApprovalBlockReason(toManagerPayrollSlipDetailsData(row, audit), allowProvisionalDemoApproval);
+    if (approvalBlockReason) {
+      toast.message(approvalBlockReason);
+      return;
+    }
+    if (row.net < 0 && !confirmedCalculationReview) {
+      setConfirmingNegativeApproval(row);
       return;
     }
     setApprovingId(row.id);
@@ -1177,6 +1205,17 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
       await onApprove(row.id);
     } finally {
       setApprovingId(null);
+    }
+  };
+
+  const confirmNegativeCalculationApproval = async () => {
+    if (!confirmingNegativeApproval) return;
+
+    try {
+      await handleApprove(confirmingNegativeApproval, true);
+      setConfirmingNegativeApproval(null);
+    } catch {
+      // Keep the warning open so the Manager can review or retry after an API failure.
     }
   };
 
@@ -1189,7 +1228,7 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
   };
 
   return (
-    <div className="space-y-4">
+    <div className={showPageHeader ? "space-y-4" : ""}>
       {showPageHeader && (
         <div className="flex items-start justify-between gap-4">
           <div>
@@ -1225,13 +1264,17 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
               </SelectContent>
             </Select>
           </div>
-          <Table className="min-w-[1180px] table-fixed">
+          <Table className="w-full min-w-[1080px] table-fixed">
             <TableHeader>
               <TableRow>
-                <TableHead className="w-[14%] align-middle">Beneficiary</TableHead><TableHead className="w-[10%] align-middle">Date</TableHead>
-                <TableHead className="w-[14%] align-middle">Payroll Period</TableHead><TableHead className="w-[9%] align-middle text-right">Gross Pay</TableHead>
-                <TableHead className="w-[9%] align-middle text-right">Deductions</TableHead><TableHead className="w-[9%] align-middle text-right">Net Pay</TableHead>
-                <TableHead className="w-[11%] align-middle">Validation</TableHead><TableHead className="w-[24%] align-middle text-right">Actions</TableHead>
+                <TableHead className="w-[15.5%] px-2.5 align-middle 2xl:w-[17%]">Beneficiary</TableHead>
+                <TableHead className="w-[13%] px-2.5 align-middle">Date</TableHead>
+                <TableHead className="w-[14.5%] px-2.5 align-middle 2xl:w-[16%]">Payroll Period</TableHead>
+                <TableHead className="w-[8.5%] px-2.5 align-middle text-right 2xl:w-[9%]">Gross Pay</TableHead>
+                <TableHead className="w-[9%] px-2.5 align-middle text-right 2xl:w-[10%]">Deductions</TableHead>
+                <TableHead className="w-[8.5%] px-2.5 align-middle text-right 2xl:w-[9%]">Net Pay</TableHead>
+                <TableHead className="w-[9.5%] px-2.5 align-middle text-center 2xl:w-[10%]">Validation</TableHead>
+                <TableHead className="w-[21.5%] px-2.5 align-middle text-right 2xl:w-[16%]">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -1241,45 +1284,46 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
                 </TableRow>
               ) : (
                 filteredPayroll.map((r) => {
-                  const approvalBlocked = isManagerPayrollApprovalBlocked(toManagerPayrollSlipDetailsData(r, audit), allowProvisionalDemoApproval);
+                  const approvalBlockReason = getManagerPayrollApprovalBlockReason(toManagerPayrollSlipDetailsData(r, audit), allowProvisionalDemoApproval);
+                  const approvalBlocked = approvalBlockReason !== null;
                   const approveAction = (
-                    <Button size="sm" className="h-8 whitespace-nowrap bg-emerald-600 hover:bg-emerald-700" disabled={r.status !== "Validated" || approvalBlocked || approvingId === r.id || returningId === r.id} onClick={() => handleApprove(r)}>
-                      {approvingId === r.id ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="mr-1 h-3.5 w-3.5" />}Approve
+                    <Button size="sm" className="h-8 shrink-0 whitespace-nowrap bg-emerald-600 px-1 text-xs gap-0.5 has-[>svg]:px-1 hover:bg-emerald-700" disabled={r.status !== "Validated" || approvalBlocked || approvingId === r.id || returningId === r.id} onClick={() => handleApprove(r)}>
+                      {approvingId === r.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}Approve
                     </Button>
                   );
 
                   return (
                   <TableRow key={r.id}>
-                    <TableCell className="align-middle">{r.name}</TableCell>
-                    <TableCell className="align-middle whitespace-nowrap">{r.date}</TableCell>
-                    <TableCell className="align-middle text-xs">{r.period}</TableCell>
-                    <TableCell className="align-middle text-right tabular-nums">{formatPayrollCurrencyAmount(r.gross, "PHP")}</TableCell>
-                    <TableCell className="align-middle text-right text-red-600 tabular-nums">−{formatPayrollCurrencyAmount(r.deductions, "PHP")}</TableCell>
-                    <TableCell className="align-middle text-right tabular-nums"><strong>{formatPayrollCurrencyAmount(r.net, "PHP")}</strong></TableCell>
-                    <TableCell className="align-middle">
-                      <div className="space-y-1">
+                    <TableCell className="px-2.5 py-2.5 align-middle">{r.name}</TableCell>
+                    <TableCell className="whitespace-nowrap px-2.5 py-2.5 align-middle">{r.date}</TableCell>
+                    <TableCell className="px-2.5 py-2.5 align-middle text-xs">{r.period}</TableCell>
+                    <TableCell className="whitespace-nowrap px-2.5 py-2.5 text-right align-middle tabular-nums">{formatPayrollCurrencyAmount(r.gross, "PHP")}</TableCell>
+                    <TableCell className="whitespace-nowrap px-2.5 py-2.5 text-right align-middle text-red-600 tabular-nums">−{formatPayrollCurrencyAmount(r.deductions, "PHP")}</TableCell>
+                    <TableCell className={`whitespace-nowrap px-2.5 py-2.5 text-right align-middle tabular-nums ${getNegativeNumericTextClass(r.netAmountExact ?? r.net)}`}><strong>{formatPayrollCurrencyAmount(r.net, "PHP")}</strong></TableCell>
+                    <TableCell className="px-2.5 py-2.5 align-middle text-center">
+                      <div className="flex flex-col items-center gap-1 text-center">
                         <Badge className={r.status === "Approved" ? "bg-emerald-100 text-emerald-800" : r.status === "Returned" ? "bg-red-100 text-red-800" : "bg-emerald-100 text-emerald-800"}>
                           {r.status === "Returned" ? "Awaiting Finance Revalidation" : r.status}
                         </Badge>
                         {r.status === "Returned" && <div className="text-xs text-muted-foreground">Correction must pass Finance again.</div>}
                       </div>
                     </TableCell>
-                    <TableCell className="align-middle text-right">
-                      <div className="flex min-w-[280px] items-center justify-end gap-1.5 whitespace-nowrap">
-                        <Button size="sm" variant="outline" className="h-8 whitespace-nowrap" onClick={() => setView(r)}>
-                          <Eye className="mr-1 h-3.5 w-3.5" />View Slip
+                    <TableCell className="px-2.5 py-2.5 align-middle text-right">
+                      <div className="flex items-center justify-end gap-0.5 whitespace-nowrap">
+                        <Button size="sm" variant="outline" className="h-8 shrink-0 whitespace-nowrap gap-0.5 px-1 text-xs has-[>svg]:px-1" onClick={() => setView(r)}>
+                          <Eye className="h-3.5 w-3.5" />View Slip
                         </Button>
-                        <Button size="sm" variant="outline" className="h-8 whitespace-nowrap border-amber-400 text-amber-700 hover:bg-amber-50" disabled={r.status !== "Validated" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
-                          {returningId === r.id ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Undo2 className="mr-1 h-3.5 w-3.5" />}Return
+                        <Button size="sm" variant="outline" className="h-8 shrink-0 whitespace-nowrap gap-0.5 border-amber-400 px-1 text-xs text-amber-700 has-[>svg]:px-1 hover:bg-amber-50" disabled={r.status !== "Validated" || approvingId === r.id || returningId === r.id} onClick={() => handleReturn(r)}>
+                          {returningId === r.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Undo2 className="h-3.5 w-3.5" />}Return
                         </Button>
                         {approvalBlocked ? (
                           <UiTooltip>
                             <TooltipTrigger asChild>
-                              <span tabIndex={0} className="inline-flex" aria-label="Manager approval is unavailable until the settlement policy is approved.">
+                              <span tabIndex={0} className="inline-flex" aria-label={approvalBlockReason ?? "Manager approval is unavailable."}>
                                 {approveAction}
                               </span>
                             </TooltipTrigger>
-                            <TooltipContent side="top">Settlement policy approval is required.</TooltipContent>
+                            <TooltipContent side="top">{approvalBlockReason}</TooltipContent>
                           </UiTooltip>
                         ) : approveAction}
                       </div>
@@ -1340,6 +1384,57 @@ function PayrollApprovals({ payroll, audit, onApprove, onReturn, sortBy, onSortC
           )}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog
+        open={!!confirmingNegativeApproval}
+        onOpenChange={(open) => {
+          if (!open && !approvingId) setConfirmingNegativeApproval(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader className="gap-3 text-left">
+            <AlertDialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+              <span>Approve Negative Payroll?</span>
+            </AlertDialogTitle>
+            {confirmingNegativeApproval && (
+              <div className="grid grid-cols-1 gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2.5 sm:grid-cols-2 sm:gap-4">
+                <div className="min-w-0">
+                  <p className="text-xs text-slate-500">Payroll Slip No.</p>
+                  <p className="break-words text-sm font-medium text-slate-900">{confirmingNegativeApproval.id}</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs text-slate-500">Beneficiary Name</p>
+                  <p className="break-words text-sm font-medium text-slate-900">{confirmingNegativeApproval.name}</p>
+                </div>
+              </div>
+            )}
+            {confirmingNegativeApproval && (
+              <div className="flex items-center justify-between gap-3 rounded-md border border-red-100 bg-red-50 px-3 py-2.5">
+                <span className="text-sm font-medium text-red-800">Net Pay</span>
+                <span className="font-bold tabular-nums text-red-700">{formatPayrollCurrencyAmount(confirmingNegativeApproval.net, "PHP")}</span>
+              </div>
+            )}
+            <AlertDialogDescription>
+              Total deductions exceed gross income. Approval records the payroll calculation without settling outstanding credit balances.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter className="border-t border-slate-200 pt-4">
+            <AlertDialogCancel disabled={!!approvingId}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!!approvingId}
+              className="bg-emerald-700 text-white hover:bg-emerald-800"
+              onClick={(event) => {
+                event.preventDefault();
+                void confirmNegativeCalculationApproval();
+              }}
+            >
+              {approvingId ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}
+              Approve for Review
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
@@ -1426,8 +1521,8 @@ function PayrollHistory({ payroll, audit, sortBy, onSortChange, showPageHeader =
                     <TableCell>{row.date}</TableCell>
                     <TableCell className="text-right">{formatPayrollCurrencyAmount(row.gross, "PHP")}</TableCell>
                     <TableCell className="text-right text-red-600">−{formatPayrollCurrencyAmount(row.deductions, "PHP")}</TableCell>
-                    <TableCell className="text-right"><strong>{formatPayrollCurrencyAmount(row.net, "PHP")}</strong></TableCell>
-                    <TableCell><PayrollHistoryBadge status={row.status} /></TableCell>
+                    <TableCell className={`text-right ${getNegativeNumericTextClass(row.netAmountExact ?? row.net)}`}><strong>{formatPayrollCurrencyAmount(row.net, "PHP")}</strong></TableCell>
+                    <TableCell><PayrollHistoryBadge status={row.status} calculationReviewOnly={row.calculationApprovalOnly} /></TableCell>
                     <TableCell>
                       <Button size="sm" variant="outline" className="h-8" onClick={() => setView(row)}>
                         <Eye className="h-3.5 w-3.5 mr-1" />View
@@ -1462,7 +1557,7 @@ function PayrollHistory({ payroll, audit, sortBy, onSortChange, showPageHeader =
   );
 }
 
-function PayrollHistoryBadge({ status }: { status: PayrollRow["status"] }) {
+function PayrollHistoryBadge({ status, calculationReviewOnly = false }: { status: PayrollRow["status"]; calculationReviewOnly?: boolean }) {
   const map = {
     Draft: "bg-slate-100 text-slate-700",
     Submitted: "bg-violet-100 text-violet-800",
@@ -1470,7 +1565,12 @@ function PayrollHistoryBadge({ status }: { status: PayrollRow["status"] }) {
     Approved: "bg-emerald-100 text-emerald-800",
     Returned: "bg-red-100 text-red-800",
   };
-  return <Badge className={map[status]}>{status}</Badge>;
+  return (
+    <span className="flex flex-wrap items-center gap-1.5">
+      <Badge className={map[status]}>{status}</Badge>
+      {calculationReviewOnly && <Badge className="bg-amber-100 text-amber-900">Calculation only · not settled</Badge>}
+    </span>
+  );
 }
 
 function RestockRequests({ restock, onApprove, onReturn, openRequestId, onNotificationRequestOpened, showPageHeader = true }: { restock: RestockRow[]; onApprove: (id: string) => void | Promise<void>; onReturn: (id: string, reason: string) => void | Promise<void>; openRequestId?: number | null; onNotificationRequestOpened?: () => void; showPageHeader?: boolean }) {
@@ -1955,7 +2055,7 @@ function ReportMetric({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-md border bg-slate-50 p-3">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div className="font-semibold text-slate-900">{value}</div>
+      <div className={`font-semibold text-slate-900 ${getNegativeNumericTextClass(value)}`}>{value}</div>
     </div>
   );
 }
@@ -2042,8 +2142,14 @@ function buildManagerReport(
   }
 
   if (title === "Payroll Report") {
-    const rows = data.payroll.map((row) => [row.id, row.name, row.period, managerMoney(row.gross), managerMoney(row.deductions), managerMoney(row.net), row.status]);
-    return { title, desc, metricLabel: "Net Pay Total", metricValue: managerMoney(data.payroll.reduce((sum, row) => sum + row.net, 0)), columns: ["Slip No.", "Beneficiary", "Period", "Gross", "Deductions", "Net", "Status"], rows };
+    const calculationOnlyCount = data.payroll.filter((row) => row.calculationApprovalOnly).length;
+    const reportDescription = calculationOnlyCount > 0
+      ? calculationOnlyCount === 1
+        ? `${desc} Includes one calculation-only approval; it records a reviewed calculation, not a financial settlement.`
+        : `${desc} Includes ${calculationOnlyCount} calculation-only approvals; they record reviewed calculations, not financial settlements.`
+      : desc;
+    const rows = data.payroll.map((row) => [row.id, row.name, row.period, managerMoney(row.gross), managerMoney(row.deductions), managerMoney(row.net), row.calculationApprovalOnly ? "Approved — Calculation review only (not settled)" : row.status]);
+    return { title, desc: reportDescription, metricLabel: "Net Pay Total", metricValue: managerMoney(data.payroll.reduce((sum, row) => sum + row.net, 0)), columns: ["Slip No.", "Beneficiary", "Period", "Gross", "Deductions", "Net", "Status"], rows };
   }
 
   if (title === "Credits / Restock Report") {
@@ -2062,9 +2168,15 @@ function buildManagerReport(
     const gross = data.payroll.reduce((sum, row) => sum + row.gross, 0);
     const deductions = data.payroll.reduce((sum, row) => sum + row.deductions, 0);
     const net = data.payroll.reduce((sum, row) => sum + row.net, 0);
+    const calculationOnlyCount = data.payroll.filter((row) => row.calculationApprovalOnly).length;
+    const reportDescription = calculationOnlyCount > 0
+      ? calculationOnlyCount === 1
+        ? `${desc} Includes one calculation-only approval; the net total is a payroll calculation, not a financial settlement.`
+        : `${desc} Includes ${calculationOnlyCount} calculation-only approvals; the net total is a payroll calculation total, not a settlement total.`
+      : desc;
     return {
       title,
-      desc,
+      desc: reportDescription,
       metricLabel: "Net Total",
       metricValue: managerMoney(net),
       columns: ["Section", "Amount", "Notes"],
@@ -2152,6 +2264,11 @@ function buildManagerReportPdf(report: ManagerReport) {
       fillColor: [252, 253, 255],
     },
     margin: { left: margin, right: margin },
+    didParseCell: ({ section, cell }) => {
+      if (section === "body" && getNumericValueTone(String(cell.raw ?? "")) === "negative") {
+        cell.styles.textColor = [185, 28, 28];
+      }
+    },
     didDrawPage: () => {
       const pageNumber = doc.getNumberOfPages();
       doc.setFontSize(8);
@@ -2173,7 +2290,7 @@ function printManagerReport(report: ManagerReport) {
   if (!printWindow) return;
   const headers = report.columns.map((column) => `<th>${htmlCell(column)}</th>`).join("");
   const rows = report.rows.length
-    ? report.rows.map((row) => `<tr>${row.map((cell) => `<td>${htmlCell(cell)}</td>`).join("")}</tr>`).join("")
+    ? report.rows.map((row) => `<tr>${row.map((cell) => `<td${getNumericValueTone(cell) === "negative" ? ' class="negative-value"' : ""}>${htmlCell(cell)}</td>`).join("")}</tr>`).join("")
     : `<tr><td colspan="${report.columns.length}" class="empty">No records are available for this report.</td></tr>`;
 
   printWindow.document.write(`<!doctype html><html><head><title>${htmlCell(report.title)}</title><style>
@@ -2182,10 +2299,10 @@ function printManagerReport(report: ManagerReport) {
     .header{border-bottom:2px solid #059669;margin-bottom:18px;padding-bottom:12px}
     .desc{color:#475569;margin:0}.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:18px 0}
     .box{border:1px solid #dbe4ee;border-radius:6px;padding:10px}.label{color:#64748b;font-size:11px;text-transform:uppercase}
-    table{width:100%;border-collapse:collapse;font-size:12px}th,td{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}
+    table{width:100%;border-collapse:collapse;font-size:12px}th,td{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}.negative-value{color:#b91c1c}
     th{background:#f8fafc}.empty{text-align:center;color:#64748b;padding:24px}@page{margin:18mm}
   </style></head><body><div class="header"><h1>${htmlCell(report.title)}</h1><p class="desc">${htmlCell(report.desc)}</p></div>
-  <div class="meta"><div class="box"><div class="label">Generated At</div><div>${htmlCell(currentSystemDateTime())}</div></div><div class="box"><div class="label">${htmlCell(report.metricLabel)}</div><div>${htmlCell(report.metricValue)}</div></div><div class="box"><div class="label">Records</div><div>${report.rows.length}</div></div></div>
+  <div class="meta"><div class="box"><div class="label">Generated At</div><div>${htmlCell(currentSystemDateTime())}</div></div><div class="box"><div class="label">${htmlCell(report.metricLabel)}</div><div class="${getNumericValueTone(report.metricValue) === "negative" ? "negative-value" : ""}">${htmlCell(report.metricValue)}</div></div><div class="box"><div class="label">Records</div><div>${report.rows.length}</div></div></div>
   <table><thead><tr>${headers}</tr></thead><tbody>${rows}</tbody></table></body></html>`);
   printWindow.document.close();
   printWindow.focus();
@@ -2207,7 +2324,11 @@ function drawPdfMetaBox(doc: jsPDF, x: number, y: number, width: number, label: 
   doc.text(label.toUpperCase(), x + 10, y + 15);
   doc.setFont("helvetica", "bold");
   doc.setFontSize(10);
-  doc.setTextColor(15, 23, 42);
+  if (getNumericValueTone(value) === "negative") {
+    doc.setTextColor(185, 28, 28);
+  } else {
+    doc.setTextColor(15, 23, 42);
+  }
   doc.text(doc.splitTextToSize(value, width - 20), x + 10, y + 30);
 }
 
@@ -4178,7 +4299,7 @@ function Field({ label, value }: { label: string; value: string }) {
   return (
     <div className="space-y-0.5">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div>{value}</div>
+      <div className={getNegativeNumericTextClass(value)}>{value}</div>
     </div>
   );
 }

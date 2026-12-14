@@ -54,13 +54,19 @@ class PayrollDemoApprovalPolicy
         ]);
     }
 
-    public function approvalAuditDescription(string $slipNo, ?string $remarks, bool $demoOnly): string
-    {
+    public function approvalAuditDescription(
+        string $slipNo,
+        ?string $remarks,
+        bool $demoOnly,
+        bool $calculationReviewOnly = false,
+    ): string {
         if (! $demoOnly) {
             return $remarks ?? "Approved payroll slip {$slipNo}";
         }
 
-        $description = "CAPSTONE DEMO ONLY: Payroll slip {$slipNo} was manager-approved using the proposed HALF_UP 2-decimal settlement policy. This is not official DARBCO financial-policy authorization.";
+        $description = $calculationReviewOnly
+            ? "CAPSTONE DEMO ONLY: Payroll slip {$slipNo} was approved for negative-net calculation review only. No financial settlement was performed; any outstanding material credit balances remain unchanged. The provisional settlement policy is not officially approved."
+            : "CAPSTONE DEMO ONLY: Payroll slip {$slipNo} was manager-approved using the proposed HALF_UP 2-decimal settlement policy. This is not official DARBCO financial-policy authorization.";
 
         if ($remarks !== null && trim($remarks) !== '') {
             $description .= " Manager remarks: {$remarks}";

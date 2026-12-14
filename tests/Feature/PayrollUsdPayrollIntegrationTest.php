@@ -347,6 +347,123 @@ class PayrollUsdPayrollIntegrationTest extends TestCase
         $this->assertSame([['source_table' => 'production_box_records', 'id' => $unallocatedSourceId]], $availableIdentities);
     }
 
+    public function test_demo_negative_net_approval_records_calculation_without_settling_credits_or_production(): void
+    {
+        $payrollPersonnel = $this->createUser('payroll_personnel');
+        $financeOfficer = $this->createUser('finance_officer');
+        $manager = $this->createUser('manager_admin');
+        $beneficiary = $this->createBeneficiary('BEN-USD-NEGATIVE-APPROVAL');
+        $this->createRateVersion($manager, '2026-12-02', '63.00000000');
+        $creditId = $this->createCreditTransaction($beneficiary['code'], '200.00');
+        $sourceId = $this->createProductionRecord($beneficiary, '2026-12-02', 'PBR-USD-NEGATIVE-APPROVAL');
+        $payload = $this->managerPayrollPayload($beneficiary, $this->sourceReferences($sourceId));
+        $payload['slip_no'] = 'BP-USD-NEGATIVE-APPROVAL';
+
+        $created = $this->actingAs($payrollPersonnel, 'web')
+            ->postJson('/api/payroll-slips', $payload)
+            ->assertCreated()
+            ->json();
+        $this->assertDecimalEqual('-74.00', $created['net_amount']);
+        $slipId = (int) $created['id'];
+
+        $this->putJson("/api/payroll-slips/{$slipId}/submit", [
+            'source_eligibility_fingerprint' => $payload['source_eligibility_fingerprint'],
+        ])->assertOk()
+            ->assertJsonPath('validation_status', 'Submitted for Validation');
+        $this->actingAs($financeOfficer, 'web')->putJson("/api/payroll-slips/{$slipId}/validate", [
+            'overall_result' => 'Matched',
+        ])->assertOk()
+            ->assertJsonPath('validation_status', 'Validated');
+
+        $this->actingAs($manager, 'web')->putJson("/api/payroll-slips/{$slipId}/manager-approve", [])
+            ->assertOk()
+            ->assertJsonPath('approval_status', 'Approved')
+            ->assertJsonPath('approval_context', 'capstone_demo_calculation_review_only')
+            ->assertJsonPath('calculation_approval_only', true)
+            ->assertJsonPath('financial_settlement_status', 'not_settled')
+            ->assertJsonPath('remaining_outstanding_credit_balance', '200.00');
+
+        $allocation = DB::table('payroll_slip_production_sources')->where('payroll_slip_id', $slipId)->first();
+        $this->assertNotNull($allocation);
+        $this->assertNull($allocation->settled_at);
+        $this->assertNull($allocation->settled_by);
+        $this->assertDatabaseHas('payroll_slips', [
+            'id' => $slipId,
+            'validation_status' => 'Validated',
+            'approval_status' => 'Approved',
+        ]);
+        $this->assertDatabaseCount('credit_deductions', 0);
+        $this->assertDatabaseHas('credit_transactions', [
+            'id' => $creditId,
+            'remaining_balance' => '200.00',
+            'status' => 'Pending',
+        ]);
+        $this->assertDatabaseHas('audit_logs', [
+            'module' => 'Payroll',
+            'action' => 'Approved',
+            'description' => "CAPSTONE DEMO ONLY: Payroll slip {$created['slip_no']} was approved for negative-net calculation review only. No financial settlement was performed; any outstanding material credit balances remain unchanged. The provisional settlement policy is not officially approved.",
+        ]);
+
+        $managerData = $this->actingAs($manager, 'web')->getJson('/api/app-data?role=manager_admin')->assertOk();
+        $approvedSlip = collect($managerData->json('payrollSlips'))->firstWhere('id', $slipId);
+        $this->assertTrue($approvedSlip['calculation_approval_only']);
+        $this->assertSame('matched', $approvedSlip['production_reconciliation']['financial']['status']);
+        $this->assertSame('not_settled', $approvedSlip['production_reconciliation']['financial']['financial_settlement_status']);
+        $this->assertDecimalEqual('-74.00', $approvedSlip['net_amount']);
+        $this->assertDecimalEqual('200.00', $approvedSlip['production_reconciliation']['financial']['remaining_outstanding_credit_balance']);
+        $this->assertSame([], $approvedSlip['production_reconciliation']['financial']['credit_transactions']);
+
+        $unavailableSources = $this->actingAs($payrollPersonnel, 'web')
+            ->getJson('/api/payroll-production-sources?'.http_build_query([
+                'beneficiary_id' => $beneficiary['id'],
+                'payroll_period' => 'December 1-15, 2026',
+            ]))
+            ->assertOk()
+            ->json('data');
+        $this->assertSame([], $unavailableSources);
+        $this->actingAs($manager, 'web')->putJson("/api/payroll-slips/{$slipId}/manager-approve", [])->assertUnprocessable();
+        $this->assertDatabaseCount('credit_deductions', 0);
+    }
+
+    public function test_demo_zero_net_payroll_uses_the_existing_approval_and_settlement_workflow(): void
+    {
+        $payrollPersonnel = $this->createUser('payroll_personnel');
+        $financeOfficer = $this->createUser('finance_officer');
+        $manager = $this->createUser('manager_admin');
+        $beneficiary = $this->createBeneficiary('BEN-USD-ZERO-APPROVAL');
+        $this->createRateVersion($manager, '2026-12-02', '63.00000000');
+        $sourceId = $this->createProductionRecord($beneficiary, '2026-12-02', 'PBR-USD-ZERO-APPROVAL');
+        $payload = $this->managerPayrollPayload($beneficiary, $this->sourceReferences($sourceId));
+        $payload['slip_no'] = 'BP-USD-ZERO-APPROVAL';
+        $payload['other_deduction_items'] = [['type' => 'Authorized test deduction', 'amount' => '126.00']];
+
+        $created = $this->actingAs($payrollPersonnel, 'web')
+            ->postJson('/api/payroll-slips', $payload)
+            ->assertCreated()
+            ->json();
+        $this->assertDecimalEqual('0.00', $created['net_amount']);
+        $slipId = (int) $created['id'];
+
+        $this->putJson("/api/payroll-slips/{$slipId}/submit", [
+            'source_eligibility_fingerprint' => $payload['source_eligibility_fingerprint'],
+        ])->assertOk()
+            ->assertJsonPath('validation_status', 'Submitted for Validation');
+        $this->actingAs($financeOfficer, 'web')->putJson("/api/payroll-slips/{$slipId}/validate", [
+            'overall_result' => 'Matched',
+        ])->assertOk()
+            ->assertJsonPath('validation_status', 'Validated');
+
+        $this->actingAs($manager, 'web')->putJson("/api/payroll-slips/{$slipId}/manager-approve", [])
+            ->assertOk()
+            ->assertJsonPath('approval_status', 'Approved')
+            ->assertJsonPath('approval_context', 'capstone_demo_only');
+
+        $allocation = DB::table('payroll_slip_production_sources')->where('payroll_slip_id', $slipId)->first();
+        $this->assertNotNull($allocation->settled_at);
+        $this->assertSame($manager->id, (int) $allocation->settled_by);
+        $this->assertDatabaseHas('payroll_slips', ['id' => $slipId, 'net_amount' => '0.00', 'approval_status' => 'Approved']);
+    }
+
     public function test_stale_eligible_sources_and_credit_balances_require_refresh_before_save_or_submit(): void
     {
         $payrollPersonnel = $this->createUser('payroll_personnel');

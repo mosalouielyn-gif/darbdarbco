@@ -467,7 +467,6 @@ describe("Payroll pricing preview presentation", () => {
           inputError: result.error,
           hasProductionContext: true,
           hasEligibleSources: true,
-          compactCorrectionView: true,
         }));
       });
 
@@ -481,8 +480,8 @@ describe("Payroll pricing preview presentation", () => {
       assert.equal(container.querySelectorAll("[aria-labelledby='payroll-pricing-summary-heading'] > div")[0]?.children.length, 2, "gross and deductions use equal summary cards");
       assert.ok(container.textContent?.includes("₱424.00"));
       assert.ok(container.textContent?.includes("₱2,952.96"));
-      assert.ok(container.textContent?.includes("not official DARBCO settlement policy"));
-      assert.ok(container.textContent?.includes("Provisional HALF_UP demo calculation only"));
+      assert.equal(container.textContent?.includes("not official DARBCO settlement policy"), false);
+      assert.equal(container.textContent?.includes("Provisional HALF_UP demo calculation only"), false);
 
       const updatedResult = buildPayrollPricingSummaryDisplay(previewFixture.settlement, "250", [{ amount: "87" }]);
       await act(async () => {

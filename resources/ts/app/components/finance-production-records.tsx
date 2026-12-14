@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { formatSystemDate } from "../lib/date-time";
 import {
@@ -6,6 +7,7 @@ import {
 } from "../lib/finance-production-details";
 import { Badge } from "./ui/badge";
 import { formatPayrollQuantity } from "../lib/payroll-pricing-display";
+import { getNegativeNumericTextClass } from "../lib/numeric-value-display";
 
 interface FinanceProductionRecordsSectionProps {
   sourceRecords: FinanceProductionSourceDetail[];
@@ -26,8 +28,10 @@ const comparisonRows = [
   { label: "CPs", classAKey: "class_a_cps", classBKey: "class_b_cps" },
 ] as const;
 
-function formatQuantity(value: number | null): string {
-  return formatPayrollQuantity(value);
+function formatQuantity(value: number | null): ReactNode {
+  const formattedValue = formatPayrollQuantity(value);
+
+  return <span className={getNegativeNumericTextClass(formattedValue)}>{formattedValue}</span>;
 }
 
 function getSourceProductionTotal(source: FinanceProductionSourceDetail): number | null {

@@ -8,6 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import { Eye, History, Search } from "lucide-react";
 import { getRestockHistoryDetails } from "../lib/restock-history-details";
+import { getNegativeNumericTextClass } from "../lib/numeric-value-display";
 
 export type RestockHistoryStatus = "Delivered" | "Declined" | "Cancelled";
 
@@ -377,10 +378,12 @@ function RestockDetailsStatusBadge({ status }: { status: string }) {
 }
 
 function RestockSummaryValue({ label, value, prominent = false }: { label: string; value: string; prominent?: boolean }) {
+  const negativeClass = getNegativeNumericTextClass(value);
+
   return (
     <div className="min-w-0">
       <dt className="text-xs text-slate-600">{label}</dt>
-      <dd className={`mt-0.5 break-words tabular-nums ${prominent ? "text-xl font-semibold text-emerald-800" : "text-sm font-medium text-slate-900"}`}>{value}</dd>
+      <dd className={`mt-0.5 break-words tabular-nums ${prominent ? `text-xl font-semibold ${negativeClass || "text-emerald-800"}` : `text-sm font-medium text-slate-900 ${negativeClass}`}`}>{value}</dd>
     </div>
   );
 }
@@ -389,7 +392,7 @@ function RestockDetailValue({ label, value }: { label: string; value: string }) 
   return (
     <div className="min-w-0 border-b border-slate-100 py-2">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 break-words text-sm font-medium text-slate-900">{historyValue(value)}</dd>
+      <dd className={`mt-0.5 break-words text-sm font-medium text-slate-900 ${getNegativeNumericTextClass(value)}`}>{historyValue(value)}</dd>
     </div>
   );
 }

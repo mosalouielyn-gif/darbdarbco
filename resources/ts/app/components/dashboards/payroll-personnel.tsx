@@ -49,6 +49,7 @@ import { PayrollPricingBreakdown, PayrollPricingSummary, usePayrollPricingPrevie
 import { buildPayrollPricingSummaryDisplay } from "../../lib/payroll-pricing-summary-display";
 import { formatExactPricingAmount, mapPayrollPricingSources } from "../../lib/payroll-pricing-snapshots";
 import { formatPayrollCurrencyAmount, formatPayrollPricingAmount, formatPayrollQuantity } from "../../lib/payroll-pricing-display";
+import { getNetSummaryToneClasses, getNegativeNumericTextClass } from "../../lib/numeric-value-display";
 import {
   getPayrollPersonnelNavigationTarget,
   getPayrollPersonnelPageId,
@@ -540,7 +541,7 @@ function KpiCard({ label, value, subtext, color, icon }: { label: string; value:
         </div>
         <div className="min-w-0 flex-1">
           <div className="mb-1 text-xs text-muted-foreground">{label}</div>
-          <div className={`break-words text-2xl font-bold sm:text-3xl ${colorClasses.text}`}>{value}</div>
+          <div className={`break-words text-2xl font-bold sm:text-3xl ${colorClasses.text} ${getNegativeNumericTextClass(value)}`}>{value}</div>
           <div className="mt-1 text-xs text-muted-foreground">{subtext}</div>
         </div>
       </CardContent>
@@ -549,10 +550,12 @@ function KpiCard({ label, value, subtext, color, icon }: { label: string; value:
 }
 
 function FinancialSummaryMetric({ label, value, emphasize = false }: { label: string; value: string; emphasize?: boolean }) {
+  const tone = getNetSummaryToneClasses(value);
+
   return (
-    <div className={emphasize ? "rounded-lg border border-emerald-200 bg-emerald-50 p-4" : "rounded-lg border border-slate-200 bg-slate-50/70 p-4"}>
-      <p className={emphasize ? "text-xs font-medium text-emerald-800" : "text-xs font-medium text-muted-foreground"}>{label}</p>
-      <p className={emphasize ? "mt-2 break-words text-xl font-bold text-emerald-800 sm:text-2xl" : "mt-2 break-words text-lg font-semibold text-slate-900"}>{value}</p>
+    <div className={emphasize ? `rounded-lg border border-slate-200 p-4 ${tone.container}` : "rounded-lg border border-slate-200 bg-slate-50/70 p-4"}>
+      <p className={emphasize ? `text-xs font-medium ${tone.text}` : "text-xs font-medium text-muted-foreground"}>{label}</p>
+      <p className={emphasize ? `mt-2 break-words text-xl font-bold sm:text-2xl ${tone.text}` : `mt-2 break-words text-lg font-semibold text-slate-900 ${getNegativeNumericTextClass(value)}`}>{value}</p>
     </div>
   );
 }
@@ -2062,6 +2065,9 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSel
   const displayNet = managerUsdMode && previewSettlement
     ? formatExactAmount(managerPricingSummary?.netPhp ?? previewSettlement.net_php, "PHP")
     : formatPayrollCurrencyAmount(netIncome, "PHP");
+  const netSummaryTone = getNetSummaryToneClasses(managerUsdMode
+    ? managerPricingSummary?.netPhp ?? previewSettlement?.net_php
+    : netIncome);
 
   const addDeductionType = () => {
     const cleaned = newDeductionType.trim();
@@ -2829,7 +2835,6 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSel
               hasProductionContext={hasProductionContext}
               hasEligibleSources={matchedProductionRecords.length > 0}
               existingSubmittedPayrollSlipNo={existingSubmittedPayroll?.slipNo}
-              compactCorrectionView={isReturnedCorrection}
             />
             </div>
           )}
@@ -2861,9 +2866,9 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSel
                       <div className="mt-1 font-semibold tabular-nums">{displayTotalDeductions}</div>
                     </div>
                   </div>
-                  <div className="flex flex-col gap-1 rounded-md bg-emerald-50 px-3 py-3 sm:flex-row sm:items-center sm:justify-between">
-                    <span className="font-semibold text-emerald-900">Provisional Net Pay</span>
-                    <span className="text-2xl font-bold tabular-nums text-emerald-800">{displayNet}</span>
+                  <div className={`flex flex-col gap-1 rounded-md px-3 py-3 sm:flex-row sm:items-center sm:justify-between ${netSummaryTone.container}`}>
+                    <span className={`font-semibold ${netSummaryTone.text}`}>Provisional Net Pay</span>
+                    <span className={`text-2xl font-bold tabular-nums ${netSummaryTone.text}`}>{displayNet}</span>
                   </div>
                 </>
               ) : (
@@ -2902,9 +2907,9 @@ function PreparePayrollDialog({ open, onOpenChange, user, editRecord, prepareSel
                     <span className="font-semibold">Total Deductions</span>
                     <span className="font-semibold text-red-600">{displayTotalDeductions}</span>
                   </div>
-                  <div className="flex items-center justify-between border-t-2 border-emerald-300 pt-3">
-                    <span className="text-lg font-bold text-emerald-700">Net Income</span>
-                    <span className="text-2xl font-bold text-emerald-700">{displayNet}</span>
+                  <div className={`flex items-center justify-between rounded-md border-t-2 border-emerald-300 px-3 pt-3 ${netSummaryTone.container}`}>
+                    <span className={`text-lg font-bold ${netSummaryTone.text}`}>Net Income</span>
+                    <span className={`text-2xl font-bold ${netSummaryTone.text}`}>{displayNet}</span>
                   </div>
                 </div>
               )}

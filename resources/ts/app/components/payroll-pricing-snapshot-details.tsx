@@ -4,6 +4,7 @@ import {
   type PayrollPricingSourceSnapshot,
 } from "../lib/payroll-pricing-snapshots";
 import { formatPayrollPricingAmount, formatPayrollQuantity, hasNonZeroPayrollPricingAmount } from "../lib/payroll-pricing-display";
+import { getNetSummaryToneClasses, getNegativeNumericTextClass } from "../lib/numeric-value-display";
 
 export function PayrollPricingSnapshotDetails({
   sources,
@@ -42,11 +43,15 @@ export function PayrollPricingSnapshotDetails({
 }) {
   if (sources.length === 0) return null;
 
-  const formatAmount = (value: string | null | undefined, currency: "PHP" | "USD") => (
-    presentation === "finance"
-      ? formatPayrollPricingAmount(value, currency)
-      : formatExactPricingAmount(value, currency)
-  );
+  const formatAmount = (value: string | null | undefined, currency: "PHP" | "USD") => {
+    const formattedValue = (
+      presentation === "finance"
+        ? formatPayrollPricingAmount(value, currency)
+        : formatExactPricingAmount(value, currency)
+    );
+
+    return <span className={getNegativeNumericTextClass(formattedValue)}>{formattedValue}</span>;
+  };
 
   return (
     <section className="space-y-3 rounded-lg border border-slate-200 bg-white p-4" aria-label={useFriendlyLabels ? "Production Breakdown" : "Per-harvest pricing snapshots"}>
@@ -107,7 +112,7 @@ export function PayrollPricingSnapshotDetails({
                     return (
                       <tr key={key}>
                         <td className="px-3 py-2 text-slate-800">{label}</td>
-                        <td className="px-3 py-2 text-right tabular-nums">{formatPayrollQuantity(category.quantity)}</td>
+                        <td className={`px-3 py-2 text-right tabular-nums ${getNegativeNumericTextClass(category.quantity)}`}>{formatPayrollQuantity(category.quantity)}</td>
                         <td className="px-3 py-2 text-right tabular-nums">{formatAmount(category.usdPrice, "USD")}</td>
                         <td className="px-3 py-2 text-right tabular-nums">{formatAmount(category.phpUnitRate, "PHP")}</td>
                         <td className="px-3 py-2 text-right font-medium tabular-nums">{formatAmount(category.phpEarnings, "PHP")}</td>
@@ -150,19 +155,27 @@ export function PayrollPricingSnapshotDetails({
           <SnapshotSummary label="Gross rounding adjustment" value={roundingAdjustment} emphasize={false} />
           <SnapshotSummary label="Saved PHP gross" value={gross} emphasize />
           <SnapshotSummary label="Saved deductions" value={deductions} emphasize={false} />
-          <SnapshotSummary label="Saved PHP net" value={net} emphasize />
+          <SnapshotSummary label="Saved PHP net" value={net} emphasize netSummary />
         </div>
       ))}
     </section>
   );
 }
 
-function SnapshotSummary({ label, value, emphasize = false, presentation = "default" }: { label: string; value?: string | null; emphasize?: boolean; presentation?: "default" | "finance" }) {
+function SnapshotSummary({ label, value, emphasize = false, presentation = "default", netSummary = false }: { label: string; value?: string | null; emphasize?: boolean; presentation?: "default" | "finance"; netSummary?: boolean }) {
+  const formattedValue = presentation === "finance" ? formatPayrollPricingAmount(value ?? null, "PHP") : formatExactPricingAmount(value ?? null, "PHP");
+  const netTone = netSummary ? getNetSummaryToneClasses(value) : null;
+  const amountClass = netTone
+    ? `${emphasize ? "font-semibold" : "font-medium"} ${netTone.text}`
+    : emphasize
+      ? "font-semibold text-emerald-800"
+      : `font-medium text-slate-900 ${getNegativeNumericTextClass(value)}`;
+
   return (
     <div className="min-w-0">
-      <p className="text-xs text-slate-600">{label}</p>
-      <p className={`break-all tabular-nums ${emphasize ? "font-semibold text-emerald-800" : "font-medium text-slate-900"}`}>
-        {presentation === "finance" ? formatPayrollPricingAmount(value ?? null, "PHP") : formatExactPricingAmount(value ?? null, "PHP")}
+      <p className={`text-xs ${netTone?.text ?? "text-slate-600"}`}>{label}</p>
+      <p className={`break-all tabular-nums ${amountClass}`}>
+        {formattedValue}
       </p>
     </div>
   );

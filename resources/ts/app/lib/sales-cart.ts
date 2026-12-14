@@ -130,6 +130,10 @@ export function clearAllSalesCartDrafts(storage?: SalesCartDraftStorage): void {
   }
 }
 
+export function getAvailableSalesItems<TItem extends { onHand: number; active?: boolean }>(items: readonly TItem[]): TItem[] {
+  return items.filter((item) => item.active !== false && Number.isFinite(item.onHand) && item.onHand > 0);
+}
+
 export function reconcileSalesCartWithInventory<TItem extends {
   id: string;
   name: string;

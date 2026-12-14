@@ -738,6 +738,8 @@ class AppDataController extends Controller
             ->get()
             ->all();
 
+        $calculationOnlySlipNumbers = $this->calculationOnlyPayrollSlipNumbers();
+
         $payrollDatesBySlipNo = [];
         $auditLogSchema = $this->schemaMetadata();
         if ($auditLogSchema->hasTable('audit_logs')
@@ -771,6 +773,7 @@ class AppDataController extends Controller
 
         foreach ($slips as $slip) {
             $slip->payroll_date = $slip->created_at ?? $payrollDatesBySlipNo[$slip->slip_no] ?? null;
+            $slip->calculation_approval_only = in_array((string) $slip->slip_no, $calculationOnlySlipNumbers, true);
             $sources = $this->schemaMetadata()->hasTable('payroll_slip_production_sources')
                 ? DB::table('payroll_slip_production_sources')
                     ->where('payroll_slip_id', $slip->id)
@@ -813,6 +816,41 @@ class AppDataController extends Controller
         }
 
         return $slips;
+    }
+
+    /** @return array<int, string> */
+    private function calculationOnlyPayrollSlipNumbers(): array
+    {
+        $schema = $this->schemaMetadata();
+        if (! $schema->hasTable('audit_logs')
+            || ! $schema->hasColumn('audit_logs', 'module')
+            || ! $schema->hasColumn('audit_logs', 'action')) {
+            return [];
+        }
+
+        $detailsColumn = $schema->hasColumn('audit_logs', 'details')
+            ? 'details'
+            : ($schema->hasColumn('audit_logs', 'description') ? 'description' : null);
+        if ($detailsColumn === null) {
+            return [];
+        }
+
+        return DB::table('audit_logs')
+            ->where('module', 'Payroll')
+            ->where('action', 'Approved')
+            ->where($detailsColumn, 'like', '%approved for negative-net calculation review only%')
+            ->pluck($detailsColumn)
+            ->filter(static fn (mixed $details): bool => is_string($details))
+            ->flatMap(static function (string $details): array {
+                if (preg_match('/Payroll slip (.+?) was approved for negative-net calculation review only(?:[.;]|$)/', $details, $matches) !== 1) {
+                    return [];
+                }
+
+                return [$matches[1]];
+            })
+            ->unique()
+            ->values()
+            ->all();
     }
 
     /**
@@ -1230,13 +1268,29 @@ class AppDataController extends Controller
 
         $creditTransactions = [];
         $creditAmounts = [];
+        $isCalculationApprovalOnly = (bool) ($slip->calculation_approval_only ?? false);
+        $remainingOutstandingCreditBalance = null;
         $beneficiaryCodeColumn = $this->schemaMetadata()->hasColumn('beneficiaries', 'code') ? 'code' : 'beneficiary_code';
         $beneficiaryCode = DB::table('beneficiaries')->where('id', $slip->beneficiary_id)->value($beneficiaryCodeColumn);
         $isApproved = (string) ($slip->approval_status ?? '') === 'Approved';
         $hasPayrollCreditHistory = $this->schemaMetadata()->hasTable('credit_deductions')
             && $this->schemaMetadata()->hasColumn('credit_deductions', 'payroll_slip_id');
 
-        if ($isApproved && $hasPayrollCreditHistory && $this->schemaMetadata()->hasTable('credit_transactions')) {
+        if ($isApproved && $isCalculationApprovalOnly) {
+            $creditAmounts = [(string) ($slip->credit_deduction ?? $slip->material_deduction ?? '0.00')];
+            if (is_string($beneficiaryCode)
+                && trim($beneficiaryCode) !== ''
+                && $this->schemaMetadata()->hasTable('credit_transactions')) {
+                $remainingCredits = DB::table('credit_transactions')
+                    ->where('beneficiary_account_id', trim($beneficiaryCode))
+                    ->where('remaining_balance', '>', 0)
+                    ->orderBy('id')
+                    ->pluck('remaining_balance')
+                    ->all();
+                $remainingOutstandingCreditBalance = app(PayrollSettlementService::class)
+                    ->sumMoneyAmounts($remainingCredits, 'Outstanding material credit balance');
+            }
+        } elseif ($isApproved && $hasPayrollCreditHistory && $this->schemaMetadata()->hasTable('credit_transactions')) {
             $creditRows = DB::table('credit_deductions as deductions')
                 ->join('credit_transactions as credits', 'credits.id', '=', 'deductions.credit_transaction_id')
                 ->where('deductions.payroll_slip_id', $slip->id)
@@ -1342,11 +1396,18 @@ class AppDataController extends Controller
             'source_records' => $sourceRecords,
             'financial' => [
                 'status' => $financialErrors === [] ? 'matched' : 'mismatch',
-                'message' => $financialErrors === [] ? 'Saved per-harvest pricing snapshots reconcile with payroll deductions and totals.' : implode(' ', array_unique($financialErrors)),
+                'message' => $financialErrors === []
+                    ? ($isCalculationApprovalOnly
+                        ? 'Saved payroll calculation reconciles. Manager approval is for calculation review only; no financial settlement was recorded.'
+                        : 'Saved per-harvest pricing snapshots reconcile with payroll deductions and totals.')
+                    : implode(' ', array_unique($financialErrors)),
                 'calculated_gross_amount' => $settlement['gross_php'] ?? null,
                 'exact_gross_php' => $settlement['exact_gross_php'] ?? null,
                 'gross_rounding_adjustment_php' => $settlement['gross_rounding_adjustment_php'] ?? null,
                 'outstanding_credit_balance' => $settlement['credit_deduction_php'] ?? null,
+                'remaining_outstanding_credit_balance' => $remainingOutstandingCreditBalance,
+                'financial_settlement_status' => $isCalculationApprovalOnly ? 'not_settled' : ($isApproved ? 'settled' : 'pending'),
+                'calculation_approval_only' => $isCalculationApprovalOnly,
                 'calculated_total_deductions' => $settlement['total_deductions_php'] ?? null,
                 'calculated_net_amount' => $settlement['net_php'] ?? null,
                 'pricing_mode' => 'manager_usd',

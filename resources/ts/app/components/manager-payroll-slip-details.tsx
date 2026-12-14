@@ -4,6 +4,7 @@ import {
   formatPayrollQuantity,
   hasNonZeroPayrollPricingAmount,
 } from "../lib/payroll-pricing-display";
+import { getNetSummaryToneClasses, getNegativeNumericTextClass } from "../lib/numeric-value-display";
 import {
   PAYROLL_PRICING_CATEGORIES,
   type PayrollPricingSourceSnapshot,
@@ -56,6 +57,8 @@ export interface ManagerPayrollSlipDetailsData {
     date: string;
     amount: string | null;
   }>;
+  calculationApprovalOnly: boolean;
+  remainingOutstandingMaterialCreditBalance: string | null;
   previousBalance: string | null;
   otherDeductions: string | null;
   otherDeductionItems: Array<{
@@ -79,18 +82,39 @@ const CATEGORY_GROUPS = [
   },
 ] as const;
 
-function displayMoney(value: string | null | undefined, currency: "PHP" | "USD" = "PHP"): string {
-  return formatPayrollPricingAmount(value, currency);
+function displayMoney(value: string | null | undefined, currency: "PHP" | "USD" = "PHP"): ReactNode {
+  const formattedValue = formatPayrollPricingAmount(value, currency);
+
+  return <span className={getNegativeNumericTextClass(formattedValue)}>{formattedValue}</span>;
 }
 
-function displayQuantity(value: number): string {
-  return Number.isSafeInteger(value) && value >= 0 ? formatPayrollQuantity(value) : "—";
+function displayQuantity(value: number): ReactNode {
+  const formattedValue = Number.isSafeInteger(value) ? formatPayrollQuantity(value) : "—";
+
+  return <span className={getNegativeNumericTextClass(formattedValue)}>{formattedValue}</span>;
 }
 
-export function isManagerPayrollApprovalBlocked(slip: ManagerPayrollSlipDetailsData, demoApprovalEnabled = false): boolean {
-  return slip.status === "Awaiting Manager Approval"
-    && (slip.pricingRuleId?.toLowerCase().includes("provisional") ?? false)
-    && !demoApprovalEnabled;
+export function getManagerPayrollApprovalBlockReason(slip: ManagerPayrollSlipDetailsData, demoApprovalEnabled = false): string | null {
+  const isProvisionalSettlement = slip.pricingRuleId?.toLowerCase().includes("provisional") ?? false;
+  if (slip.status !== "Awaiting Manager Approval") {
+    return null;
+  }
+
+  if (Number(slip.savedNet ?? 0) < 0) {
+    return demoApprovalEnabled
+      ? null
+      : "Negative-net payroll approval is available only for calculation review in the authorized test environment.";
+  }
+
+  if (!isProvisionalSettlement) {
+    return null;
+  }
+
+  if (!demoApprovalEnabled) {
+    return "Settlement policy approval is required.";
+  }
+
+  return null;
 }
 
 export function ManagerPayrollSlipDetailsHeader({ slip }: { slip: ManagerPayrollSlipDetailsData }) {
@@ -173,6 +197,14 @@ export function ManagerPayrollSlipDetails({ slip }: { slip: ManagerPayrollSlipDe
           <SlipField label="Validated By" value={slip.validatedBy} />
           <SlipField label="Date Validated" value={slip.validatedAt} />
         </dl>
+        {slip.calculationApprovalOnly && (
+          <div role="status" className="mt-3 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-950">
+            This negative-net payroll was approved for calculation review only. No financial settlement was recorded.
+            {slip.remainingOutstandingMaterialCreditBalance !== null && Number(slip.remainingOutstandingMaterialCreditBalance) > 0 && (
+              <span className="ml-1">Outstanding material credits remain unpaid: {displayMoney(slip.remainingOutstandingMaterialCreditBalance)}.</span>
+            )}
+          </div>
+        )}
       </section>
 
       {slip.pricingRuleId ? (
@@ -442,6 +474,11 @@ function DeductionDetails({ slip }: { slip: ManagerPayrollSlipDetailsData }) {
           <DeductionLine label="Previous Unpaid Balance" value={slip.previousBalance} />
         )}
         <DeductionLine label="Material Credit Deductions" value={slip.materialCreditDeduction} />
+        {slip.calculationApprovalOnly && (
+          <p className="py-2 text-xs text-amber-800">
+            Material credit deductions are part of the reviewed calculation only and were not posted as a settlement.
+          </p>
+        )}
         {slip.materialCredits.length > 0 && (
           <details className="border-t border-slate-100 py-2">
             <summary className="cursor-pointer text-sm font-medium text-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500">
@@ -524,7 +561,7 @@ function SlipField({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0 space-y-0.5">
       <dt className="text-xs text-slate-500">{label}</dt>
-      <dd className="break-words text-sm font-medium text-slate-900">{value || "—"}</dd>
+      <dd className={`break-words text-sm font-medium text-slate-900 ${getNegativeNumericTextClass(value)}`}>{value || "—"}</dd>
     </div>
   );
 }
@@ -543,16 +580,18 @@ function HeaderAmount({ label, value, tone = "neutral" }: {
   value: string | null;
   tone?: "neutral" | "deduction" | "net";
 }) {
+  const netTone = tone === "net" ? getNetSummaryToneClasses(value) : null;
   const toneClass = tone === "deduction"
     ? "border-red-100 bg-red-50/70 text-red-700"
     : tone === "net"
-      ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+      ? `border-slate-200 ${netTone?.container} ${netTone?.text}`
       : "border-slate-200 bg-slate-50 text-slate-900";
+  const amountClass = tone === "net" ? netTone?.text : tone === "neutral" ? getNegativeNumericTextClass(value) : "";
 
   return (
     <div className={`min-w-0 rounded-md border px-2.5 py-2 ${toneClass}`}>
       <p className="text-[11px] leading-4 opacity-80 sm:text-xs">{label}</p>
-      <p className="mt-0.5 break-all text-sm font-semibold tabular-nums sm:text-base">
+      <p className={`mt-0.5 break-all text-sm font-semibold tabular-nums sm:text-base ${amountClass}`}>
         {displayMoney(value)}
       </p>
     </div>
